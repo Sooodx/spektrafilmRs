@@ -1,0 +1,695 @@
+mod slider;
+
+use super::{Darkroom, ExportFormat, ExportState, ViewMode, file_name};
+use crate::{
+    engine::{FILMS, PAPERS},
+    photo::InputEncoding,
+};
+use gpui::{
+    ClickEvent, Context, Div, ElementId, ExternalPaths, FontWeight, IntoElement, KeyDownEvent,
+    KeyUpEvent, MouseButton, MouseDownEvent, Render, ScrollHandle, SharedString, Stateful, Window,
+    div, prelude::*, px, rgb,
+};
+use slider::Adjustment;
+
+const SHELL: u32 = 0x1c1d1a;
+const PANEL: u32 = 0x242620;
+const CANVAS: u32 = 0x131411;
+const LINE: u32 = 0x3b3e34;
+const CONTROL: u32 = 0x2d3027;
+const HOVER: u32 = 0x3a3e32;
+const TEXT: u32 = 0xf0f0e7;
+const SECONDARY: u32 = 0xb4b7a8;
+const MUTED: u32 = 0x929688;
+const ACCENT: u32 = 0xdbeda4;
+const ACCENT_HOVER: u32 = 0xe6f5be;
+const SELECTED: u32 = 0x38412a;
+const SELECTED_LINE: u32 = 0x64754a;
+const ERROR: u32 = 0xffac99;
+
+impl Render for Darkroom {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("darkroom")
+            .track_focus(&self.focus)
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(SHELL))
+            .text_color(rgb(TEXT))
+            .text_sm()
+            .on_key_down(cx.listener(Self::key_down))
+            .on_key_up(cx.listener(Self::key_up))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                if let [path] = paths.paths() {
+                    this.load(path.clone(), window, cx);
+                } else if !paths.paths().is_empty() {
+                    this.load_error = Some("一次只能打开一张照片".into());
+                    cx.notify();
+                }
+            }))
+            .child(self.toolbar(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.workspace(cx))
+                    .child(self.inspector(window, cx)),
+            )
+            .child(self.status_bar(cx))
+    }
+}
+
+impl Darkroom {
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let modifiers = &event.keystroke.modifiers;
+        if key == "tab" && !modifiers.control && !modifiers.alt && !modifiers.platform {
+            if modifiers.shift {
+                window.focus_prev();
+            } else {
+                window.focus_next();
+            }
+            cx.stop_propagation();
+        } else if key == "space" && !modifiers.modified() && self.photo.is_some() {
+            self.set_compare_held(true, cx);
+            cx.stop_propagation();
+        } else if !event.is_held && modifiers.secondary() && !modifiers.shift && !modifiers.alt {
+            match key {
+                "o" => self.choose_photo(window, cx),
+                "s" => self.choose_export(window, cx),
+                _ => return,
+            }
+            cx.stop_propagation();
+        }
+    }
+
+    fn key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "space" {
+            self.set_compare_held(false, cx);
+        }
+    }
+
+    fn toolbar(&self, cx: &Context<Self>) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .flex_none()
+            .h(px(58.))
+            .px_5()
+            .bg(rgb(PANEL))
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_5()
+                    .child(
+                        div()
+                            .text_size(px(19.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("spektrafilm"),
+                    )
+                    .child(div().w(px(1.)).h_5().bg(rgb(LINE)))
+                    .child(button(
+                        "open-photo",
+                        "打开照片…",
+                        ButtonStyle::Normal,
+                        !self.dialog_open,
+                        cx.listener(|this, _, window, cx| this.choose_photo(window, cx)),
+                    )),
+            )
+            .child(button(
+                "export-photo",
+                if matches!(self.export, ExportState::Running { .. }) {
+                    "正在导出…"
+                } else {
+                    "导出成片…"
+                },
+                ButtonStyle::Primary,
+                self.can_export(),
+                cx.listener(|this, _, window, cx| this.choose_export(window, cx)),
+            ))
+    }
+
+    fn workspace(&self, cx: &Context<Self>) -> Div {
+        let (title, detail) = match &self.photo {
+            Some(loaded) => (
+                file_name(&loaded.path),
+                format!(
+                    "{} × {} 像素 · {} 位/通道 · {}",
+                    loaded.photo.width(),
+                    loaded.photo.height(),
+                    loaded.photo.bits_per_channel,
+                    loaded.photo.input_color.label(),
+                ),
+            ),
+            None => ("照片预览".into(), "适应窗口".into()),
+        };
+        let has_photo = self.photo.is_some();
+        let visible_mode = self.visible_mode();
+        let compare = [
+            ("show-original", "原图", ViewMode::Original),
+            ("show-processed", "成片", ViewMode::Processed),
+        ]
+        .map(|(id, label, mode)| {
+            button(
+                id,
+                label,
+                if mode == visible_mode {
+                    ButtonStyle::Selected
+                } else {
+                    ButtonStyle::Normal
+                },
+                has_photo,
+                cx.listener(move |this, _, _, cx| {
+                    this.view_mode = mode;
+                    cx.notify();
+                }),
+            )
+        });
+        let zoom = [
+            button(
+                "fit-canvas",
+                "适应",
+                if self.canvas_is_fit() {
+                    ButtonStyle::Selected
+                } else {
+                    ButtonStyle::Normal
+                },
+                has_photo,
+                cx.listener(|this, _, window, cx| this.fit_canvas(window, cx)),
+            ),
+            button(
+                "native-canvas",
+                "1∶1",
+                if self.canvas_is_native() {
+                    ButtonStyle::Selected
+                } else {
+                    ButtonStyle::Normal
+                },
+                has_photo,
+                cx.listener(|this, _, window, cx| this.native_canvas(window, cx)),
+            ),
+            button(
+                "zoom-out",
+                "−",
+                ButtonStyle::Normal,
+                has_photo,
+                cx.listener(|this, _, window, cx| this.zoom_canvas(1.0 / 1.25, None, window, cx)),
+            )
+            .w(px(26.))
+            .px_0(),
+            button(
+                "zoom-in",
+                "+",
+                ButtonStyle::Normal,
+                has_photo,
+                cx.listener(|this, _, window, cx| this.zoom_canvas(1.25, None, window, cx)),
+            )
+            .w(px(26.))
+            .px_0(),
+        ];
+        let header = div()
+            .flex()
+            .flex_none()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_x_4()
+            .gap_y_2()
+            .min_h(px(62.))
+            .px_4()
+            .py_2()
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(PANEL))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(160.))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(SECONDARY))
+                            .child(detail),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .children(zoom)
+                    .child(div().mx_1().w(px(1.)).h_5().bg(rgb(LINE)))
+                    .children(compare),
+            );
+
+        let mut canvas = div()
+            .relative()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .p_4()
+            .bg(rgb(CANVAS));
+        if has_photo {
+            canvas = canvas
+                .cursor(self.canvas_cursor())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                        this.begin_pan(event.position, window, cx)
+                    }),
+                )
+                .on_scroll_wheel(cx.listener(Self::scroll_canvas))
+                .child(self.photo_canvas(cx).size_full());
+            let preview_label = match (
+                visible_mode,
+                self.processed.is_some(),
+                self.preview_error.is_some(),
+                self.preview_pending || self.preview_running,
+            ) {
+                (ViewMode::Processed, false, true, _) => Some("成片不可用 · 当前显示原图"),
+                (ViewMode::Processed, false, false, _) => Some("正在生成成片 · 当前显示原图"),
+                (ViewMode::Processed, true, true, _) => Some("更新失败 · 显示上一版成片"),
+                (ViewMode::Processed, true, false, true) => Some("正在更新成片"),
+                _ => None,
+            };
+            let preview_label = preview_label.or_else(|| {
+                (self.requested_load.is_none() && self.canvas_detail_pending(visible_mode))
+                    .then_some("正在生成细节预览")
+            });
+            if let Some(label) = preview_label {
+                canvas = canvas.child(
+                    div()
+                        .absolute()
+                        .bottom_3()
+                        .right_3()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(PANEL))
+                        .text_xs()
+                        .whitespace_nowrap()
+                        .text_color(rgb(SECONDARY))
+                        .child(label),
+                );
+            }
+        } else {
+            let loading = self.requested_load.is_some();
+            canvas = canvas.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(19.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(if loading {
+                                "正在读取照片…"
+                            } else {
+                                "拖入一张照片"
+                            }),
+                    )
+                    .child(div().text_color(rgb(SECONDARY)).child(if loading {
+                        "正在准备原图预览"
+                    } else {
+                        "支持 TIFF、JPEG 和 PNG"
+                    })),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .p_4()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .overflow_hidden()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .child(header)
+                    .child(canvas),
+            )
+    }
+
+    fn inspector(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let scroll = window
+            .use_state(cx, |_, _| ScrollHandle::new())
+            .read(cx)
+            .clone();
+        let [camera, print, yellow, magenta] = [
+            Adjustment::Camera,
+            Adjustment::Print,
+            Adjustment::Yellow,
+            Adjustment::Magenta,
+        ]
+        .map(|adjustment| self.adjustment(adjustment, &scroll, window, cx));
+        let encodings = [
+            InputEncoding::Srgb,
+            InputEncoding::LinearSrgb,
+            InputEncoding::LinearProPhoto,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, encoding)| {
+            option_row(
+                ("encoding", index),
+                encoding.label(),
+                self.encoding == encoding,
+                cx.listener(move |this, _, window, cx| this.select_encoding(encoding, window, cx)),
+            )
+        });
+
+        let films = FILMS.into_iter().enumerate().map(|(index, name)| {
+            option_row(
+                ("film", index),
+                name,
+                self.settings.film == index,
+                cx.listener(move |this, _, window, cx| {
+                    this.select_material(false, index, window, cx)
+                }),
+            )
+        });
+        let papers = PAPERS.into_iter().enumerate().map(|(index, name)| {
+            option_row(
+                ("paper", index),
+                name,
+                self.settings.paper == index,
+                cx.listener(move |this, _, window, cx| {
+                    this.select_material(true, index, window, cx)
+                }),
+            )
+        });
+        let formats = [
+            ("export-tiff", "TIFF", ExportFormat::Tiff),
+            ("export-jpeg", "JPEG", ExportFormat::Jpeg),
+        ]
+        .map(|(id, label, format)| {
+            button(
+                id,
+                label,
+                if self.export_format == format {
+                    ButtonStyle::Selected
+                } else {
+                    ButtonStyle::Normal
+                },
+                !self.dialog_open,
+                cx.listener(move |this, _, _, cx| {
+                    this.export_format = format;
+                    cx.notify();
+                }),
+            )
+            .flex_1()
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(320.))
+            .min_h_0()
+            .border_l_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(PANEL))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_none()
+                    .h(px(54.))
+                    .px_4()
+                    .border_b_1()
+                    .border_color(rgb(LINE))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("暗房参数"))
+                    .child(button(
+                        "reset-settings",
+                        "重置调整",
+                        ButtonStyle::Normal,
+                        true,
+                        cx.listener(|this, _, window, cx| this.reset_settings(window, cx)),
+                    )),
+            )
+            .child(
+                div()
+                    .id("inspector-scroll")
+                    .min_h_0()
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .p_4()
+                            .child(group("无 ICC 时的输入色彩").children(encodings))
+                            .child(rule())
+                            .child(group("胶片").children(films).child(camera))
+                            .child(rule())
+                            .child(
+                                group("相纸与放大机")
+                                    .children(papers)
+                                    .child(print)
+                                    .child(self.print_exposure_compensation(cx))
+                                    .child(yellow)
+                                    .child(magenta),
+                            )
+                            .child(rule())
+                            .child(
+                                group("全尺寸导出").child(div().flex().gap_2().children(formats)),
+                            ),
+                    ),
+            )
+    }
+
+    fn print_exposure_compensation(&self, cx: &Context<Self>) -> Div {
+        let enabled = self.settings.print_exposure_compensation;
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .mt_1()
+            .gap_2()
+            .child(
+                div()
+                    .text_color(rgb(SECONDARY))
+                    .child("印相曝光补偿（中灰）"),
+            )
+            .child(button(
+                "print-exposure-compensation",
+                if enabled { "已开启" } else { "已关闭" },
+                if enabled {
+                    ButtonStyle::Selected
+                } else {
+                    ButtonStyle::Normal
+                },
+                true,
+                cx.listener(|this, _, window, cx| {
+                    let enabled = &mut this.settings.print_exposure_compensation;
+                    *enabled = !*enabled;
+                    this.request_preview(window, cx);
+                }),
+            ))
+    }
+
+    fn status_bar(&self, cx: &Context<Self>) -> Div {
+        let (status, color) = if let Some(error) = &self.load_error {
+            (error.clone(), ERROR)
+        } else if let Some(request) = &self.requested_load {
+            (format!("正在读取 {}", file_name(&request.path)), ACCENT)
+        } else if let Some(error) = &self.preview_error {
+            (error.clone(), ERROR)
+        } else if self.preview_pending || self.preview_running {
+            ("正在更新成片预览…".into(), ACCENT)
+        } else if self.photo.is_some() {
+            (self.canvas_status(), SECONDARY)
+        } else {
+            ("等待打开照片".into(), MUTED)
+        };
+        let export = match &self.export {
+            ExportState::Idle => None,
+            ExportState::Running { progress, height } => {
+                let rows = progress.rows();
+                let text = if progress.is_cancelled() {
+                    "正在取消导出…".into()
+                } else if rows == *height {
+                    "正在写入成片…".into()
+                } else {
+                    let percent = 100 * u64::from(rows) / u64::from(*height);
+                    format!("正在生成全尺寸成片 · {percent}%")
+                };
+                Some((text, ACCENT))
+            }
+            ExportState::Complete(path) => Some((format!("已导出 · {}", path.display()), ACCENT)),
+            ExportState::Cancelled => Some(("已取消导出".into(), SECONDARY)),
+            ExportState::Failed(error) => Some((error.clone(), ERROR)),
+        };
+        let can_cancel =
+            matches!(&self.export, ExportState::Running { progress, .. } if progress.can_cancel());
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap_1()
+            .px_5()
+            .py_2()
+            .text_xs()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(PANEL))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .when(color != ERROR, |d| d.truncate())
+                            .text_color(rgb(color))
+                            .child(status),
+                    )
+                    .when(self.photo.is_some(), |row| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .text_color(rgb(MUTED))
+                                .child("按住空格查看原图"),
+                        )
+                    }),
+            )
+            .children(export.map(|(text, color)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .when(color != ERROR, |d| d.truncate())
+                            .text_color(rgb(color))
+                            .child(text),
+                    )
+                    .when(can_cancel, |row| {
+                        row.child(button(
+                            "cancel-export",
+                            "取消导出",
+                            ButtonStyle::Normal,
+                            true,
+                            cx.listener(|this, _, _, cx| this.cancel_export(cx)),
+                        ))
+                    })
+            }))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ButtonStyle {
+    Normal,
+    Primary,
+    Selected,
+}
+
+fn button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    style: ButtonStyle,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    let (background, border, text, hover) = if enabled {
+        match style {
+            ButtonStyle::Normal => (CONTROL, LINE, SECONDARY, HOVER),
+            ButtonStyle::Primary => (ACCENT, ACCENT, 0x22271a, ACCENT_HOVER),
+            ButtonStyle::Selected => (SELECTED, SELECTED_LINE, ACCENT, HOVER),
+        }
+    } else {
+        (PANEL, LINE, MUTED, PANEL)
+    };
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(30.))
+        .px_3()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(border))
+        .bg(rgb(background))
+        .text_color(rgb(text))
+        .text_xs()
+        .whitespace_nowrap()
+        .child(label.into())
+        .when(enabled, |d| {
+            d.cursor_pointer()
+                .hover(move |s| s.bg(rgb(hover)))
+                .on_click(on_click)
+        })
+}
+
+fn option_row(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    selected: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    button(
+        id,
+        label,
+        if selected {
+            ButtonStyle::Selected
+        } else {
+            ButtonStyle::Normal
+        },
+        true,
+        on_click,
+    )
+    .w_full()
+    .justify_start()
+}
+
+fn group(title: &'static str) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(div().mb_1().font_weight(FontWeight::SEMIBOLD).child(title))
+}
+
+fn rule() -> Div {
+    div().my_3().h(px(1.)).bg(rgb(LINE))
+}

@@ -1,0 +1,776 @@
+use super::{Darkroom, PREVIEW_MAX_SIDE, ViewMode, render_image};
+use crate::{engine::Engine, photo::PreviewRegion};
+use gpui::{
+    App, Bounds, ContentMask, Context, Corners, DispatchPhase, MouseButton, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, RenderImage, ScrollDelta, ScrollWheelEvent, Window, canvas, point,
+    px, size,
+};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+const TILE_SIDE: u32 = 256;
+const MAX_ZOOM: f64 = 8.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Viewport {
+    left: [f64; 2],
+    size: [f64; 2],
+    dpi: f32,
+}
+
+impl Viewport {
+    fn new(bounds: Bounds<Pixels>, dpi: f32) -> Self {
+        let device = |point: Point<Pixels>| {
+            [f64::from(point.x), f64::from(point.y)].map(|value| value * f64::from(dpi))
+        };
+        let left = device(bounds.origin).map(f64::ceil);
+        let right = device(bounds.bottom_right()).map(f64::floor);
+        Self {
+            left,
+            size: [0, 1].map(|axis| (right[axis] - left[axis]).max(0.0)),
+            dpi,
+        }
+    }
+
+    fn midpoint(self) -> [f64; 2] {
+        [0, 1].map(|axis| self.left[axis] + self.size[axis] * 0.5)
+    }
+
+    fn device(self, position: Point<Pixels>) -> [f64; 2] {
+        [f64::from(position.x), f64::from(position.y)].map(|value| value * f64::from(self.dpi))
+    }
+
+    fn fit(self, source: [u32; 2]) -> f64 {
+        (self.size[0] / f64::from(source[0]))
+            .min(self.size[1] / f64::from(source[1]))
+            .min(1.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Framing {
+    #[default]
+    Fit,
+    Zoom {
+        scale: f64,
+        center: [f64; 2],
+    },
+}
+
+impl Framing {
+    fn geometry(self, viewport: Viewport, source: [u32; 2]) -> Option<Geometry> {
+        if viewport.size.contains(&0.0) {
+            return None;
+        }
+        let (scale, center) = match self {
+            Self::Fit => (viewport.fit(source), source.map(|dim| f64::from(dim) * 0.5)),
+            Self::Zoom { scale, center } => (scale, clamp_center(viewport, source, scale, center)),
+        };
+        let mid = viewport.midpoint();
+        Some(Geometry {
+            viewport,
+            source,
+            scale,
+            center,
+            origin: [0, 1].map(|axis| (mid[axis] - center[axis] * scale).round()),
+        })
+    }
+}
+
+fn clamp_center(viewport: Viewport, source: [u32; 2], scale: f64, center: [f64; 2]) -> [f64; 2] {
+    [0, 1].map(|axis| {
+        let width = f64::from(source[axis]);
+        let half_visible = viewport.size[axis] * 0.5 / scale;
+        let min = half_visible.min(width * 0.5);
+        center[axis].clamp(min, width - min)
+    })
+}
+
+#[derive(Clone, Copy)]
+struct Geometry {
+    viewport: Viewport,
+    source: [u32; 2],
+    // Device pixels per source pixel, independent of the window DPI.
+    scale: f64,
+    center: [f64; 2],
+    origin: [f64; 2],
+}
+
+impl Geometry {
+    fn zoom(self, factor: f64, anchor: [f64; 2]) -> Framing {
+        let fit = self.viewport.fit(self.source);
+        let scale = (self.scale * factor).clamp(fit, MAX_ZOOM);
+        if scale == fit {
+            return Framing::Fit;
+        }
+        if scale == self.scale {
+            return Framing::Zoom {
+                scale,
+                center: self.center,
+            };
+        }
+        let mid = self.viewport.midpoint();
+        let center = [0, 1].map(|axis| {
+            let source_at_cursor = (anchor[axis] - self.origin[axis]) / self.scale;
+            source_at_cursor - (anchor[axis] - mid[axis]) / scale
+        });
+        Framing::Zoom {
+            scale,
+            center: clamp_center(self.viewport, self.source, scale, center),
+        }
+    }
+
+    fn pan(self, delta: [f64; 2]) -> Framing {
+        let center = [0, 1].map(|axis| self.center[axis] - delta[axis] / self.scale);
+        Framing::Zoom {
+            scale: self.scale,
+            center: clamp_center(self.viewport, self.source, self.scale, center),
+        }
+    }
+
+    fn can_pan(self) -> bool {
+        (0..2).any(|axis| f64::from(self.source[axis]) * self.scale > self.viewport.size[axis])
+    }
+
+    fn tiles(self) -> Vec<Tile> {
+        let longest = f64::from(self.source[0].max(self.source[1]));
+        if longest <= f64::from(PREVIEW_MAX_SIDE)
+            || longest * self.scale <= f64::from(PREVIEW_MAX_SIDE)
+        {
+            return Vec::new();
+        }
+        // At subnative zoom choose the coarsest power-of-two grid that still
+        // provides at least one sample per display pixel.
+        let stride = 1 << self.scale.recip().log2().floor().max(0.0) as u32;
+        let span = f64::from(stride) * f64::from(TILE_SIDE);
+        let range = |axis: usize| {
+            let left = self.viewport.left[axis] - self.origin[axis];
+            let right = left + self.viewport.size[axis];
+            let source_end = f64::from(self.source[axis]) * self.scale;
+            let step = span * self.scale;
+            (left.max(0.0) / step).floor() as u32..(right.min(source_end) / step).ceil() as u32
+        };
+        let mut tiles = Vec::new();
+        for y in range(1) {
+            tiles.extend(range(0).map(|x| Tile { x, y, stride }));
+        }
+        // Resolve the center of the image area first while detail is streaming.
+        let mid = self.viewport.midpoint();
+        tiles.sort_by_key(|tile| {
+            let dist = [tile.x, tile.y].map(f64::from);
+            ((0..2)
+                .map(|axis| {
+                    let center = self.origin[axis] + (dist[axis] + 0.5) * span * self.scale;
+                    (center - mid[axis]).powi(2)
+                })
+                .sum::<f64>()) as u64
+        });
+        tiles
+    }
+
+    fn bounds(self, start: [f64; 2], end: [f64; 2]) -> Bounds<Pixels> {
+        let left = [0, 1].map(|axis| (self.origin[axis] + start[axis] * self.scale).round());
+        let right = [0, 1].map(|axis| (self.origin[axis] + end[axis] * self.scale).round());
+        let extent = [0, 1].map(|axis| {
+            let full_axis = start[axis] == 0.0 && end[axis] == f64::from(self.source[axis]);
+            (right[axis] - left[axis]).max(if full_axis { 1.0 } else { 0.0 })
+        });
+        device_bounds(left, extent, self.viewport.dpi)
+    }
+}
+
+// GPUI floors sprite origins and ceils their sizes after reapplying the DPI
+// factor. Correct float round-trip errors before those directional operations.
+fn device_bounds(origin: [f64; 2], extent: [f64; 2], dpi: f32) -> Bounds<Pixels> {
+    let origin = origin.map(|value| {
+        let logical = value as f32 / dpi;
+        px(if logical * dpi < value as f32 {
+            logical.next_up()
+        } else {
+            logical
+        })
+    });
+    let extent = extent.map(|value| {
+        let logical = value as f32 / dpi;
+        px(if logical * dpi > value as f32 {
+            logical.next_down()
+        } else {
+            logical
+        })
+    });
+    Bounds {
+        origin: point(origin[0], origin[1]),
+        size: size(extent[0], extent[1]),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct Tile {
+    x: u32,
+    y: u32,
+    stride: u32,
+}
+
+impl Tile {
+    fn region(self, source: [u32; 2]) -> PreviewRegion {
+        let [x, y] = [self.x, self.y].map(|tile| tile * TILE_SIDE);
+        let [width, height] =
+            [0, 1].map(|axis| (source[axis].div_ceil(self.stride) - [x, y][axis]).min(TILE_SIDE));
+        // A one-sample gutter keeps bilinear filtering continuous across tiles.
+        PreviewRegion {
+            x: i64::from(x) - 1,
+            y: i64::from(y) - 1,
+            width: width + 2,
+            height: height + 2,
+            stride: self.stride,
+        }
+    }
+
+    fn paint(self, frame: Geometry, image: &Arc<RenderImage>, window: &mut Window) {
+        let region = self.region(frame.source);
+        let stride = f64::from(region.stride);
+        let start = [region.x as f64 * stride, region.y as f64 * stride];
+        let end = [0, 1]
+            .map(|axis| start[axis] + f64::from([region.width, region.height][axis]) * stride);
+        let bounds = frame.bounds(start, end);
+        let clip = frame.bounds(
+            start.map(|value| value + stride),
+            [0, 1].map(|axis| (end[axis] - stride).min(f64::from(frame.source[axis]))),
+        );
+        window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+            let _ = window.paint_image(bounds, Corners::default(), image.clone(), 0, false);
+        });
+    }
+}
+
+struct DetailJob {
+    tile: Tile,
+    mode: ViewMode,
+    load_revision: u64,
+    preview_revision: u64,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl DetailJob {
+    fn is_current(&self, visible: &[Tile], load_revision: u64, preview_revision: u64) -> bool {
+        !self.cancelled.load(Ordering::Relaxed)
+            && self.load_revision == load_revision
+            && (self.mode == ViewMode::Original || self.preview_revision == preview_revision)
+            && visible.contains(&self.tile)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct CanvasState {
+    viewport: Option<Viewport>,
+    framing: Framing,
+    drag: Option<Point<Pixels>>,
+    visible: Vec<Tile>,
+    original: HashMap<Tile, Arc<RenderImage>>,
+    processed: HashMap<Tile, Arc<RenderImage>>,
+    running: Option<DetailJob>,
+}
+
+impl CanvasState {
+    fn images(&self, mode: ViewMode) -> &HashMap<Tile, Arc<RenderImage>> {
+        match mode {
+            ViewMode::Original => &self.original,
+            ViewMode::Processed => &self.processed,
+        }
+    }
+
+    pub(super) fn invalidate(&mut self, all: bool, window: &mut Window) {
+        if let Some(job) = &self.running
+            && (all || job.mode == ViewMode::Processed)
+        {
+            job.cancelled.store(true, Ordering::Relaxed);
+        }
+        for (_, image) in self.processed.drain() {
+            let _ = window.drop_image(image);
+        }
+        if all {
+            for (_, image) in self.original.drain() {
+                let _ = window.drop_image(image);
+            }
+        }
+    }
+
+    fn reconcile(&mut self, geometry: Option<Geometry>, window: &mut Window) {
+        self.visible = geometry.map_or_else(Vec::new, Geometry::tiles);
+        if let Some(job) = &self.running
+            && !self.visible.contains(&job.tile)
+        {
+            job.cancelled.store(true, Ordering::Relaxed);
+        }
+        for images in [&mut self.original, &mut self.processed] {
+            images.retain(|tile, image| {
+                let keep = self.visible.contains(tile);
+                if !keep {
+                    let _ = window.drop_image(image.clone());
+                }
+                keep
+            });
+        }
+        if let Some(geometry) = geometry
+            && let Framing::Zoom { scale, .. } = self.framing
+        {
+            self.framing = Framing::Zoom {
+                scale,
+                center: geometry.center,
+            };
+        }
+    }
+
+    pub(super) fn stop_drag(&mut self) -> bool {
+        self.drag.take().is_some()
+    }
+
+    pub(super) fn reset_framing(&mut self) {
+        self.framing = Framing::Fit;
+        self.stop_drag();
+    }
+}
+
+impl Darkroom {
+    fn geometry(&self, viewport: Viewport) -> Option<Geometry> {
+        let photo = &self.photo.as_ref()?.photo;
+        self.canvas
+            .framing
+            .geometry(viewport, [photo.width(), photo.height()])
+    }
+
+    fn current_geometry(&self) -> Option<Geometry> {
+        self.geometry(self.canvas.viewport?)
+    }
+
+    pub(super) fn canvas_is_fit(&self) -> bool {
+        self.canvas.framing == Framing::Fit
+    }
+
+    pub(super) fn canvas_is_native(&self) -> bool {
+        matches!(self.canvas.framing, Framing::Zoom { scale: 1.0, .. })
+    }
+
+    pub(super) fn canvas_status(&self) -> String {
+        let scale = self.current_geometry().map_or(0.0, |frame| frame.scale);
+        let mode = if self.canvas_is_fit() {
+            "适应窗口 · "
+        } else {
+            ""
+        };
+        format!("{mode}{:.1}%", scale * 100.0)
+    }
+
+    pub(super) fn canvas_detail_pending(&self, mode: ViewMode) -> bool {
+        self.canvas.visible.len() != self.canvas.images(mode).len()
+    }
+
+    pub(super) fn fit_canvas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.canvas.reset_framing();
+        self.update_canvas(window, cx);
+    }
+
+    pub(super) fn native_canvas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(frame) = self.current_geometry() {
+            self.set_framing(
+                Framing::Zoom {
+                    scale: 1.0,
+                    center: frame.center,
+                },
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn set_framing(&mut self, framing: Framing, window: &mut Window, cx: &mut Context<Self>) {
+        if framing != self.canvas.framing {
+            self.canvas.framing = framing;
+            self.update_canvas(window, cx);
+        }
+    }
+
+    pub(super) fn zoom_canvas(
+        &mut self,
+        factor: f64,
+        anchor: Option<Point<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(frame) = self.current_geometry() {
+            let anchor =
+                anchor.map_or_else(|| frame.viewport.midpoint(), |p| frame.viewport.device(p));
+            self.set_framing(frame.zoom(factor, anchor), window, cx);
+        }
+    }
+
+    pub(super) fn scroll_canvas(
+        &mut self,
+        event: &ScrollWheelEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let steps = match event.delta {
+            ScrollDelta::Lines(delta) => f64::from(delta.y) / 3.0,
+            ScrollDelta::Pixels(delta) => f64::from(delta.y) / 40.0,
+        };
+        if steps != 0.0 {
+            self.zoom_canvas(
+                1.2_f64.powf(steps.clamp(-8.0, 8.0)),
+                Some(event.position),
+                window,
+                cx,
+            );
+            cx.stop_propagation();
+        }
+    }
+
+    pub(super) fn begin_pan(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.current_geometry().is_some_and(Geometry::can_pan) {
+            self.canvas.drag = Some(position);
+            window.focus(&self.focus);
+            cx.notify();
+        }
+    }
+
+    fn pan_canvas(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(last) = self.canvas.drag else { return };
+        if !event.dragging() {
+            self.canvas.stop_drag();
+            cx.notify();
+            return;
+        }
+        self.canvas.drag = Some(event.position);
+        if let Some(frame) = self.current_geometry() {
+            let start = frame.viewport.device(last);
+            let end = frame.viewport.device(event.position);
+            self.set_framing(
+                frame.pan([end[0] - start[0], end[1] - start[1]]),
+                window,
+                cx,
+            );
+        }
+        cx.stop_propagation();
+    }
+
+    pub(super) fn canvas_cursor(&self) -> gpui::CursorStyle {
+        if self.canvas.drag.is_some() {
+            gpui::CursorStyle::ClosedHand
+        } else if self.current_geometry().is_some_and(Geometry::can_pan) {
+            gpui::CursorStyle::OpenHand
+        } else {
+            gpui::CursorStyle::Arrow
+        }
+    }
+
+    pub(super) fn update_canvas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let geometry = self.current_geometry();
+        self.canvas.reconcile(geometry, window);
+        self.start_detail(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn start_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.canvas.running.is_some() || self.requested_load.is_some() {
+            return;
+        }
+        let Some(loaded) = &self.photo else { return };
+        let modes = [ViewMode::Original, ViewMode::Processed];
+        let Some((mode, tile)) = modes.into_iter().find_map(|mode| {
+            if mode == ViewMode::Processed
+                && (self.preview_running || self.preview_pending || self.preview_error.is_some())
+            {
+                return None;
+            }
+            self.canvas
+                .visible
+                .iter()
+                .copied()
+                .find(|tile| !self.canvas.images(mode).contains_key(tile))
+                .map(|tile| (mode, tile))
+        }) else {
+            return;
+        };
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.canvas.running = Some(DetailJob {
+            tile,
+            mode,
+            load_revision: self.load_revision,
+            preview_revision: self.preview_revision,
+            cancelled: cancelled.clone(),
+        });
+        let photo = loaded.photo.clone();
+        let settings = self.settings;
+        let region = tile.region([photo.width(), photo.height()]);
+        let job = cx.background_executor().spawn(async move {
+            if cancelled.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let engine = if mode == ViewMode::Processed {
+                Some(Engine::new(settings)?)
+            } else {
+                None
+            };
+            Ok::<_, String>(
+                photo
+                    .preview_region(region, engine.as_ref(), &cancelled)
+                    .map(render_image),
+            )
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = job.await;
+            let _ = cx.update(|window, cx| {
+                view.update(cx, |this, cx| {
+                    let active = this.canvas.running.take().expect("active detail job");
+                    if active.is_current(
+                        &this.canvas.visible,
+                        this.load_revision,
+                        this.preview_revision,
+                    ) {
+                        match result {
+                            Ok(Some(image)) => {
+                                let images = match mode {
+                                    ViewMode::Original => &mut this.canvas.original,
+                                    ViewMode::Processed => &mut this.canvas.processed,
+                                };
+                                images.insert(tile, image);
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                this.preview_error = Some(format!("细节预览失败：{error}"))
+                            }
+                        }
+                        cx.notify();
+                    }
+                    this.start_detail(window, cx);
+                })
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn photo_canvas(&self, cx: &Context<Self>) -> gpui::Canvas<Viewport> {
+        let view = cx.weak_entity();
+        let drawing_view = view.clone();
+        canvas(
+            move |bounds, window, cx| {
+                let viewport = Viewport::new(bounds, window.scale_factor());
+                if view
+                    .upgrade()
+                    .is_some_and(|view| view.read(cx).canvas.viewport != Some(viewport))
+                {
+                    window.defer(cx, move |window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.canvas.viewport = Some(viewport);
+                            this.update_canvas(window, cx);
+                        });
+                    });
+                }
+                viewport
+            },
+            move |_, viewport, window, cx: &mut App| {
+                let Some(view) = drawing_view.upgrade() else {
+                    return;
+                };
+                view.read(cx).paint_photo(viewport, window);
+                let moving_view = drawing_view.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture
+                        && let Some(view) = moving_view.upgrade()
+                        && view.read(cx).canvas.drag.is_some()
+                    {
+                        view.update(cx, |this, cx| this.pan_canvas(event, window, cx));
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture
+                        && event.button == MouseButton::Left
+                        && let Some(view) = drawing_view.upgrade()
+                        && view.read(cx).canvas.drag.is_some()
+                    {
+                        view.update(cx, |this, cx| {
+                            this.canvas.stop_drag();
+                            cx.notify();
+                        });
+                    }
+                });
+            },
+        )
+    }
+
+    fn paint_photo(&self, viewport: Viewport, window: &mut Window) {
+        let Some(loaded) = &self.photo else { return };
+        let Some(frame) = self.geometry(viewport) else {
+            return;
+        };
+        let visible = self.visible_mode();
+        // Use the same transform for the overview and both sets of detail tiles.
+        let overview = match visible {
+            ViewMode::Original => &loaded.original,
+            ViewMode::Processed => self.processed.as_ref().unwrap_or(&loaded.original),
+        };
+        let bounds = frame.bounds([0.0; 2], frame.source.map(f64::from));
+        let clip = device_bounds(viewport.left, viewport.size, viewport.dpi);
+        window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+            let _ = window.paint_image(bounds, Corners::default(), overview.clone(), 0, false);
+            let tiles = self.canvas.images(visible);
+            for tile in frame.tiles() {
+                if let Some(image) = tiles.get(&tile) {
+                    tile.paint(frame, image, window);
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn viewport(width: f32, height: f32, dpi: f32) -> Viewport {
+        Viewport::new(
+            Bounds {
+                origin: point(px(13.5), px(26.25)),
+                size: size(px(width), px(height)),
+            },
+            dpi,
+        )
+    }
+
+    #[test]
+    fn native_tiles_land_on_exact_device_pixels_at_fractional_dpi() {
+        for dpi in [1.0, 1.25, 4.0 / 3.0, 1.5, 1.75, 2.0] {
+            for origin in [-12291, -2003, -3, 0, 19, 2003, 8191] {
+                for width in [1, 19, 258, 1023] {
+                    let bounds = device_bounds([f64::from(origin); 2], [f64::from(width); 2], dpi);
+                    assert_eq!((f32::from(bounds.origin.x) * dpi).floor(), origin as f32);
+                    assert_eq!((f32::from(bounds.size.width) * dpi).ceil(), width as f32);
+                }
+            }
+            let frame = Framing::Zoom {
+                scale: 1.0,
+                center: [1536.3, 1024.7],
+            }
+            .geometry(viewport(611.0, 437.0, dpi), [3072, 2048])
+            .unwrap();
+            let bounds = frame.bounds([768.0, 1024.0], [1024.0, 1280.0]);
+            assert_eq!((f32::from(bounds.size.width) * dpi).ceil(), 256.0);
+            assert_eq!((f32::from(bounds.size.height) * dpi).ceil(), 256.0);
+            assert!(frame.tiles().iter().all(|tile| tile.stride == 1));
+        }
+    }
+
+    #[test]
+    fn zoom_keeps_the_cursor_anchor_and_pan_clamps_at_the_edges() {
+        let viewport = viewport(600.0, 400.0, 1.25);
+        let source = [3200, 2200];
+        let fit = Framing::Fit.geometry(viewport, source).unwrap();
+        let anchor = [viewport.midpoint()[0] + 53.0, viewport.midpoint()[1] - 69.0];
+        let zoomed = fit.zoom(2.0, anchor).geometry(viewport, source).unwrap();
+        for (axis, cursor) in anchor.into_iter().enumerate() {
+            let source_coordinate = (cursor - fit.origin[axis]) / fit.scale;
+            assert!((zoomed.origin[axis] + source_coordinate * zoomed.scale - cursor).abs() <= 0.5);
+        }
+        let top_left = zoomed
+            .pan([100_000.0; 2])
+            .geometry(viewport, source)
+            .unwrap();
+        assert_eq!(top_left.origin, viewport.left);
+        let bottom_right = zoomed
+            .pan([-100_000.0; 2])
+            .geometry(viewport, source)
+            .unwrap();
+        for (axis, length) in source.into_iter().enumerate() {
+            let edge = bottom_right.origin[axis] + f64::from(length) * zoomed.scale;
+            assert!((edge - (viewport.left[axis] + viewport.size[axis])).abs() <= 0.5);
+        }
+    }
+
+    #[test]
+    fn resize_refits_or_preserves_native_center_with_a_new_dpi() {
+        let small = viewport(600.0, 400.0, 1.0);
+        let large = viewport(950.0, 600.0, 1.5);
+        let source = [4000, 3000];
+        let fit = Framing::Fit.geometry(small, source).unwrap();
+        assert!(Framing::Fit.geometry(large, source).unwrap().scale > fit.scale);
+        let native = Framing::Zoom {
+            scale: 1.0,
+            center: [2201.0, 1301.0],
+        };
+        let small = native.geometry(small, source).unwrap();
+        let large = native.geometry(large, source).unwrap();
+        assert_eq!(small.center, large.center);
+        assert_eq!(large.scale, 1.0);
+        assert!(large.tiles().len() > small.tiles().len());
+    }
+
+    #[test]
+    fn detail_tiles_cover_visible_source_only_and_reuse_overlap_on_pan() {
+        let viewport = viewport(640.0, 480.0, 1.0);
+        let source = [8197, 6149];
+        let frame = Framing::Zoom {
+            scale: 0.25,
+            center: [4000.0, 3000.0],
+        }
+        .geometry(viewport, source)
+        .unwrap();
+        let first = frame.tiles();
+        assert!((6..=12).contains(&first.len()));
+        assert!(first.iter().all(|tile| tile.stride == 4));
+        let next = frame
+            .pan([300.0, 0.0])
+            .geometry(viewport, source)
+            .unwrap()
+            .tiles();
+        assert!(next.iter().any(|tile| first.contains(tile)));
+        assert!(next.iter().any(|tile| !first.contains(tile)));
+        let edge = frame
+            .pan([-100_000.0; 2])
+            .geometry(viewport, source)
+            .unwrap();
+        let corner = Tile {
+            x: 8,
+            y: 6,
+            stride: 4,
+        };
+        assert!(edge.tiles().contains(&corner));
+        let region = corner.region(source);
+        assert_eq!((region.width, region.height), (4, 4));
+    }
+
+    #[test]
+    fn obsolete_detail_cannot_be_accepted_after_edits_navigation_or_a_load() {
+        let tile = Tile {
+            x: 2,
+            y: 1,
+            stride: 1,
+        };
+        let mut job = DetailJob {
+            tile,
+            mode: ViewMode::Processed,
+            load_revision: 3,
+            preview_revision: 4,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(job.is_current(&[tile], 3, 4));
+        assert!(!job.is_current(&[tile], 3, 5));
+        assert!(!job.is_current(&[tile], 4, 4));
+        assert!(!job.is_current(&[], 3, 4));
+        assert!(!job.is_current(&[Tile { stride: 2, ..tile }], 3, 4));
+        job.mode = ViewMode::Original;
+        assert!(job.is_current(&[tile], 3, 5));
+        job.cancelled.store(true, Ordering::Relaxed);
+        assert!(!job.is_current(&[tile], 3, 4));
+    }
+}

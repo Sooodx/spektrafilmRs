@@ -1,0 +1,27 @@
+Derived from spektrafilm by Andrea Volpato.
+https://github.com/andreavolpato/spektrafilm
+Profile-derived calibration and fixtures are licensed CC BY-SA 4.0.
+See SPEKTRAFILM_LICENSE.txt. Adapted by the spektrafilmRs contributors.
+
+Source revision: 3bb2c2d2801ff68b92019cf1dbcbb133d60832bc.
+
+- Exported stock curves, spectral coefficients, filter values and color matrices
+  to calibration.rs. Bands with non-finite dye or base density are omitted, as
+  the Python integration assigns those bands zero transmitted light.
+- Integrated Hanatos 2025 spectra against each negative stock's sensitivity
+  with the reference's adaptation and input gamut compression. The resulting
+  per-stock tables are 192 × 192 × 3 little-endian float32 values. The upstream
+  spektrafilm source credits hanatos for the spectral LUTs and sample code.
+- Exported sRGB chroma boundaries as 64 × 720 little-endian float32 tables.
+  CAM16-UCS is the runtime mapper. OkLCh is used by historical regression tests.
+- Converted the original regression inputs from linear ProPhoto RGB to
+  equivalent linear sRGB in the reference camera's adapted XYZ space. Repeated
+  rows and patches were deduplicated after checking their exact equality. Stored
+  print snapshots use the OkLCh mapper and mirrored shadow knee from ac16d86.
+  The fixture also includes the pinned revision's default CAM16-UCS output at
+  those inputs, plus stage samples from all four material combinations.
+
+Rebuild the calibration and CSV from this project's root using the original
+Python checkout's environment and rustfmt:
+
+  ../spektrafilm/.venv/bin/python scripts/calibrate_engine.py ../spektrafilm
