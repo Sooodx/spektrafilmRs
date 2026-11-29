@@ -1122,16 +1122,45 @@ impl Engine {
             .saturating_add(grain_pad)
     }
 
-    pub(crate) fn spatial_tile_bytes_per_pixel(&self) -> u64 {
-        if self.spatial.has_active_camera_diffusion() || self.has_active_enlarger_diffusion() {
-            // 2D R2C FFT holds image + PSF half-spectra alongside the tile buffer.
-            96
-        } else if self.spatial.has_active_dir_diffusion() {
-            // DIR holds a second RGB buffer for silver density during filtering.
+    pub(crate) fn spatial_tile_scratch_bytes(
+        &self,
+        tile_dims: [u32; 2],
+        full_dims: [u32; 2],
+        pixel_um: f64,
+    ) -> u64 {
+        let pixels = u64::from(tile_dims[0]) * u64::from(tile_dims[1]);
+        let bytes_per_pixel = if self.spatial.has_active_dir_diffusion() {
             80
+        } else if self.unsharp_mask().is_some() {
+            72
         } else {
             64
+        };
+        let mut bytes = pixels * bytes_per_pixel;
+        if self.spatial.has_active_camera_diffusion() {
+            bytes = bytes.max(
+                pixels * 24
+                    + diffusion::scratch_bytes(
+                        tile_dims,
+                        self.spatial.camera_diffusion,
+                        pixel_um,
+                        full_dims,
+                    ),
+            );
         }
+        if self.has_active_enlarger_diffusion() {
+            // The print stage retains the negative density buffer while filtering exposure.
+            bytes = bytes.max(
+                pixels * 48
+                    + diffusion::scratch_bytes(
+                        tile_dims,
+                        self.spatial.enlarger_diffusion,
+                        pixel_um,
+                        full_dims,
+                    ),
+            );
+        }
+        bytes
     }
 
     pub(crate) fn negative_key(&self) -> NegativeKey {

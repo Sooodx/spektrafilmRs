@@ -3,7 +3,11 @@
 //! convolved via 2D real-to-complex FFT.
 
 use rayon::prelude::*;
-use std::{array, f64::consts::PI, sync::atomic::AtomicBool};
+use std::{
+    array,
+    f64::consts::PI,
+    sync::{Arc, Mutex, atomic::AtomicBool},
+};
 
 use super::{Channels, DiffusionFilterFamily, DiffusionFilterSettings, check_cancelled};
 
@@ -85,6 +89,10 @@ const fn family_shape(family: DiffusionFilterFamily) -> FamilyShape {
             total_gain: 1.00,
         },
     }
+}
+
+fn effective_warmth(settings: DiffusionFilterSettings) -> f64 {
+    (family_shape(settings.family).halo_warmth_base + settings.halo_warmth).clamp(-1.5, 1.5)
 }
 
 pub(super) fn strength_to_scatter(strength: f64, family: DiffusionFilterFamily) -> f64 {
@@ -226,7 +234,7 @@ impl DiffusionKernel {
             shape.bloom_spread,
             Some(shape.bloom_alpha),
         );
-        let eff_warmth = (shape.halo_warmth_base + settings.halo_warmth).clamp(-1.5, 1.5);
+        let eff_warmth = effective_warmth(settings);
         let halo_ch = halo_channel_weights(halo_w, eff_warmth);
         let shared_channels = eff_warmth == 0.0;
 
@@ -255,44 +263,55 @@ impl DiffusionKernel {
         })
     }
 
-    /// Evaluate the sum-normalized 2D PSF quadrant `[0..=radius] × [0..=radius]`
-    /// for channel `c` (exploiting 4-fold symmetry `r(dx, dy) = r(|dx|, |dy|)`).
-    fn psf_quadrant(&self, c: usize, cancelled: &AtomicBool) -> Option<Vec<f64>> {
-        let r = self.radius;
-        let side = r + 1;
-        let terms = self.terms[c];
-        let mut quad = vec![0.0_f64; side * side];
-        let row_sums: Vec<f64> = quad
+    /// Evaluate the normalized PSF quadrant for the shared kernel or all RGB kernels.
+    fn psf_quadrants<const N: usize>(&self, cancelled: &AtomicBool) -> Option<Vec<[f64; N]>> {
+        let side = self.radius + 1;
+        let mut quad = vec![[0.0; N]; side * side];
+        let row_sums: Vec<[f64; N]> = quad
             .par_chunks_exact_mut(side)
             .enumerate()
             .map(|(dy, row)| {
                 check_cancelled(cancelled).ok()?;
                 let dy2 = (dy * dy) as f64;
-                let mut sum = 0.0;
+                let mut sum = [0.0; N];
                 for (dx, slot) in row.iter_mut().enumerate() {
                     let dist = (dy2 + (dx * dx) as f64).sqrt();
-                    let mut val = 0.0;
-                    for &(amp, inv_l) in &terms {
-                        val += amp * (-dist * inv_l).exp();
+                    for (term, &(_, inv_l)) in self.terms[0].iter().enumerate() {
+                        let basis = (-dist * inv_l).exp();
+                        for (c, value) in slot.iter_mut().enumerate() {
+                            *value += self.terms[c][term].0 * basis;
+                        }
                     }
-                    *slot = val;
                     let mult = match (dx > 0, dy > 0) {
                         (false, false) => 1.0,
                         (true, true) => 4.0,
                         _ => 2.0,
                     };
-                    sum += val * mult;
+                    for (sum, value) in sum.iter_mut().zip(*slot) {
+                        *sum += value * mult;
+                    }
                 }
                 Some(sum)
             })
-            .collect::<Option<Vec<_>>>()?;
-        let total: f64 = row_sums.into_iter().sum();
-        if total > 0.0 {
-            let inv = 1.0 / total;
-            for v in &mut quad {
-                *v *= inv;
+            .collect::<Option<_>>()?;
+        let mut total = [0.0; N];
+        for row in row_sums {
+            for (total, sum) in total.iter_mut().zip(row) {
+                *total += sum;
             }
         }
+        let inv = total.map(|sum| if sum > 0.0 { 1.0 / sum } else { 1.0 });
+        quad.par_chunks_mut(4096)
+            .try_for_each(|chunk| {
+                check_cancelled(cancelled)?;
+                for slot in chunk {
+                    for (value, inv) in slot.iter_mut().zip(inv) {
+                        *value *= inv;
+                    }
+                }
+                Ok::<_, ()>(())
+            })
+            .ok()?;
         Some(quad)
     }
 }
@@ -621,114 +640,456 @@ impl FftPlan2d {
         }
     }
 
-    /// Forward 2D real-to-complex FFT using 2-rows-at-a-time complex packing.
-    /// `fill_row(y, out)` writes `nx` real samples for row `y` into `out`.
-    fn rfft2_cancellable(
+    fn transform_psf_channel<const N: usize>(
         &self,
-        spec: &mut [Complex],
+        quad: &[[f64; N]],
+        radius: usize,
+        c: usize,
+        row_spectra: &mut [f64],
+        columns: &mut [f64],
         cancelled: &AtomicBool,
-        fill_row: impl Fn(usize, &mut [f64]) + Sync,
     ) -> Option<()> {
-        debug_assert_eq!(spec.len(), self.ny * self.half_w);
-        let nx = self.nx;
-        let half_w = self.half_w;
-        // Row pass: process 2 rows per chunk so two real FFTs share one complex FFT.
-        spec.par_chunks_mut(2 * half_w)
+        let side = radius + 1;
+        let Self { nx, ny, half_w, .. } = *self;
+        // Each input row is even, so the two packed row transforms are real.
+        row_spectra
+            .par_chunks_mut(2 * half_w)
             .enumerate()
             .try_for_each_init(
-                || {
-                    (
-                        vec![0.0_f64; nx],
-                        vec![0.0_f64; nx],
-                        vec![Complex::default(); nx],
-                        vec![Complex::default(); nx],
-                    )
-                },
-                |(row0, row1, buf, scratch), (pair, out_pair)| {
+                || (vec![Complex::default(); nx], vec![Complex::default(); nx]),
+                |(buf, scratch), (pair, rows)| {
                     check_cancelled(cancelled)?;
-                    let y0 = 2 * pair;
-                    let has_y1 = y0 + 1 < self.ny;
-                    fill_row(y0, row0);
-                    if has_y1 {
-                        fill_row(y0 + 1, row1);
-                    } else {
-                        row1.fill(0.0);
-                    }
-                    for x in 0..nx {
-                        buf[x] = Complex::new(row0[x], row1[x]);
+                    let (row0, row1) = rows.split_at_mut(half_w);
+                    let y = 2 * pair;
+                    buf.fill(Complex::default());
+                    for x in 0..side {
+                        let re = quad[y * side + x][c];
+                        let im = if row1.is_empty() {
+                            0.0
+                        } else {
+                            quad[(y + 1) * side + x][c]
+                        };
+                        buf[x] = Complex::new(re, im);
+                        if x > 0 {
+                            buf[nx - x] = buf[x];
+                        }
                     }
                     self.row_fwd.execute(buf, scratch);
-                    let (out0, mut out1) = if has_y1 {
-                        let (a, b) = out_pair.split_at_mut(half_w);
-                        (a, Some(b))
-                    } else {
-                        (out_pair, None)
-                    };
-                    for k in 0..half_w {
-                        let zk = buf[k];
-                        let znk = if k == 0 { buf[0] } else { buf[nx - k] };
-                        out0[k] = Complex::new(0.5 * (zk.re + znk.re), 0.5 * (zk.im - znk.im));
-                        if let Some(ref mut o1) = out1 {
-                            o1[k] = Complex::new(0.5 * (zk.im + znk.im), -0.5 * (zk.re - znk.re));
-                        }
+                    for (value, freq) in row0.iter_mut().zip(buf.iter()) {
+                        *value = freq.re;
+                    }
+                    for (value, freq) in row1.iter_mut().zip(buf.iter()) {
+                        *value = freq.im;
                     }
                     Ok::<_, ()>(())
                 },
             )
             .ok()?;
 
-        self.column_pass_cancellable(spec, &self.col_fwd, cancelled)
-    }
-
-    fn column_pass_cancellable(
-        &self,
-        spec: &mut [Complex],
-        plan: &FftPlan1d,
-        cancelled: &AtomicBool,
-    ) -> Option<()> {
-        const COL_CHUNK: usize = 16;
-        let ny = self.ny;
-        let half_w = self.half_w;
-        // Transpose into column-major chunks in parallel to avoid strided writes across shared rows.
-        let n_chunks = half_w.div_ceil(COL_CHUNK);
-        let transformed: Vec<Vec<Complex>> = (0..n_chunks)
-            .into_par_iter()
-            .map_init(
+        columns
+            .par_chunks_mut(2 * ny)
+            .enumerate()
+            .try_for_each_init(
                 || (vec![Complex::default(); ny], vec![Complex::default(); ny]),
-                |(col, scratch), chunk_idx| {
-                    check_cancelled(cancelled).ok()?;
-                    let k0 = chunk_idx * COL_CHUNK;
-                    let k1 = (k0 + COL_CHUNK).min(half_w);
-                    let width = k1 - k0;
-                    let mut out = vec![Complex::default(); width * ny];
-                    for (local_k, k) in (k0..k1).enumerate() {
-                        for y in 0..ny {
-                            col[y] = spec[y * half_w + k];
+                |(buf, scratch), (pair, cols)| {
+                    check_cancelled(cancelled)?;
+                    let (col0, col1) = cols.split_at_mut(ny);
+                    let k = 2 * pair;
+                    buf.fill(Complex::default());
+                    for (y, row) in row_spectra.chunks_exact(half_w).enumerate() {
+                        let im = if col1.is_empty() { 0.0 } else { row[k + 1] };
+                        buf[y] = Complex::new(row[k], im);
+                        if y > 0 {
+                            buf[ny - y] = buf[y];
                         }
-                        plan.execute(col, scratch);
-                        out[local_k * ny..(local_k + 1) * ny].copy_from_slice(col);
                     }
-                    Some(out)
+                    self.col_fwd.execute(buf, scratch);
+                    for (value, freq) in col0.iter_mut().zip(buf.iter()) {
+                        *value = freq.re;
+                    }
+                    for (value, freq) in col1.iter_mut().zip(buf.iter()) {
+                        *value = freq.im;
+                    }
+                    Ok::<_, ()>(())
                 },
             )
-            .collect::<Option<Vec<_>>>()?;
+            .ok()
+    }
 
-        spec.par_chunks_exact_mut(half_w)
+    fn real_rows_forward(
+        &self,
+        spec: &mut [Complex],
+        cancelled: &AtomicBool,
+        fill_pair: impl Fn(usize, bool, &mut [Complex]) + Sync,
+    ) -> Option<()> {
+        let nx = self.nx;
+        let half_w = self.half_w;
+        spec.par_chunks_mut(2 * half_w)
             .enumerate()
-            .try_for_each(|(y, row)| {
-                check_cancelled(cancelled)?;
-                for (chunk_idx, block) in transformed.iter().enumerate() {
-                    let k0 = chunk_idx * COL_CHUNK;
-                    let k1 = (k0 + COL_CHUNK).min(half_w);
-                    for (local_k, dst) in row[k0..k1].iter_mut().enumerate() {
-                        *dst = block[local_k * ny + y];
+            .try_for_each_init(
+                || (vec![Complex::default(); nx], vec![Complex::default(); nx]),
+                |(buf, scratch), (pair, out)| {
+                    check_cancelled(cancelled)?;
+                    let (row0, row1) = out.split_at_mut(half_w);
+                    fill_pair(2 * pair, !row1.is_empty(), buf);
+                    self.row_fwd.execute(buf, scratch);
+                    let unpack = |(zk, znk): (&Complex, &Complex)| {
+                        [
+                            Complex::new(0.5 * (zk.re + znk.re), 0.5 * (zk.im - znk.im)),
+                            Complex::new(0.5 * (zk.im + znk.im), 0.5 * (znk.re - zk.re)),
+                        ]
+                    };
+                    let bins = || buf[1..half_w].iter().zip(buf[nx / 2..].iter().rev());
+                    row0[0] = Complex::new(buf[0].re, 0.0);
+                    if row1.is_empty() {
+                        for (a, bin) in row0[1..].iter_mut().zip(bins()) {
+                            *a = unpack(bin)[0];
+                        }
+                    } else {
+                        row1[0] = Complex::new(buf[0].im, 0.0);
+                        for ((a, b), bin) in row0[1..].iter_mut().zip(&mut row1[1..]).zip(bins()) {
+                            [*a, *b] = unpack(bin);
+                        }
+                    }
+                    Ok::<_, ()>(())
+                },
+            )
+            .ok()
+    }
+
+    fn convolve_columns(
+        &self,
+        columns: &mut [Complex],
+        psf: &[f64],
+        cancelled: &AtomicBool,
+    ) -> Option<()> {
+        columns
+            .par_chunks_exact_mut(self.ny)
+            .zip(psf.par_chunks_exact(self.ny))
+            .try_for_each_init(
+                || vec![Complex::default(); self.ny],
+                |scratch, (col, psf)| {
+                    check_cancelled(cancelled)?;
+                    self.col_fwd.execute(col, scratch);
+                    for (value, &weight) in col.iter_mut().zip(psf) {
+                        *value = value.scale(weight);
+                    }
+                    self.col_inv.execute(col, scratch);
+                    Ok::<_, ()>(())
+                },
+            )
+            .ok()
+    }
+
+    fn real_rows_inverse(
+        &self,
+        spec: &[Complex],
+        output: &mut [f64],
+        width: usize,
+        pad_left: usize,
+        cancelled: &AtomicBool,
+    ) -> Option<()> {
+        let nx = self.nx;
+        let half_w = self.half_w;
+        output
+            .par_chunks_mut(2 * width)
+            .zip(spec.par_chunks(2 * half_w))
+            .try_for_each_init(
+                || (vec![Complex::default(); nx], vec![Complex::default(); nx]),
+                |(buf, scratch), (out, rows)| {
+                    check_cancelled(cancelled)?;
+                    let (row0, row1) = rows.split_at(half_w);
+                    // DC and Nyquist bins of each real row have no imaginary component.
+                    for k in [0, nx / 2] {
+                        buf[k] = Complex::new(row0[k].re, row1.get(k).map_or(0.0, |v| v.re));
+                    }
+                    for (k, &a) in row0.iter().enumerate().take(nx / 2).skip(1) {
+                        let b = row1.get(k).copied().unwrap_or_default();
+                        buf[k] = Complex::new(a.re - b.im, a.im + b.re);
+                        buf[nx - k] = Complex::new(a.re + b.im, -a.im + b.re);
+                    }
+                    self.row_inv.execute(buf, scratch);
+                    let (out0, out1) = out.split_at_mut(width);
+                    let cropped = &buf[pad_left..pad_left + width];
+                    for (dst, value) in out0.iter_mut().zip(cropped) {
+                        *dst = value.re;
+                    }
+                    for (dst, value) in out1.iter_mut().zip(cropped) {
+                        *dst = value.im;
+                    }
+                    Ok::<_, ()>(())
+                },
+            )
+            .ok()
+    }
+}
+
+/// Transpose the active rectangle in 32 × 32 blocks, with disjoint destination row bands.
+/// Any remaining elements of a destination row are zero padding.
+fn transpose_blocked(
+    src: &[Complex],
+    src_stride: usize,
+    dst: &mut [Complex],
+    dst_stride: usize,
+    active_rows: usize,
+    cancelled: &AtomicBool,
+) -> Option<()> {
+    const BLOCK: usize = 32;
+    dst.par_chunks_mut(BLOCK * dst_stride)
+        .enumerate()
+        .try_for_each(|(band, rows)| {
+            check_cancelled(cancelled)?;
+            for row in rows.chunks_exact_mut(dst_stride) {
+                row[active_rows..].fill(Complex::default());
+            }
+            let src_x = band * BLOCK;
+            let band_width = rows.len() / dst_stride;
+            for block_y in (0..active_rows).step_by(BLOCK) {
+                for y in block_y..(block_y + BLOCK).min(active_rows) {
+                    let offset = y * src_stride + src_x;
+                    for (row, &value) in rows
+                        .chunks_exact_mut(dst_stride)
+                        .zip(&src[offset..offset + band_width])
+                    {
+                        row[y] = value;
                     }
                 }
-                Ok::<_, ()>(())
-            })
-            .ok()?;
-        Some(())
+            }
+            Ok::<_, ()>(())
+        })
+        .ok()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PsfCacheKey {
+    family: DiffusionFilterFamily,
+    spatial_scale: u64,
+    halo_warmth: u64,
+    pixel_um: u64,
+    full_dims: [u32; 2],
+    nx: usize,
+    ny: usize,
+}
+
+impl PsfCacheKey {
+    fn new(
+        settings: DiffusionFilterSettings,
+        pixel_um: f64,
+        full_dims: [u32; 2],
+        plan: &FftPlan2d,
+    ) -> Self {
+        Self {
+            family: settings.family,
+            spatial_scale: settings.spatial_scale.to_bits(),
+            halo_warmth: settings.halo_warmth.to_bits(),
+            pixel_um: pixel_um.to_bits(),
+            full_dims,
+            nx: plan.nx,
+            ny: plan.ny,
+        }
     }
+}
+
+struct PsfSpectrum {
+    shared_channels: bool,
+    columns: Vec<Vec<f64>>,
+}
+
+impl PsfSpectrum {
+    fn new(kernel: &DiffusionKernel, plan: &FftPlan2d, cancelled: &AtomicBool) -> Option<Self> {
+        let columns = if kernel.shared_channels {
+            Self::transform_quadrants::<1>(kernel, plan, cancelled)?
+        } else {
+            Self::transform_quadrants::<3>(kernel, plan, cancelled)?
+        };
+        Some(Self {
+            shared_channels: kernel.shared_channels,
+            columns,
+        })
+    }
+
+    fn transform_quadrants<const N: usize>(
+        kernel: &DiffusionKernel,
+        plan: &FftPlan2d,
+        cancelled: &AtomicBool,
+    ) -> Option<Vec<Vec<f64>>> {
+        let quad = kernel.psf_quadrants::<N>(cancelled)?;
+        let mut row_spectra = vec![0.0; (kernel.radius + 1) * plan.half_w];
+        (0..N)
+            .map(|c| {
+                let mut columns = vec![0.0; plan.ny * plan.half_w];
+                plan.transform_psf_channel(
+                    &quad,
+                    kernel.radius,
+                    c,
+                    &mut row_spectra,
+                    &mut columns,
+                    cancelled,
+                )?;
+                Some(columns)
+            })
+            .collect()
+    }
+
+    fn channel(&self, c: usize) -> &[f64] {
+        &self.columns[if self.shared_channels { 0 } else { c }]
+    }
+
+    fn bytes(&self) -> usize {
+        self.columns
+            .iter()
+            .map(|col| col.len() * size_of::<f64>())
+            .sum()
+    }
+}
+
+#[derive(Default)]
+struct PsfCache {
+    // Most recently used entry first.
+    slots: [Option<(PsfCacheKey, Arc<PsfSpectrum>)>; 2],
+}
+
+impl PsfCache {
+    const MAX_ENTRY_BYTES: usize = 64 * 1024 * 1024;
+
+    fn fits(spec_len: usize, channels: usize) -> bool {
+        spec_len <= Self::MAX_ENTRY_BYTES / (channels * size_of::<f64>())
+    }
+
+    fn lookup(&mut self, key: PsfCacheKey) -> Option<Arc<PsfSpectrum>> {
+        let index = self.slots.iter().position(|slot| {
+            slot.as_ref()
+                .is_some_and(|(cached_key, _)| *cached_key == key)
+        })?;
+        self.slots.swap(0, index);
+        self.slots[0]
+            .as_ref()
+            .map(|(_, spectrum)| Arc::clone(spectrum))
+    }
+
+    fn get_or_compute(
+        cache: &Mutex<Self>,
+        key: PsfCacheKey,
+        cancelled: &AtomicBool,
+        compute: impl FnOnce() -> Option<PsfSpectrum>,
+    ) -> Option<Arc<PsfSpectrum>> {
+        check_cancelled(cancelled).ok()?;
+        if let Some(spectrum) = cache.lock().unwrap().lookup(key) {
+            return Some(spectrum);
+        }
+        let spectrum = Arc::new(compute()?);
+        check_cancelled(cancelled).ok()?;
+        if spectrum.bytes() <= Self::MAX_ENTRY_BYTES {
+            let mut cache = cache.lock().unwrap();
+            check_cancelled(cancelled).ok()?;
+            if let Some(existing) = cache.lookup(key) {
+                return Some(existing);
+            }
+            cache.slots[1] = cache.slots[0].take();
+            cache.slots[0] = Some((key, Arc::clone(&spectrum)));
+        }
+        Some(spectrum)
+    }
+}
+
+static PSF_CACHE: Mutex<PsfCache> = Mutex::new(PsfCache {
+    slots: [None, None],
+});
+
+enum PsfSource {
+    Spectrum(Arc<PsfSpectrum>),
+    // Large color kernels retain the quadrants and reuse one spectrum buffer.
+    UncachedColor {
+        quad: Vec<Channels>,
+        row_spectra: Vec<f64>,
+        columns: Vec<f64>,
+    },
+}
+
+impl PsfSource {
+    fn new(
+        kernel: &DiffusionKernel,
+        plan: &FftPlan2d,
+        key: PsfCacheKey,
+        cancelled: &AtomicBool,
+    ) -> Option<Self> {
+        let len = plan.ny * plan.half_w;
+        if !kernel.shared_channels && !PsfCache::fits(len, 3) {
+            return Some(Self::UncachedColor {
+                quad: kernel.psf_quadrants::<3>(cancelled)?,
+                row_spectra: vec![0.0; (kernel.radius + 1) * plan.half_w],
+                columns: vec![0.0; len],
+            });
+        }
+        PsfCache::get_or_compute(&PSF_CACHE, key, cancelled, || {
+            PsfSpectrum::new(kernel, plan, cancelled)
+        })
+        .map(Self::Spectrum)
+    }
+
+    fn channel(
+        &mut self,
+        c: usize,
+        radius: usize,
+        plan: &FftPlan2d,
+        cancelled: &AtomicBool,
+    ) -> Option<&[f64]> {
+        match self {
+            Self::Spectrum(psf) => Some(psf.channel(c)),
+            Self::UncachedColor {
+                quad,
+                row_spectra,
+                columns,
+            } => {
+                plan.transform_psf_channel(quad, radius, c, row_spectra, columns, cancelled)?;
+                Some(columns)
+            }
+        }
+    }
+}
+
+/// Estimate FFT scratch with reflection at both ends of each axis.
+pub(super) fn scratch_bytes(
+    [width, height]: [u32; 2],
+    settings: DiffusionFilterSettings,
+    pixel_um: f64,
+    full_dims: [u32; 2],
+) -> u64 {
+    let radius = u64::from(radius_px(settings, pixel_um, full_dims));
+    if radius == 0 {
+        return 0;
+    }
+    let nx = next_smooth_even((u64::from(width) + 2 * radius) as usize) as u64;
+    let ny = next_smooth_235((u64::from(height) + 2 * radius) as usize) as u64;
+    let half_w = nx / 2 + 1;
+    let spec_len = half_w * ny;
+    let channels = if effective_warmth(settings) == 0.0 {
+        1
+    } else {
+        3
+    };
+    let real_bytes = size_of::<f64>() as u64;
+    let complex_bytes = size_of::<Complex>() as u64;
+    let spectrum = spec_len * real_bytes;
+    let quadrants = (radius + 1) * (radius + 1) * channels * real_bytes;
+    let even_rows = (radius + 1) * half_w * real_bytes;
+    let psf_scratch = quadrants + even_rows;
+    let image_fft =
+        2 * spec_len * complex_bytes + u64::from(width) * u64::from(height) * real_bytes;
+    let cache_limit = PsfCache::MAX_ENTRY_BYTES as u64;
+    let stored = if channels == 1 {
+        spectrum + image_fft.max(psf_scratch)
+    } else {
+        // A smaller tile may still keep all three spectra under the cache limit.
+        let cacheable = (channels * spectrum).min(cache_limit) + image_fft.max(psf_scratch);
+        if channels * spectrum > cache_limit {
+            cacheable.max(spectrum + image_fft + psf_scratch)
+        } else {
+            cacheable
+        }
+    };
+    let thread_scratch = rayon::current_num_threads() as u64 * 2 * nx.max(ny) * complex_bytes;
+    stored + thread_scratch
 }
 
 /// Apply the diffusion filter in-place on `pixels` (`width × height`) using exact 2D FFT
@@ -766,104 +1127,55 @@ pub(crate) fn apply_cancellable(
     let buf_h = height + pad_top + pad_bottom;
 
     let plan = FftPlan2d::new(buf_w, buf_h);
-    let spec_len = plan.ny * plan.half_w;
-    let mut img_spec = vec![Complex::default(); spec_len];
-    let mut psf_spec = vec![Complex::default(); spec_len];
-    let mut blurred_channel = vec![0.0_f64; width * height];
-
-    // Precompute PSF spectrum once if all 3 channels share the same kernel.
-    let fill_psf_spec = |c: usize, out_spec: &mut [Complex]| -> Option<()> {
-        let quad = kernel.psf_quadrant(c, cancelled)?;
-        let side = r + 1;
-        let nx = plan.nx;
-        let ny = plan.ny;
-        plan.rfft2_cancellable(out_spec, cancelled, |y, row| {
-            row.fill(0.0);
-            let dy = if y <= r {
-                Some(y)
-            } else if ny - y <= r {
-                Some(ny - y)
-            } else {
-                None
-            };
-            if let Some(dy) = dy {
-                let qrow = &quad[dy * side..(dy + 1) * side];
-                row[0] = qrow[0];
-                for dx in 1..=r {
-                    let v = qrow[dx];
-                    row[dx] = v;
-                    row[nx - dx] = v;
-                }
-            }
-        })
-    };
-
-    if kernel.shared_channels {
-        fill_psf_spec(0, &mut psf_spec)?;
-    }
+    let key = PsfCacheKey::new(settings, pixel_um, full_dims, &plan);
+    let mut psf = PsfSource::new(&kernel, &plan, key, cancelled)?;
+    let half_w = plan.half_w;
+    let mut row_spec = vec![Complex::default(); buf_h * half_w];
+    let mut col_major = vec![Complex::default(); half_w * plan.ny];
+    let mut blurred_channel = vec![0.0; width * height];
+    let source_x: Vec<_> = (0..buf_w)
+        .map(|x| reflect_index(x as isize - pad_left as isize, width))
+        .collect();
+    let source_y = |y: usize| reflect_index(y as isize - pad_top as isize, height);
 
     for c in 0..3 {
         check_cancelled(cancelled).ok()?;
-        if !kernel.shared_channels {
-            fill_psf_spec(c, &mut psf_spec)?;
-        }
-
-        plan.rfft2_cancellable(&mut img_spec, cancelled, |y, row| {
-            if y >= buf_h {
-                row.fill(0.0);
-                return;
-            }
-            let sy = reflect_index(y as isize - pad_top as isize, height);
-            let src_row = &pixels[sy * width..(sy + 1) * width];
-            for (x, slot) in row[..buf_w].iter_mut().enumerate() {
-                let sx = reflect_index(x as isize - pad_left as isize, width);
-                *slot = src_row[sx][c];
-            }
-            row[buf_w..].fill(0.0);
-        })?;
-
-        img_spec
-            .par_chunks_mut(4096)
-            .zip(psf_spec.par_chunks(4096))
-            .try_for_each(|(a, b)| {
-                check_cancelled(cancelled)?;
-                for (dst, &k) in a.iter_mut().zip(b) {
-                    *dst = dst.mul(k);
+        plan.real_rows_forward(&mut row_spec, cancelled, |y, has_next, row| {
+            let row0 = &pixels[source_y(y) * width..][..width];
+            let row1 = &pixels[source_y(y + usize::from(has_next)) * width..][..width];
+            if has_next {
+                for (slot, &x) in row.iter_mut().zip(&source_x) {
+                    *slot = Complex::new(row0[x][c], row1[x][c]);
                 }
-                Ok::<_, ()>(())
-            })
-            .ok()?;
-
-        // Inverse column pass + parallel row pass writing directly into `blurred_channel`.
-        plan.column_pass_cancellable(&mut img_spec, &plan.col_inv, cancelled)?;
-        let nx = plan.nx;
-        let half_w = plan.half_w;
-        blurred_channel
-            .par_chunks_exact_mut(width)
-            .enumerate()
-            .try_for_each_init(
-                || (vec![Complex::default(); nx], vec![Complex::default(); nx]),
-                |(buf, scratch), (y, dst_row)| {
-                    check_cancelled(cancelled)?;
-                    let src_y = y + pad_top;
-                    let row_spec = &img_spec[src_y * half_w..(src_y + 1) * half_w];
-                    buf[0] = row_spec[0];
-                    for k in 1..half_w {
-                        let ak = row_spec[k];
-                        buf[k] = ak;
-                        let nk = nx - k;
-                        if nk != k {
-                            buf[nk] = Complex::new(ak.re, -ak.im);
-                        }
-                    }
-                    plan.row_inv.execute(buf, scratch);
-                    for (x, dst) in dst_row.iter_mut().enumerate() {
-                        *dst = buf[x + pad_left].re;
-                    }
-                    Ok::<_, ()>(())
-                },
-            )
-            .ok()?;
+            } else {
+                for (slot, &x) in row.iter_mut().zip(&source_x) {
+                    *slot = Complex::new(row0[x][c], 0.0);
+                }
+            }
+            row[buf_w..].fill(Complex::default());
+        })?;
+        transpose_blocked(&row_spec, half_w, &mut col_major, plan.ny, buf_h, cancelled)?;
+        plan.convolve_columns(
+            &mut col_major,
+            psf.channel(c, r, &plan, cancelled)?,
+            cancelled,
+        )?;
+        let output_spec = &mut row_spec[..height * half_w];
+        transpose_blocked(
+            &col_major[pad_top..],
+            plan.ny,
+            output_spec,
+            half_w,
+            half_w,
+            cancelled,
+        )?;
+        plan.real_rows_inverse(
+            output_spec,
+            &mut blurred_channel,
+            width,
+            pad_left,
+            cancelled,
+        )?;
 
         let keep = 1.0 - kernel.p_s;
         let p_s = kernel.p_s;
@@ -952,7 +1264,7 @@ mod tests {
     }
 
     #[test]
-    fn diffusion_conserves_energy_and_matches_direct_spatial_convolution() {
+    fn diffusion_conserves_energy() {
         let width = 23;
         let height = 19;
         let pixel_um = 40.0;
@@ -986,67 +1298,187 @@ mod tests {
                 .fold(0.0_f64, f64::max);
             assert!(max_err < 1e-12, "{family:?} uniform drift: {max_err:e}");
         }
+    }
 
-        // Direct spatial convolution comparison on a non-uniform image with a bright highlight.
-        let settings = DiffusionFilterSettings {
-            enabled: true,
-            family: DiffusionFilterFamily::BlackProMist,
-            strength: 0.75,
-            spatial_scale: 1.1,
-            halo_warmth: 0.35,
-        };
-        let mut src = vec![[0.12, 0.18, 0.25]; width * height];
-        for y in 0..height {
-            for x in 0..width {
-                src[y * width + x] = [
-                    0.05 + 0.02 * x as f64,
-                    0.08 + 0.03 * y as f64,
-                    0.10 + 0.01 * (x + y) as f64,
-                ];
-            }
-        }
-        src[9 * width + 11] = [8.0, 6.0, 5.0];
+    #[test]
+    fn packed_ffts_match_direct_convolution_for_odd_and_even_shapes() {
+        let pixel_um = 40.0;
+        let cancelled = AtomicBool::new(false);
+        for (width, height, radius) in [(23, 19, 8), (22, 20, 9), (13, 12, 5), (1, 2, 1), (1, 1, 1)]
+        {
+            let full_dims = [width as u32, height as u32];
+            for (family, shared) in [
+                (DiffusionFilterFamily::Glimmerglass, true),
+                (DiffusionFilterFamily::BlackProMist, false),
+            ] {
+                let settings = DiffusionFilterSettings {
+                    enabled: true,
+                    family,
+                    strength: 0.75,
+                    spatial_scale: 1.1,
+                    halo_warmth: 0.0,
+                };
+                let mut src = vec![[0.0; 3]; width * height];
+                for y in 0..height {
+                    for x in 0..width {
+                        src[y * width + x] = [
+                            0.05 + 0.02 * x as f64,
+                            0.08 + 0.03 * y as f64,
+                            0.10 + 0.01 * (x + y) as f64,
+                        ];
+                    }
+                }
+                src[(height / 2) * width + width / 2] = [8.0, 6.0, 5.0];
 
-        let mut fft_out = src.clone();
-        apply_cancellable(
-            &mut fft_out,
-            width,
-            height,
-            settings,
-            pixel_um,
-            full_dims,
-            BoundaryReflect::ALL,
-            &cancelled,
-        )
-        .unwrap();
+                let mut fft_out = src.clone();
+                apply_cancellable(
+                    &mut fft_out,
+                    width,
+                    height,
+                    settings,
+                    pixel_um,
+                    full_dims,
+                    BoundaryReflect::ALL,
+                    &cancelled,
+                )
+                .unwrap();
 
-        let kernel = DiffusionKernel::new(settings, pixel_um, full_dims).unwrap();
-        let r = kernel.radius as isize;
-        let side = kernel.radius + 1;
-        let mut max_err = 0.0_f64;
-        for c in 0..3 {
-            let quad = kernel.psf_quadrant(c, &cancelled).unwrap();
-            for y in 0..height {
-                for x in 0..width {
-                    let mut conv = 0.0;
-                    for dy in -r..=r {
-                        let sy = reflect_index(y as isize + dy, height);
-                        let qy = dy.unsigned_abs();
-                        for dx in -r..=r {
-                            let sx = reflect_index(x as isize + dx, width);
-                            let qx = dx.unsigned_abs();
-                            conv += src[sy * width + sx][c] * quad[qy * side + qx];
+                let kernel = DiffusionKernel::new(settings, pixel_um, full_dims).unwrap();
+                assert_eq!(kernel.shared_channels, shared);
+                assert_eq!(kernel.radius, radius);
+                let r = radius as isize;
+                let side = radius + 1;
+                let quad = kernel.psf_quadrants::<3>(&cancelled).unwrap();
+                let mut max_err = 0.0_f64;
+                for c in 0..3 {
+                    for y in 0..height {
+                        for x in 0..width {
+                            let mut conv = 0.0;
+                            for dy in -r..=r {
+                                let sy = reflect_index(y as isize + dy, height);
+                                let qy = dy.unsigned_abs();
+                                for dx in -r..=r {
+                                    let sx = reflect_index(x as isize + dx, width);
+                                    let qx = dx.unsigned_abs();
+                                    conv += src[sy * width + sx][c] * quad[qy * side + qx][c];
+                                }
+                            }
+                            let expected =
+                                (1.0 - kernel.p_s) * src[y * width + x][c] + kernel.p_s * conv;
+                            max_err = max_err.max((fft_out[y * width + x][c] - expected).abs());
                         }
                     }
-                    let expected = (1.0 - kernel.p_s) * src[y * width + x][c] + kernel.p_s * conv;
-                    max_err = max_err.max((fft_out[y * width + x][c] - expected).abs());
                 }
+                assert!(
+                    max_err < 1e-12,
+                    "{family:?} {width}x{height}, radius {radius}: FFT vs direct convolution max error {max_err:e}"
+                );
             }
         }
-        assert!(
-            max_err < 1e-12,
-            "FFT vs direct spatial convolution max_err={max_err:e}"
-        );
+    }
+
+    #[test]
+    fn psf_cache_reuses_strength_and_keeps_two_recent_spectra() {
+        let cache = Mutex::new(PsfCache::default());
+        let cancelled = AtomicBool::new(false);
+        let plan = FftPlan2d::new(32, 30);
+        let dims = [24, 20];
+        let pixel_um = 40.0;
+        let base = DiffusionFilterSettings {
+            enabled: true,
+            ..DiffusionFilterSettings::default()
+        };
+        let compute = |settings| {
+            let key = PsfCacheKey::new(settings, pixel_um, dims, &plan);
+            PsfCache::get_or_compute(&cache, key, &cancelled, || {
+                let kernel = DiffusionKernel::new(settings, pixel_um, dims).unwrap();
+                PsfSpectrum::new(&kernel, &plan, &cancelled)
+            })
+            .unwrap()
+        };
+        let initial = compute(base);
+        let enlarger = DiffusionFilterSettings {
+            family: DiffusionFilterFamily::CineBloom,
+            ..base
+        };
+        let second = compute(enlarger);
+        assert!(!Arc::ptr_eq(&initial, &second));
+        assert!(Arc::ptr_eq(
+            &initial,
+            &compute(DiffusionFilterSettings {
+                strength: 1.0,
+                ..base
+            })
+        ));
+        assert!(Arc::ptr_eq(&second, &compute(enlarger)));
+        let third = compute(DiffusionFilterSettings {
+            halo_warmth: 0.25,
+            ..base
+        });
+        assert!(!Arc::ptr_eq(&initial, &third));
+        assert!(Arc::ptr_eq(&second, &compute(enlarger)));
+        assert!(!Arc::ptr_eq(&initial, &compute(base)));
+    }
+
+    #[test]
+    fn concurrent_cache_misses_publish_one_spectrum_and_discard_cancelled_work() {
+        use std::sync::{Barrier, atomic::Ordering};
+
+        let cache = Mutex::new(PsfCache::default());
+        let cancelled = AtomicBool::new(false);
+        let plan = FftPlan2d::new(32, 30);
+        let dims = [24, 20];
+        let pixel_um = 40.0;
+        let settings = DiffusionFilterSettings {
+            enabled: true,
+            ..DiffusionFilterSettings::default()
+        };
+        let key = PsfCacheKey::new(settings, pixel_um, dims, &plan);
+        let kernel = DiffusionKernel::new(settings, pixel_um, dims).unwrap();
+
+        let cancelled_entry = PsfCache::get_or_compute(&cache, key, &cancelled, || {
+            let spectrum = PsfSpectrum::new(&kernel, &plan, &cancelled);
+            cancelled.store(true, Ordering::Relaxed);
+            spectrum
+        });
+        assert!(cancelled_entry.is_none());
+        assert!(cache.lock().unwrap().lookup(key).is_none());
+        cancelled.store(false, Ordering::Relaxed);
+
+        let barrier = Barrier::new(2);
+        let compute = || {
+            PsfCache::get_or_compute(&cache, key, &cancelled, || {
+                barrier.wait();
+                PsfSpectrum::new(&kernel, &plan, &cancelled)
+            })
+            .unwrap()
+        };
+        std::thread::scope(|scope| {
+            let first = scope.spawn(compute);
+            let second = compute();
+            assert!(Arc::ptr_eq(&first.join().unwrap(), &second));
+        });
+    }
+
+    #[test]
+    fn cancellation_interrupts_an_in_flight_fft_pass() {
+        use std::sync::atomic::Ordering;
+
+        let plan = FftPlan2d::new(64, 64);
+        let cancelled = AtomicBool::new(false);
+        let mut rows = vec![Complex::default(); plan.half_w * 64];
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(|| {
+                let result = plan.real_rows_forward(&mut rows, &cancelled, |y, _, buf| {
+                    assert_eq!(y, 0, "cancelled rows must not start another FFT");
+                    buf[0] = Complex::new(1.0, 0.0);
+                    cancelled.store(true, Ordering::Relaxed);
+                });
+                assert!(result.is_none());
+            });
     }
 
     #[test]

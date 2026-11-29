@@ -19,6 +19,7 @@ fn preview_photo() -> Photo {
         }),
         thumbnail: Mutex::new(None),
         preview_negatives: Mutex::default(),
+        detail_negatives: Mutex::default(),
         raw_metadata: None,
         exif: PhotoExif::default(),
         input_color: InputColor::Assumed(InputEncoding::LinearSrgb),
@@ -782,6 +783,7 @@ fn native_region_matches_full_render_including_source_edges() {
         }),
         thumbnail: Mutex::new(None),
         preview_negatives: Mutex::default(),
+        detail_negatives: Mutex::default(),
         raw_metadata: None,
         exif: PhotoExif::default(),
         input_color: InputColor::Assumed(InputEncoding::LinearSrgb),
@@ -855,6 +857,7 @@ fn subnative_region_averages_linear_pixels_and_repeats_partial_edges() {
         linear: Rgb32FImage::from_fn(5, 3, |x, y| Rgb([(x + y) as f32 / 8.0; 3])),
         thumbnail: Mutex::new(None),
         preview_negatives: Mutex::default(),
+        detail_negatives: Mutex::default(),
         raw_metadata: None,
         exif: PhotoExif::default(),
         input_color: InputColor::Assumed(InputEncoding::LinearSrgb),
@@ -2281,6 +2284,7 @@ fn full_resolution_export_agrees_with_preview_and_can_be_reopened() {
         linear: ImageBuffer::from_pixel(4, 2, Rgb([0.18, 0.32, 0.12])),
         thumbnail: Mutex::new(None),
         preview_negatives: Mutex::default(),
+        detail_negatives: Mutex::default(),
         raw_metadata: None,
         exif: PhotoExif::default(),
         input_color: InputColor::Assumed(InputEncoding::LinearSrgb),
@@ -3151,4 +3155,292 @@ fn enlarger_diffusion_reuses_negative_cache_and_skips_direct_scan() {
             .preview_region(Rotation::None, None, region, Some(&direct_on), &cancelled)
             .unwrap()
     );
+}
+
+#[test]
+fn batched_detail_matches_individual_tiles_with_all_spatial_stages_and_gutters() {
+    use crate::engine::{DiffusionFilterFamily, DiffusionFilterSettings};
+
+    let photo = Photo::from_raster(
+        Rgb32FImage::from_fn(1044, 1555, |x, y| {
+            let bright = if x % 233 < 4 && y % 177 < 7 {
+                5.0
+            } else {
+                0.01
+            };
+            Rgb([
+                bright + (x % 147) as f32 * 0.003,
+                bright + (y % 159) as f32 * 0.002,
+                bright + ((x ^ y) % 83) as f32 * 0.004,
+            ])
+        }),
+        InputColor::Assumed(InputEncoding::LinearSrgb),
+        32,
+    );
+    let crop = Some(CropRect {
+        x: 7,
+        y: 9,
+        width: 1536,
+        height: 1024,
+    });
+    let rotation = Rotation::Cw90;
+    let regions = (0..2)
+        .flat_map(|y| {
+            (0..3).map(move |x| PreviewRegion {
+                x: x * 256 - 1,
+                y: y * 256 - 1,
+                width: 258,
+                height: 258,
+                stride: 2,
+            })
+        })
+        .rev()
+        .collect::<Vec<_>>();
+    let engine = Engine::new_with_seed(
+        Settings {
+            film: 10,
+            spatial: SpatialSettings {
+                camera_diffusion: DiffusionFilterSettings {
+                    enabled: true,
+                    family: DiffusionFilterFamily::BlackProMist,
+                    strength: 0.75,
+                    spatial_scale: 0.37,
+                    halo_warmth: 0.3,
+                },
+                enlarger_diffusion: DiffusionFilterSettings {
+                    enabled: true,
+                    family: DiffusionFilterFamily::CineBloom,
+                    strength: 0.5,
+                    spatial_scale: 0.25,
+                    halo_warmth: -0.2,
+                },
+                halation_enabled: true,
+                halation_amount: 4.0,
+                scatter_enabled: true,
+                grain_enabled: true,
+                dir_diffusion_enabled: true,
+                print_glare_enabled: true,
+                print_glare_percent: 0.15,
+                ..SpatialSettings::default()
+            },
+            scanner: ScannerSettings {
+                unsharp_enabled: true,
+                unsharp_sigma: 2.0,
+                unsharp_amount: 0.8,
+                ..ScannerSettings::default()
+            },
+            ..Settings::default()
+        },
+        42,
+    )
+    .unwrap();
+    let cancelled = AtomicBool::new(false);
+    let batch = photo
+        .preview_regions_batch(rotation, crop, &regions, Some(&engine), &cancelled)
+        .unwrap();
+    assert_eq!(batch.len(), 6);
+    assert_eq!(
+        photo
+            .detail_negatives
+            .lock()
+            .unwrap()
+            .ready
+            .as_ref()
+            .unwrap()
+            .key
+            .enlarger_rect,
+        CropRect::full(768, 512),
+        "the batch must develop the viewport as one region",
+    );
+    for (&region, actual) in regions.iter().zip(batch) {
+        let expected = photo
+            .preview_region(rotation, crop, region, Some(&engine), &cancelled)
+            .unwrap();
+        assert_eq!(actual.dimensions(), (258, 258));
+        assert!(actual == expected, "tile at ({}, {})", region.x, region.y);
+    }
+}
+
+#[test]
+fn detail_negative_cache_reuses_print_and_enlarger_edits_and_rebuilds_film_edits() {
+    use crate::engine::DiffusionFilterSettings;
+
+    let photo = preview_photo();
+    let cancelled = AtomicBool::new(false);
+    let region = PreviewRegion {
+        x: -1,
+        y: -1,
+        width: 24,
+        height: 18,
+        stride: 2,
+    };
+    let filter = DiffusionFilterSettings {
+        enabled: true,
+        ..DiffusionFilterSettings::default()
+    };
+    let spatial = SpatialSettings {
+        camera_diffusion: filter,
+        enlarger_diffusion: filter,
+        halation_enabled: true,
+        dir_diffusion_enabled: true,
+        grain_enabled: true,
+        ..SpatialSettings::default()
+    };
+    let base = Settings {
+        spatial,
+        ..Settings::default()
+    };
+    let render = |settings| {
+        let engine = Engine::new_with_seed(settings, 42).unwrap();
+        let image = photo
+            .preview_region(Rotation::None, None, region, Some(&engine), &cancelled)
+            .unwrap();
+        let densities = photo
+            .detail_negatives
+            .lock()
+            .unwrap()
+            .ready
+            .as_ref()
+            .unwrap()
+            .densities
+            .clone();
+        (image, densities)
+    };
+
+    let (before, negative) = render(base);
+    for edited in [
+        Settings {
+            print_ev: 1.0,
+            ..base
+        },
+        Settings {
+            spatial: SpatialSettings {
+                enlarger_diffusion: DiffusionFilterSettings {
+                    strength: 1.0,
+                    ..filter
+                },
+                ..spatial
+            },
+            ..base
+        },
+    ] {
+        let (after, cached) = render(edited);
+        assert!(Arc::ptr_eq(&negative, &cached));
+        assert_ne!(before, after);
+    }
+
+    for edited in [
+        Settings { film: 10, ..base },
+        Settings {
+            camera_ev: 1.0,
+            ..base
+        },
+        Settings {
+            spatial: SpatialSettings {
+                camera_diffusion: DiffusionFilterSettings {
+                    strength: 1.0,
+                    ..filter
+                },
+                ..spatial
+            },
+            ..base
+        },
+    ] {
+        let (_, cached) = render(edited);
+        assert!(!Arc::ptr_eq(&negative, &cached));
+    }
+}
+
+#[test]
+#[ignore = "release-mode rendering benchmark"]
+fn optical_diffusion_preview_timings() {
+    use crate::engine::{DiffusionFilterFamily, DiffusionFilterSettings};
+    use std::time::Instant;
+
+    let make_photo = |width, height| {
+        let linear = Rgb32FImage::from_fn(width, height, |x, y| {
+            let v = if (x % 331) < 9 && (y % 227) < 9 {
+                4.0
+            } else {
+                0.08
+            };
+            Rgb([
+                v + 0.0003 * (x % 641) as f32,
+                v + 0.0006 * (y % 353) as f32,
+                v,
+            ])
+        });
+        Photo::from_raster(linear, InputColor::Assumed(InputEncoding::LinearSrgb), 32)
+    };
+    let photo = make_photo(6000, 4000);
+    let viewport = make_photo(2000, 1333);
+    let cancelled = AtomicBool::new(false);
+    let fit_regions = (0..4)
+        .flat_map(|y| {
+            (0..6).map(move |x| PreviewRegion {
+                x: i64::from(x * 256) - 1,
+                y: i64::from(y * 256) - 1,
+                width: 256.min(1500 - x * 256) + 2,
+                height: 256.min(1000 - y * 256) + 2,
+                stride: 4,
+            })
+        })
+        .collect::<Vec<_>>();
+
+    for family in [
+        DiffusionFilterFamily::BlackProMist,
+        DiffusionFilterFamily::CineBloom,
+    ] {
+        let settings = Settings {
+            spatial: SpatialSettings {
+                camera_diffusion: DiffusionFilterSettings {
+                    enabled: true,
+                    family,
+                    strength: 0.75,
+                    spatial_scale: 1.0,
+                    halo_warmth: 0.0,
+                },
+                ..SpatialSettings::default()
+            },
+            ..Settings::default()
+        };
+        let engine = Engine::new_with_seed(settings, 42).unwrap();
+
+        let start = Instant::now();
+        let overview = photo
+            .preview_cancellable(800, Rotation::None, None, Some(&engine), &cancelled)
+            .unwrap();
+        let overview_ms = start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(overview.dimensions(), (800, 533));
+
+        let start = Instant::now();
+        let fit = photo
+            .preview_regions_batch(
+                Rotation::None,
+                None,
+                &fit_regions,
+                Some(&engine),
+                &cancelled,
+            )
+            .unwrap();
+        let fit_ms = start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(fit.len(), 24);
+
+        let start = Instant::now();
+        let region = PreviewRegion {
+            x: 0,
+            y: 0,
+            width: 2000,
+            height: 1333,
+            stride: 1,
+        };
+        let image = viewport
+            .preview_region(Rotation::None, None, region, Some(&engine), &cancelled)
+            .unwrap();
+        let viewport_ms = start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(image.dimensions(), (2000, 1333));
+        println!(
+            "{family:?}: overview {overview_ms:.3} ms, 24 fit tiles {fit_ms:.3} ms, viewport {viewport_ms:.3} ms"
+        );
+    }
 }

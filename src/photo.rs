@@ -234,6 +234,23 @@ impl CropRect {
         }
     }
 
+    fn union(self, other: Self) -> Self {
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        let right = (self.x + self.width).max(other.x + other.width);
+        let bottom = (self.y + self.height).max(other.y + other.height);
+        Self {
+            x,
+            y,
+            width: right - x,
+            height: bottom - y,
+        }
+    }
+
+    fn pixels(self) -> u64 {
+        u64::from(self.width) * u64::from(self.height)
+    }
+
     fn pixel_index(self, x: u32, y: u32) -> usize {
         (y - self.y) as usize * self.width as usize + (x - self.x) as usize
     }
@@ -249,7 +266,8 @@ struct Thumbnail {
 pub struct Photo {
     linear: Rgb32FImage,
     thumbnail: Mutex<Option<Thumbnail>>,
-    preview_negatives: Mutex<PreviewNegativeCache>,
+    preview_negatives: Mutex<NegativeCache<PreviewNegativeKey>>,
+    detail_negatives: Mutex<NegativeCache<DetailNegativeKey>>,
     raw_metadata: Option<RawMetadata>,
     exif: PhotoExif,
     pub input_color: InputColor,
@@ -258,6 +276,8 @@ pub struct Photo {
 
 // Above the overview size, the per-pixel path avoids allocating a density buffer.
 const MAX_CACHED_PREVIEW_PIXELS: u64 = 800 * 800;
+const MAX_CACHED_DETAIL_PIXELS: u64 = 2_048 * 1_536;
+const MAX_BATCH_PADDED_PIXELS: u64 = 36_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PreviewNegativeKey {
@@ -267,19 +287,34 @@ struct PreviewNegativeKey {
     negative: NegativeKey,
 }
 
-struct PreviewNegative {
-    key: PreviewNegativeKey,
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DetailNegativeKey {
+    grid: SampleGrid,
+    enlarger_rect: CropRect,
+    negative: NegativeKey,
+}
+
+struct CachedNegative<K> {
+    key: K,
     densities: Arc<Vec<[f64; 3]>>,
 }
 
-#[derive(Default)]
-struct PreviewNegativeCache {
-    requested: Option<PreviewNegativeKey>,
-    ready: Option<PreviewNegative>,
+struct NegativeCache<K> {
+    requested: Option<K>,
+    ready: Option<CachedNegative<K>>,
 }
 
-impl PreviewNegativeCache {
-    fn lookup(&mut self, key: PreviewNegativeKey) -> Option<Arc<Vec<[f64; 3]>>> {
+impl<K> Default for NegativeCache<K> {
+    fn default() -> Self {
+        Self {
+            requested: None,
+            ready: None,
+        }
+    }
+}
+
+impl<K: Copy + Eq> NegativeCache<K> {
+    fn lookup(&mut self, key: K) -> Option<Arc<Vec<[f64; 3]>>> {
         self.requested = Some(key);
         self.ready
             .as_ref()
@@ -287,16 +322,11 @@ impl PreviewNegativeCache {
             .map(|entry| entry.densities.clone())
     }
 
-    fn publish(
-        &mut self,
-        key: PreviewNegativeKey,
-        densities: &Arc<Vec<[f64; 3]>>,
-        cancelled: &AtomicBool,
-    ) {
+    fn publish(&mut self, key: K, densities: &Arc<Vec<[f64; 3]>>, cancelled: &AtomicBool) {
         // An older miss can finish after a newer request. Its buffer is still
         // valid for its own render, but should not displace the newer key.
         if self.requested == Some(key) && !cancelled.load(Ordering::Relaxed) {
-            self.ready = Some(PreviewNegative {
+            self.ready = Some(CachedNegative {
                 key,
                 densities: densities.clone(),
             });
@@ -315,7 +345,32 @@ pub struct PreviewRegion {
     pub stride: u32,
 }
 
-#[derive(Clone, Copy)]
+impl PreviewRegion {
+    fn interior(self, dims: (u32, u32)) -> Option<CropRect> {
+        if self.width == 0 || self.height == 0 {
+            return None;
+        }
+        let (x, y) = self.coordinate(0, 0, dims);
+        let (right, bottom) = self.coordinate(self.width - 1, self.height - 1, dims);
+        Some(CropRect {
+            x,
+            y,
+            width: right - x + 1,
+            height: bottom - y + 1,
+        })
+    }
+
+    fn coordinate(self, x: u32, y: u32, (width, height): (u32, u32)) -> (u32, u32) {
+        let coordinate = |origin: i64, offset: u32, size: u32| {
+            origin
+                .saturating_add(i64::from(offset))
+                .clamp(0, i64::from(size) - 1) as u32
+        };
+        (coordinate(self.x, x, width), coordinate(self.y, y, height))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct SampleGrid {
     rotation: Rotation,
     crop: CropRect,
@@ -370,8 +425,44 @@ impl SampleGrid {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SpatialTilePlan {
+    grid: SampleGrid,
+    pixel_um: f64,
+    neg_pad: u32,
+    enlarger_pad: u32,
+    scan_pad: u32,
+    unsharp: Option<(f64, f64)>,
+}
+
+impl SpatialTilePlan {
+    fn new(grid: SampleGrid, full_pixel_um: f64, engine: &Engine) -> Self {
+        let stride = f64::from(grid.stride);
+        let pixel_um = full_pixel_um * stride;
+        let (width, height) = grid.dimensions();
+        let dims = [width, height];
+        let unsharp = engine
+            .unsharp_mask()
+            .map(|(sigma, amount)| (sigma / stride, amount));
+        Self {
+            grid,
+            pixel_um,
+            neg_pad: engine.spatial_padding_px(pixel_um, dims),
+            enlarger_pad: engine.enlarger_diffusion_padding_px(pixel_um, dims),
+            scan_pad: unsharp.map_or(0, |(sigma, _)| engine.unsharp_padding_px(sigma)),
+            unsharp,
+        }
+    }
+
+    fn total_pad(self) -> u32 {
+        self.neg_pad
+            .saturating_add(self.enlarger_pad)
+            .saturating_add(self.scan_pad)
+    }
+}
+
 enum SpatialTileStage {
-    Negative(Vec<[f64; 3]>),
+    Negative(Arc<Vec<[f64; 3]>>),
     PrintRaw(Vec<[f64; 3]>),
 }
 
@@ -429,7 +520,9 @@ impl SpatialTile {
     ) -> Option<Vec<[f64; 3]>> {
         let Self { rect, stage, glare } = self;
         let mut pixels = match stage {
-            SpatialTileStage::Negative(mut pixels) => {
+            SpatialTileStage::Negative(pixels) => {
+                check_cancelled(cancelled).ok()?;
+                let mut pixels = Arc::unwrap_or_clone(pixels);
                 pixels
                     .par_chunks_exact_mut(rect.width as usize)
                     .enumerate()
@@ -778,6 +871,7 @@ impl Photo {
                 linear,
                 thumbnail: Mutex::new(None),
                 preview_negatives: Mutex::default(),
+                detail_negatives: Mutex::default(),
                 raw_metadata: Some(metadata),
                 exif,
                 input_color: InputColor::RawAces,
@@ -859,6 +953,7 @@ impl Photo {
             linear,
             thumbnail: Mutex::new(None),
             preview_negatives: Mutex::default(),
+            detail_negatives: Mutex::default(),
             raw_metadata: None,
             exif: PhotoExif::default(),
             input_color,
@@ -1164,7 +1259,7 @@ impl Photo {
                     width,
                     height,
                     preview_pixel_um,
-                    &densities,
+                    densities,
                     cancelled,
                 );
             }
@@ -1177,7 +1272,7 @@ impl Photo {
                     width,
                     height,
                     preview_pixel_um,
-                    &densities,
+                    Arc::new(densities),
                     cancelled,
                 );
             }
@@ -1196,78 +1291,177 @@ impl Photo {
         engine: Option<&Engine>,
         cancelled: &AtomicBool,
     ) -> Option<RgbaImage> {
-        let rect = self
+        let grid = self.preview_grid(rotation, crop, region.stride, cancelled)?;
+        let dims = grid.dimensions();
+        let Some(interior) = region.interior(dims) else {
+            return Some(RgbaImage::new(region.width, region.height));
+        };
+        if let Some(engine) =
+            engine.filter(|e| e.has_spatial_effects() || e.unsharp_mask().is_some())
+        {
+            let plan = SpatialTilePlan::new(grid, self.full_pixel_size_um(engine), engine);
+            return self.render_spatial_preview(plan, interior, region, engine, cancelled);
+        }
+        render_linear_display(region.width, region.height, engine, cancelled, |x, y| {
+            let (x, y) = region.coordinate(x, y, dims);
+            grid.sample(&self.linear, x, y)
+        })
+    }
+
+    fn preview_grid(
+        &self,
+        rotation: Rotation,
+        crop: Option<CropRect>,
+        stride: u32,
+        cancelled: &AtomicBool,
+    ) -> Option<SampleGrid> {
+        check_cancelled(cancelled).ok()?;
+        if stride == 0 {
+            return None;
+        }
+        let crop = self
             .resolve_crop(rotation, crop)
             .ok()?
             .unwrap_or_else(|| self.rotated_full_rect(rotation));
-        if region.stride == 0 || cancelled.load(Ordering::Relaxed) {
-            return None;
-        }
-        if region.width == 0 || region.height == 0 {
-            return Some(RgbaImage::new(region.width, region.height));
-        }
+        Some(SampleGrid {
+            rotation,
+            crop,
+            stride,
+        })
+    }
+
+    pub(crate) fn preview_region_padding(
+        &self,
+        rotation: Rotation,
+        crop: CropRect,
+        stride: u32,
+        engine: &Engine,
+    ) -> u32 {
         let grid = SampleGrid {
             rotation,
-            crop: rect,
-            stride: region.stride,
+            crop,
+            stride,
         };
-        let (width, height) = grid.dimensions();
-        let sample_coordinate = |origin: i64, offset, size| {
-            origin
-                .saturating_add(i64::from(offset))
-                .clamp(0, i64::from(size) - 1) as u32
+        SpatialTilePlan::new(grid, self.full_pixel_size_um(engine), engine).total_pad()
+    }
+
+    pub fn preview_regions_batch(
+        &self,
+        rotation: Rotation,
+        crop: Option<CropRect>,
+        regions: &[PreviewRegion],
+        engine: Option<&Engine>,
+        cancelled: &AtomicBool,
+    ) -> Option<Vec<RgbaImage>> {
+        check_cancelled(cancelled).ok()?;
+        let spatial = engine.filter(|e| e.has_spatial_effects() || e.unsharp_mask().is_some());
+        let Some(engine) = spatial
+            .filter(|_| regions.len() > 1 && regions.iter().all(|r| r.stride == regions[0].stride))
+        else {
+            return regions
+                .iter()
+                .map(|&r| self.preview_region(rotation, crop, r, engine, cancelled))
+                .collect();
         };
-        let sample_x = |x| sample_coordinate(region.x, x, width);
-        let sample_y = |y| sample_coordinate(region.y, y, height);
-        let unsharp = engine
-            .and_then(Engine::unsharp_mask)
-            .map(|(sigma, amount)| (sigma / f64::from(region.stride), amount));
-        if let Some(engine) =
-            engine.filter(|engine| engine.has_spatial_effects() || unsharp.is_some())
-        {
-            let pixel_um = self.full_pixel_size_um(engine) * f64::from(region.stride);
-            let grid_dims = [width, height];
-            let x = sample_x(0);
-            let y = sample_y(0);
-            let interior = CropRect {
-                x,
-                y,
-                width: sample_x(region.width - 1) - x + 1,
-                height: sample_y(region.height - 1) - y + 1,
-            };
-            let neg_pad = engine.spatial_padding_px(pixel_um, grid_dims);
-            let enlarger_pad = engine.enlarger_diffusion_padding_px(pixel_um, grid_dims);
-            if let Some(mask @ (sigma, _)) = unsharp {
-                let expanded = interior.padded(engine.unsharp_padding_px(sigma), (width, height));
-                let tile = self.develop_spatial_tile(
-                    grid,
-                    expanded,
-                    neg_pad,
-                    enlarger_pad,
-                    pixel_um,
-                    engine,
-                    cancelled,
-                )?;
-                let pixels = tile.sharpen(interior, mask, engine, None, cancelled)?;
-                return render_display(region.width, region.height, cancelled, |x, y| {
-                    encode_scan(pixels[interior.pixel_index(sample_x(x), sample_y(y))])
-                });
+        let grid = self.preview_grid(rotation, crop, regions[0].stride, cancelled)?;
+        let plan = SpatialTilePlan::new(grid, self.full_pixel_size_um(engine), engine);
+        let dims = grid.dimensions();
+        let mut images = vec![None; regions.len()];
+        let mut interiors = Vec::with_capacity(regions.len());
+        for (i, &region) in regions.iter().enumerate() {
+            if let Some(interior) = region.interior(dims) {
+                interiors.push((i, interior));
+            } else {
+                images[i] = Some(RgbaImage::new(region.width, region.height));
             }
-            let tile = self.develop_spatial_tile(
-                grid,
-                interior,
-                neg_pad,
-                enlarger_pad,
-                pixel_um,
-                engine,
-                cancelled,
-            )?;
+        }
+
+        let pad = plan.total_pad();
+        let padded_pixels = |rect: CropRect| rect.padded(pad, dims).pixels();
+        if let Some(union) = interiors
+            .iter()
+            .map(|&(_, rect)| rect)
+            .reduce(CropRect::union)
+            && padded_pixels(union) > MAX_BATCH_PADDED_PIXELS
+        {
+            // Keep adjacent rows together when the viewport exceeds the batch limit.
+            interiors.sort_by_key(|&(_, rect)| (rect.y, rect.x));
+        }
+        let mut remaining = interiors.as_slice();
+        while let Some(&(_, first)) = remaining.first() {
+            let mut union = first;
+            let mut individual_pixels = u128::from(padded_pixels(first));
+            let mut count = 1;
+            for &(_, rect) in &remaining[1..] {
+                let candidate = union.union(rect);
+                if padded_pixels(candidate) > MAX_BATCH_PADDED_PIXELS {
+                    break;
+                }
+                union = candidate;
+                individual_pixels += u128::from(padded_pixels(rect));
+                count += 1;
+            }
+            let (group, rest) = remaining.split_at(count);
+            remaining = rest;
+            if count > 1 && u128::from(padded_pixels(union)) * 4 <= individual_pixels * 3 {
+                let union_region = PreviewRegion {
+                    x: i64::from(union.x),
+                    y: i64::from(union.y),
+                    width: union.width,
+                    height: union.height,
+                    stride: grid.stride,
+                };
+                let rendered =
+                    self.render_spatial_preview(plan, union, union_region, engine, cancelled)?;
+                for &(i, _) in group {
+                    let region = regions[i];
+                    images[i] = Some(render_rgba(
+                        region.width,
+                        region.height,
+                        cancelled,
+                        |x, y| {
+                            let (x, y) = region.coordinate(x, y, dims);
+                            rendered[(x - union.x, y - union.y)].0
+                        },
+                    )?);
+                }
+            } else {
+                for &(i, rect) in group {
+                    images[i] = Some(
+                        self.render_spatial_preview(plan, rect, regions[i], engine, cancelled)?,
+                    );
+                }
+            }
+        }
+        images.into_iter().collect()
+    }
+
+    fn render_spatial_preview(
+        &self,
+        plan: SpatialTilePlan,
+        interior: CropRect,
+        region: PreviewRegion,
+        engine: &Engine,
+        cancelled: &AtomicBool,
+    ) -> Option<RgbaImage> {
+        let dims = plan.grid.dimensions();
+        let tile = self.develop_spatial_tile(
+            plan,
+            interior.padded(plan.scan_pad, dims),
+            engine,
+            cancelled,
+            true,
+        )?;
+        if let Some(mask) = plan.unsharp {
+            let pixels = tile.sharpen(interior, mask, engine, None, cancelled)?;
             return render_display(region.width, region.height, cancelled, |x, y| {
-                tile.render(engine, sample_x(x), sample_y(y))
+                let (x, y) = region.coordinate(x, y, dims);
+                encode_scan(pixels[interior.pixel_index(x, y)])
             });
         }
-        render_linear_display(region.width, region.height, engine, cancelled, |x, y| {
-            grid.sample(&self.linear, sample_x(x), sample_y(y))
+        render_display(region.width, region.height, cancelled, |x, y| {
+            let (x, y) = region.coordinate(x, y, dims);
+            tile.render(engine, x, y)
         })
     }
 
@@ -1293,23 +1487,34 @@ impl Photo {
         Some(samples)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn develop_spatial_tile(
+    fn develop_tile_negative(
         &self,
-        grid: SampleGrid,
-        interior: CropRect,
-        neg_pad: u32,
-        enlarger_pad: u32,
-        pixel_um: f64,
+        plan: SpatialTilePlan,
+        enlarger_rect: CropRect,
         engine: &Engine,
         cancelled: &AtomicBool,
-    ) -> Option<SpatialTile> {
-        let dims = grid.dimensions();
-        let full_dims = [dims.0, dims.1];
-        let enlarger_rect = interior.padded(enlarger_pad, dims);
-        let neg_rect = enlarger_rect.padded(neg_pad, dims);
+        cache_negative: bool,
+    ) -> Option<Arc<Vec<[f64; 3]>>> {
+        let grid = plan.grid;
+        let (width, height) = grid.dimensions();
+        let key =
+            (cache_negative && enlarger_rect.pixels() <= MAX_CACHED_DETAIL_PIXELS).then(|| {
+                DetailNegativeKey {
+                    grid,
+                    enlarger_rect,
+                    negative: engine.negative_key(),
+                }
+            });
+        if let Some(key) = key {
+            let mut cache = self.detail_negatives.lock().unwrap();
+            check_cancelled(cancelled).ok()?;
+            if let Some(densities) = cache.lookup(key) {
+                return Some(densities);
+            }
+        }
+        let neg_rect = enlarger_rect.padded(plan.neg_pad, (width, height));
         let densities = self.sample_grid(grid, neg_rect, cancelled)?;
-        let densities = engine.develop_negative_tile_cancellable(
+        let densities = Arc::new(engine.develop_negative_tile_cancellable(
             densities,
             [neg_rect.x, neg_rect.y, neg_rect.width, neg_rect.height],
             [
@@ -1318,11 +1523,33 @@ impl Photo {
                 enlarger_rect.width,
                 enlarger_rect.height,
             ],
-            full_dims,
-            pixel_um,
+            [width, height],
+            plan.pixel_um,
             grid.origin(0, 0),
             cancelled,
-        )?;
+        )?);
+        if let Some(key) = key {
+            self.detail_negatives
+                .lock()
+                .unwrap()
+                .publish(key, &densities, cancelled);
+        }
+        Some(densities)
+    }
+
+    fn develop_spatial_tile(
+        &self,
+        plan: SpatialTilePlan,
+        interior: CropRect,
+        engine: &Engine,
+        cancelled: &AtomicBool,
+        cache_negative: bool,
+    ) -> Option<SpatialTile> {
+        let grid = plan.grid;
+        let dims = grid.dimensions();
+        let enlarger_rect = interior.padded(plan.enlarger_pad, dims);
+        let densities =
+            self.develop_tile_negative(plan, enlarger_rect, engine, cancelled, cache_negative)?;
         let stage = if engine.has_active_enlarger_diffusion() {
             let print_raw = engine.expose_and_diffuse_print_cancellable(
                 &densities,
@@ -1333,8 +1560,8 @@ impl Photo {
                     enlarger_rect.height,
                 ],
                 [interior.x, interior.y, interior.width, interior.height],
-                full_dims,
-                pixel_um,
+                [dims.0, dims.1],
+                plan.pixel_um,
                 cancelled,
             )?;
             SpatialTileStage::PrintRaw(print_raw)
@@ -1496,15 +1723,8 @@ impl Photo {
         const SCRATCH_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 
         let crop = grid.crop;
-        let pixel_um = self.full_pixel_size_um(engine);
-        let grid_dims = [crop.width, crop.height];
-        let neg_pad = engine.spatial_padding_px(pixel_um, grid_dims);
-        let enlarger_pad = engine.enlarger_diffusion_padding_px(pixel_um, grid_dims);
-        let unsharp = engine.unsharp_mask();
-        let scan_pad = unsharp.map_or(0, |(sigma, _)| engine.unsharp_padding_px(sigma));
-        let total_pad = neg_pad
-            .saturating_add(enlarger_pad)
-            .saturating_add(scan_pad);
+        let plan = SpatialTilePlan::new(grid, self.full_pixel_size_um(engine), engine);
+        let total_pad = plan.total_pad();
         let base = (total_pad.saturating_mul(2)).clamp(512, 2048);
         let tile_side = |size: u32| {
             if total_pad >= size.saturating_sub(base) {
@@ -1556,29 +1776,28 @@ impl Photo {
         // concurrent tiles according to their padded footprint.
         let padded_side =
             |tile: u32, size| tile.saturating_add(total_pad.saturating_mul(2)).min(size);
-        let padded_pixels = u64::from(padded_side(tile_width, crop.width))
-            * u64::from(padded_side(tile_height, crop.height));
-        // The unsharp pass holds RGB and up to three input/output channel pairs.
-        let bytes_per_pixel = engine
-            .spatial_tile_bytes_per_pixel()
-            .max(if unsharp.is_some() { 72 } else { 0 });
-        let tile_bytes = padded_pixels.saturating_mul(bytes_per_pixel);
+        let tile_bytes = engine.spatial_tile_scratch_bytes(
+            [
+                padded_side(tile_width, crop.width),
+                padded_side(tile_height, crop.height),
+            ],
+            [crop.width, crop.height],
+            plan.pixel_um,
+        );
         let workers = (SCRATCH_BUDGET_BYTES / tile_bytes).max(1) as usize;
         for batch in tiles.chunks_mut(workers) {
             batch.par_iter_mut().try_for_each(|(interior, rows)| {
                 progress.check_cancelled()?;
                 let tile = self
                     .develop_spatial_tile(
-                        grid,
-                        interior.padded(scan_pad, grid.dimensions()),
-                        neg_pad,
-                        enlarger_pad,
-                        pixel_um,
+                        plan,
+                        interior.padded(plan.scan_pad, grid.dimensions()),
                         engine,
                         &progress.cancelled,
+                        false,
                     )
                     .ok_or_else(|| CANCELLED.to_owned())?;
-                let tile = if let Some(mask) = unsharp {
+                let tile = if let Some(mask) = plan.unsharp {
                     let pixels = tile
                         .sharpen(
                             *interior,
@@ -1636,7 +1855,7 @@ fn render_preview_densities(
     width: u32,
     height: u32,
     pixel_um: f64,
-    densities: &[[f64; 3]],
+    densities: Arc<Vec<[f64; 3]>>,
     cancelled: &AtomicBool,
 ) -> Option<RgbaImage> {
     if cancelled.load(Ordering::Relaxed) {
@@ -1655,7 +1874,7 @@ fn render_preview_densities(
     )?;
     let enlarger_raw = if engine.has_active_enlarger_diffusion() {
         Some(engine.expose_and_diffuse_print_cancellable(
-            densities,
+            &densities,
             [0, 0, width, height],
             [0, 0, width, height],
             [width, height],
@@ -1670,7 +1889,7 @@ fn render_preview_densities(
         let rect = CropRect::full(width, height);
         let stage = match enlarger_raw {
             Some(print_raw) => SpatialTileStage::PrintRaw(print_raw),
-            None => SpatialTileStage::Negative(densities.to_vec()),
+            None => SpatialTileStage::Negative(densities),
         };
         let tile = SpatialTile { rect, stage, glare };
         let pixels = tile.sharpen(rect, (sigma * scale, amount), engine, None, cancelled)?;
@@ -1741,24 +1960,33 @@ fn render_display(
     cancelled: &AtomicBool,
     encoded_pixel: impl Fn(u32, u32) -> [f64; 3] + Sync,
 ) -> Option<RgbaImage> {
-    let check = || (!cancelled.load(Ordering::Relaxed)).then_some(()).ok_or(());
-    check().ok()?;
+    render_rgba(width, height, cancelled, |x, y| {
+        let [r, g, b] = encoded_pixel(x, y).map(|value| (255. * value.clamp(0., 1.)).round() as u8);
+        [r, g, b, 255]
+    })
+}
+
+fn render_rgba(
+    width: u32,
+    height: u32,
+    cancelled: &AtomicBool,
+    pixel_at: impl Fn(u32, u32) -> [u8; 4] + Sync,
+) -> Option<RgbaImage> {
+    check_cancelled(cancelled).ok()?;
     let mut output = RgbaImage::new(width, height);
     let samples: &mut [u8] = output.as_mut();
     samples
         .par_chunks_exact_mut(width as usize * 4)
         .enumerate()
-        .try_for_each(|(y, row)| -> Result<(), ()> {
-            check()?;
+        .try_for_each(|(y, row)| {
+            check_cancelled(cancelled)?;
             for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
-                let encoded = encoded_pixel(x as u32, y as u32);
-                let [r, g, b] = encoded.map(|value| (255. * value.clamp(0., 1.)).round() as u8);
-                pixel.copy_from_slice(&[r, g, b, 255]);
+                pixel.copy_from_slice(&pixel_at(x as u32, y as u32));
             }
-            Ok(())
+            Ok::<_, ()>(())
         })
         .ok()?;
-    check().ok()?;
+    check_cancelled(cancelled).ok()?;
     Some(output)
 }
 

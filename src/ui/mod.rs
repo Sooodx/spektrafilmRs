@@ -1351,19 +1351,16 @@ impl Darkroom {
         let settings = self.settings;
         let effect_seed = self.effect_seed;
         let display_profile = self.display_profile.clone();
+        let cached = self.canvas.cached_engine(settings, effect_seed);
         let job = cx.background_executor().spawn(async move {
-            let engine = Engine::new_with_seed(settings, effect_seed)?;
-            Ok::<_, String>(
-                photo
-                    .preview_cancellable(
-                        PREVIEW_MAX_SIDE,
-                        rotation,
-                        crop,
-                        Some(&engine),
-                        &cancelled,
-                    )
-                    .map(|image| render_image(image, display_profile.as_deref())),
-            )
+            let engine = match cached {
+                Some(engine) => engine,
+                None => Arc::new(Engine::new_with_seed(settings, effect_seed)?),
+            };
+            let image = photo
+                .preview_cancellable(PREVIEW_MAX_SIDE, rotation, crop, Some(&engine), &cancelled)
+                .map(|image| render_image(image, display_profile.as_deref()));
+            Ok::<_, String>((engine, image))
         });
         cx.spawn_in(window, async move |view, cx| {
             let result = job.await;
@@ -1374,12 +1371,14 @@ impl Darkroom {
                     // Edits that arrive during a render replace its queued successor.
                     if revision == this.preview_revision {
                         match result {
-                            Ok(Some(image)) => {
-                                if let Some(old) = this.processed.replace(image) {
+                            Ok((engine, image)) => {
+                                this.canvas.cache_engine(settings, effect_seed, engine);
+                                if let Some(image) = image
+                                    && let Some(old) = this.processed.replace(image)
+                                {
                                     let _ = window.drop_image(old);
                                 }
                             }
-                            Ok(None) => {}
                             Err(error) => {
                                 this.preview_error = Some(format!("预览失败：{error}"));
                             }
@@ -1913,15 +1912,26 @@ impl Darkroom {
 }
 
 pub(super) fn render_image(
-    mut image: RgbaImage,
+    image: RgbaImage,
     display_profile: Option<&DisplayProfile>,
 ) -> Arc<RenderImage> {
+    render_prepared_image(prepare_render_image(image, display_profile))
+}
+
+fn prepare_render_image(
+    mut image: RgbaImage,
+    display_profile: Option<&DisplayProfile>,
+) -> RgbaImage {
     if let Some(profile) = display_profile {
         profile.apply_rgba(&mut image);
     }
     for pixel in image.pixels_mut() {
         pixel.0.swap(0, 2);
     }
+    image
+}
+
+fn render_prepared_image(image: RgbaImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new(vec![Frame::new(image)]))
 }
 
