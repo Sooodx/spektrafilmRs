@@ -1,4 +1,7 @@
+mod materials;
 mod slider;
+
+pub(super) use materials::{FilmCategory, PaperCategory, sync_film_category, sync_paper_category};
 
 use super::{
     Darkroom, EditSaveState, ExportFormat, ExportState, PresetState, ViewMode,
@@ -17,7 +20,13 @@ use gpui::{
     KeyUpEvent, MouseButton, MouseDownEvent, Render, ScrollHandle, Stateful, Window, div,
     prelude::*, px, rgb,
 };
+use materials::{film_indices, paper_indices};
 use slider::Adjustment;
+
+const FILM_LIST_SCROLL_THRESHOLD: usize = 6;
+const FILM_LIST_MAX_HEIGHT: f32 = 216.;
+const PAPER_LIST_SCROLL_THRESHOLD: usize = 6;
+const PAPER_LIST_MAX_HEIGHT: f32 = 196.;
 
 const SHELL: u32 = 0x1c1d1a;
 const PANEL: u32 = 0x242620;
@@ -641,38 +650,62 @@ impl Darkroom {
                 ),
         );
 
-        let films = FILM_INFOS.iter().enumerate().map(|(index, film)| {
-            option_row(
-                ("film", index),
-                film.name,
-                film.tag,
-                self.settings.film == index,
+        let active_film = &FILM_INFOS[self.settings.film];
+        let film_tabs = FilmCategory::ALL.map(|category| {
+            let count = film_indices(category, &FILM_INFOS).len();
+            category_tab(
+                category.id(),
+                category.label(),
+                count,
+                self.film_category == category,
                 true,
-                cx.listener(move |this, _, window, cx| {
-                    this.select_material(false, index, window, cx)
-                }),
-            )
-            .when(
-                index > 0 && FILM_INFOS[index - 1].use_kind != film.use_kind,
-                |row| row.mt_1(),
+                cx.listener(move |this, _, _, cx| this.select_film_category(category, cx)),
             )
         });
-        let papers = PAPER_INFOS.iter().enumerate().map(|(index, paper)| {
-            option_row(
-                ("paper", index),
-                paper.name,
-                paper.tag,
-                self.settings.paper == index,
+        let films: Vec<_> = film_indices(self.film_category, &FILM_INFOS)
+            .into_iter()
+            .map(|index| {
+                let film = &FILM_INFOS[index];
+                option_row(
+                    ("film", index),
+                    film.name,
+                    film.tag,
+                    self.settings.film == index,
+                    true,
+                    cx.listener(move |this, _, window, cx| {
+                        this.select_material(false, index, window, cx)
+                    }),
+                )
+            })
+            .collect();
+        let active_paper = &PAPER_INFOS[self.settings.paper];
+        let paper_tabs = PaperCategory::ALL.map(|category| {
+            let count = paper_indices(category, &PAPER_INFOS).len();
+            category_tab(
+                category.id(),
+                category.label(),
+                count,
+                self.paper_category == category,
                 printing,
-                cx.listener(move |this, _, window, cx| {
-                    this.select_material(true, index, window, cx)
-                }),
-            )
-            .when(
-                index > 0 && PAPER_INFOS[index - 1].use_kind != paper.use_kind,
-                |row| row.mt_1(),
+                cx.listener(move |this, _, _, cx| this.select_paper_category(category, cx)),
             )
         });
+        let papers: Vec<_> = paper_indices(self.paper_category, &PAPER_INFOS)
+            .into_iter()
+            .map(|index| {
+                let paper = &PAPER_INFOS[index];
+                option_row(
+                    ("paper", index),
+                    paper.name,
+                    paper.tag,
+                    self.settings.paper == index,
+                    printing,
+                    cx.listener(move |this, _, window, cx| {
+                        this.select_material(true, index, window, cx)
+                    }),
+                )
+            })
+            .collect();
         let formats = [
             ("export-tiff", "TIFF", ExportFormat::Tiff),
             ("export-jpeg", "JPEG", ExportFormat::Jpeg),
@@ -739,7 +772,23 @@ impl Darkroom {
                             .child(rule())
                             .child(presets)
                             .child(rule())
-                            .child(group("胶片").children(films).child(camera))
+                            .child(
+                                group("胶片")
+                                    .child(active_material_summary(
+                                        active_film.name,
+                                        active_film.tag,
+                                        true,
+                                    ))
+                                    .child(div().mt_1().flex().gap_1().children(film_tabs))
+                                    .child(material_option_list(
+                                        "film-list",
+                                        &self.film_list_scroll,
+                                        films,
+                                        FILM_LIST_SCROLL_THRESHOLD,
+                                        FILM_LIST_MAX_HEIGHT,
+                                    ))
+                                    .child(camera),
+                            )
                             .child(rule())
                             .child(
                                 group("输出路径")
@@ -763,7 +812,19 @@ impl Darkroom {
                                             "直扫模式已停用 · 切回印相后恢复",
                                         ))
                                     })
-                                    .children(papers)
+                                    .child(active_material_summary(
+                                        active_paper.name,
+                                        active_paper.tag,
+                                        printing,
+                                    ))
+                                    .child(div().mt_1().flex().gap_1().children(paper_tabs))
+                                    .child(material_option_list(
+                                        "paper-list",
+                                        &self.paper_list_scroll,
+                                        papers,
+                                        PAPER_LIST_SCROLL_THRESHOLD,
+                                        PAPER_LIST_MAX_HEIGHT,
+                                    ))
                                     .child(print)
                                     .child(self.print_exposure_compensation(printing, cx))
                                     .child(yellow)
@@ -1108,6 +1169,94 @@ fn button(
         })
 }
 
+fn active_material_summary(name: &'static str, tag: &'static str, enabled: bool) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .text_xs()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(rgb(if enabled { TEXT } else { MUTED }))
+                .child(format!("当前 · {name}")),
+        )
+        .child(div().flex_none().text_color(rgb(MUTED)).child(tag))
+}
+
+fn category_tab(
+    id: &'static str,
+    label: &'static str,
+    count: usize,
+    selected: bool,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    let count_color = if enabled && selected {
+        SECONDARY
+    } else {
+        MUTED
+    };
+    button(
+        id,
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .min_w_0()
+            .child(div().truncate().child(label))
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(count_color))
+                    .child(count.to_string()),
+            ),
+        if selected {
+            ButtonStyle::Selected
+        } else {
+            ButtonStyle::Normal
+        },
+        enabled,
+        on_click,
+    )
+    .flex_1()
+    .min_w_0()
+    .px_1()
+}
+
+fn material_option_list(
+    id: &'static str,
+    scroll: &ScrollHandle,
+    rows: Vec<Stateful<Div>>,
+    scroll_threshold: usize,
+    max_height: f32,
+) -> Div {
+    let scrollable = rows.len() > scroll_threshold;
+    let list = div().flex().flex_col().gap_1().children(rows);
+    if scrollable {
+        div()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(SHELL))
+            .p_1()
+            .child(
+                div()
+                    .id(id)
+                    .max_h(px(max_height))
+                    .overflow_y_scroll()
+                    .track_scroll(scroll)
+                    .child(list),
+            )
+    } else {
+        list
+    }
+}
+
 fn option_row(
     id: impl Into<ElementId>,
     label: &'static str,
@@ -1135,6 +1284,7 @@ fn option_row(
         enabled,
         on_click,
     )
+    .flex_none()
     .w_full()
 }
 

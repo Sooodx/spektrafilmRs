@@ -1,13 +1,15 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    Channels, Engine, OutputPath, OutputStage, Printer, Settings, encode_scan, encode_srgb,
+    Channels, Engine, FILM_CALIBRATIONS, FILM_INFOS, FilmKind, OutputPath, OutputStage,
+    PAPER_CALIBRATIONS, PAPER_INFOS, Printer, Settings, encode_scan, encode_srgb,
     gamut::{ScanGamut, historical_baseline},
 };
 
 const REFERENCE: &str = include_str!("reference_pixels.csv");
 const UNCOMPENSATED_REFERENCE: &str = include_str!("reference_pixels_no_print_compensation.csv");
 const MATERIALS_REFERENCE: &str = include_str!("reference_pixels_materials.csv");
+const CATALOG_REFERENCE: &str = include_str!("reference_pixels_catalog.csv");
 const BASELINES: [&str; 5] = [
     "film_raw_portra_endura_gray_ramp16",
     "negative_density_portra_endura_gray_ramp16",
@@ -215,6 +217,87 @@ fn matches_python_stages_for_direct_scans_and_new_materials() {
         .fold(0.0, f64::max);
     check_errors(results);
     assert!(max_absolute <= ABS_TOLERANCE, "max abs {max_absolute:.3e}");
+}
+
+#[test]
+fn catalog_ids_and_calibrations_agree() {
+    assert_eq!(FILM_INFOS.len(), FILM_CALIBRATIONS.len());
+    assert_eq!(PAPER_INFOS.len(), PAPER_CALIBRATIONS.len());
+
+    let mut ids = BTreeSet::new();
+    for id in FILM_INFOS
+        .iter()
+        .map(|info| info.id)
+        .chain(PAPER_INFOS.iter().map(|info| info.id))
+    {
+        assert!(
+            id.split('-').all(|word| {
+                !word.is_empty()
+                    && word
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+            }),
+            "Invalid material ID: {id:?}"
+        );
+        assert!(ids.insert(id), "Duplicate material ID: {id}");
+    }
+
+    for (info, calibration) in FILM_INFOS.iter().zip(&FILM_CALIBRATIONS) {
+        assert_eq!(
+            info.kind == FilmKind::Positive,
+            calibration.positive,
+            "{}",
+            info.id
+        );
+    }
+}
+
+#[test]
+fn matches_python_stages_across_the_full_catalog() {
+    let mut stages_by_film: [_; FILM_INFOS.len()] = std::array::from_fn(|_| BTreeSet::new());
+    let mut printed_papers = [false; PAPER_INFOS.len()];
+    for row in CATALOG_REFERENCE.lines().skip(1) {
+        let columns: Vec<_> = row.split(',').collect();
+        let film: usize = columns[1].parse().unwrap();
+        let paper: usize = columns[2].parse().unwrap();
+        let stage = columns[7];
+        let expected_path = match FILM_INFOS[film].kind {
+            FilmKind::Negative => "print",
+            FilmKind::Positive => "direct-scan",
+        };
+        assert_eq!(columns[14], expected_path, "{row}");
+        stages_by_film[film].insert(stage);
+        if stage == "paper" {
+            printed_papers[paper] = true;
+        }
+    }
+    for (info, stages) in FILM_INFOS.iter().zip(stages_by_film) {
+        let mut expected = BTreeSet::from(["film_log", "negative", "output", "encoded"]);
+        if info.kind == FilmKind::Negative {
+            expected.extend(["print_log", "paper"]);
+        }
+        assert_eq!(stages, expected, "{}", info.id);
+    }
+    for (info, covered) in PAPER_INFOS.iter().zip(printed_papers) {
+        assert!(covered, "Missing print reference for {}", info.id);
+    }
+
+    let results = reference_errors(CATALOG_REFERENCE, true, |_| true);
+    let mut max_absolute = 0.0_f64;
+    for ((case, stage), errors) in results {
+        assert_eq!(errors.samples, 6, "{case}/{stage}");
+        assert!(
+            errors.max_absolute <= ABS_TOLERANCE,
+            "{case}/{stage}: max abs {:.9e}",
+            errors.max_absolute
+        );
+        max_absolute = max_absolute.max(errors.max_absolute);
+    }
+    println!(
+        "Catalog ({} films, {} print stocks): max abs {max_absolute:.9e}",
+        FILM_INFOS.len(),
+        PAPER_INFOS.len()
+    );
 }
 
 #[test]

@@ -48,7 +48,7 @@ pub struct PaperInfo {
 }
 
 // The catalog order matches the calibration exporter. Persisted IDs are stable.
-pub const FILM_INFOS: [FilmInfo; 5] = [
+pub const FILM_INFOS: [FilmInfo; 20] = [
     FilmInfo {
         id: "kodak-portra-400",
         name: "Kodak Portra 400",
@@ -84,9 +84,114 @@ pub const FILM_INFOS: [FilmInfo; 5] = [
         use_kind: MaterialUse::Still,
         tag: "反转片",
     },
+    FilmInfo {
+        id: "kodak-portra-160",
+        name: "Kodak Portra 160",
+        kind: FilmKind::Negative,
+        use_kind: MaterialUse::Still,
+        tag: "负片",
+    },
+    FilmInfo {
+        id: "kodak-portra-800",
+        name: "Kodak Portra 800",
+        kind: FilmKind::Negative,
+        use_kind: MaterialUse::Still,
+        tag: "负片",
+    },
+    FilmInfo {
+        id: "kodak-portra-800-push1",
+        name: "Kodak Portra 800 (+1)",
+        kind: FilmKind::Negative,
+        use_kind: MaterialUse::Still,
+        tag: "负片 · 迫冲",
+    },
+    FilmInfo {
+        id: "kodak-portra-800-push2",
+        name: "Kodak Portra 800 (+2)",
+        kind: FilmKind::Negative,
+        use_kind: MaterialUse::Still,
+        tag: "负片 · 迫冲",
+    },
+    FilmInfo {
+        id: "kodak-ektar-100",
+        name: "Kodak Ektar 100",
+        kind: FilmKind::Negative,
+        use_kind: MaterialUse::Still,
+        tag: "负片",
+    },
+    FilmInfo {
+        id: "kodak-gold-200",
+        name: "Kodak Gold 200",
+        kind: FilmKind::Negative,
+        use_kind: MaterialUse::Still,
+        tag: "负片",
+    },
+    FilmInfo {
+        id: "kodak-ultramax-400",
+        name: "Kodak Ultramax 400",
+        kind: FilmKind::Negative,
+        use_kind: MaterialUse::Still,
+        tag: "负片",
+    },
+    FilmInfo {
+        id: "fujifilm-c200",
+        name: "Fujifilm C200",
+        kind: FilmKind::Negative,
+        use_kind: MaterialUse::Still,
+        tag: "负片",
+    },
+    FilmInfo {
+        id: "fujifilm-xtra-400",
+        name: "Fujifilm X-Tra 400",
+        kind: FilmKind::Negative,
+        use_kind: MaterialUse::Still,
+        tag: "负片",
+    },
+    FilmInfo {
+        id: "kodak-vision3-50d",
+        name: "Kodak Vision3 50D",
+        kind: FilmKind::Negative,
+        use_kind: MaterialUse::Cine,
+        tag: "电影负片",
+    },
+    FilmInfo {
+        id: "kodak-vision3-200t",
+        name: "Kodak Vision3 200T",
+        kind: FilmKind::Negative,
+        use_kind: MaterialUse::Cine,
+        tag: "电影负片 · 钨丝",
+    },
+    FilmInfo {
+        id: "kodak-verita-200d",
+        name: "Kodak Verita 200D",
+        kind: FilmKind::Negative,
+        use_kind: MaterialUse::Cine,
+        tag: "电影负片",
+    },
+    FilmInfo {
+        id: "fujifilm-velvia-100",
+        name: "Fujifilm Velvia 100",
+        kind: FilmKind::Positive,
+        use_kind: MaterialUse::Still,
+        tag: "反转片",
+    },
+    FilmInfo {
+        id: "kodak-ektachrome-100",
+        name: "Kodak Ektachrome 100",
+        kind: FilmKind::Positive,
+        use_kind: MaterialUse::Still,
+        tag: "反转片",
+    },
+    FilmInfo {
+        id: "kodak-kodachrome-64",
+        name: "Kodak Kodachrome 64",
+        kind: FilmKind::Positive,
+        use_kind: MaterialUse::Still,
+        tag: "反转片",
+    },
 ];
 
-pub const PAPER_INFOS: [PaperInfo; 3] = [
+pub const PAPER_INFOS: [PaperInfo; 8] = [
     PaperInfo {
         id: "kodak-portra-endura",
         name: "Kodak Portra Endura",
@@ -102,6 +207,36 @@ pub const PAPER_INFOS: [PaperInfo; 3] = [
     PaperInfo {
         id: "kodak-2383",
         name: "Kodak Vision 2383",
+        use_kind: MaterialUse::Cine,
+        tag: "电影拷贝片",
+    },
+    PaperInfo {
+        id: "kodak-endura-premier",
+        name: "Kodak Endura Premier",
+        use_kind: MaterialUse::Still,
+        tag: "相纸",
+    },
+    PaperInfo {
+        id: "kodak-supra-endura",
+        name: "Kodak Supra Endura",
+        use_kind: MaterialUse::Still,
+        tag: "相纸",
+    },
+    PaperInfo {
+        id: "kodak-ektacolor-edge",
+        name: "Kodak Ektacolor Edge",
+        use_kind: MaterialUse::Still,
+        tag: "相纸",
+    },
+    PaperInfo {
+        id: "kodak-ultra-endura",
+        name: "Kodak Ultra Endura",
+        use_kind: MaterialUse::Still,
+        tag: "相纸 · 实验",
+    },
+    PaperInfo {
+        id: "kodak-2393",
+        name: "Kodak Vision Premier 2393",
         use_kind: MaterialUse::Cine,
         tag: "电影拷贝片",
     },

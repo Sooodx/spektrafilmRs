@@ -402,6 +402,39 @@ fn raster_preset_uses_material_ids_and_omits_input_fields() {
 }
 
 #[test]
+fn all_catalog_materials_round_trip_through_records_and_presets() {
+    let directory = tempdir().unwrap();
+    let record_path = directory.path().join(RECORD_NAME);
+    let preset_path = directory.path().join(PRESET_NAME);
+    let mut record = record(directory.path().join("source.tif"));
+    for output_path in [OutputPath::Print, OutputPath::DirectScan] {
+        for (film, film_info) in FILM_INFOS.iter().enumerate() {
+            for (paper, paper_info) in PAPER_INFOS.iter().enumerate() {
+                record.parameters.settings = Settings {
+                    film,
+                    paper,
+                    output_path,
+                    ..recipe_settings()
+                };
+                let preset = EditPreset::from_parameters(record.parameters);
+                record.write(&record_path, true).unwrap();
+                preset.write(&preset_path, None, true).unwrap();
+                for path in [&record_path, &preset_path] {
+                    let stored: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                    assert_eq!(stored["settings"]["film"], film_info.id);
+                    assert_eq!(stored["settings"]["paper"], paper_info.id);
+                }
+                assert_eq!(
+                    EditRecord::read(&record_path).unwrap().parameters,
+                    record.parameters
+                );
+                assert_eq!(EditPreset::read(&preset_path).unwrap(), preset);
+            }
+        }
+    }
+}
+
+#[test]
 fn direct_scan_records_and_presets_preserve_materials_and_print_adjustments() {
     let directory = tempdir().unwrap();
     let record_path = directory.path().join(RECORD_NAME);

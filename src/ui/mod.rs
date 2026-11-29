@@ -8,15 +8,16 @@ use crate::{
         EditHistory, EditInput, EditParameters, EditPreset, EditRecord, PRESET_SUFFIX,
         is_edit_record_path, is_preset_path,
     },
-    engine::{Engine, OutputPath, Settings},
+    engine::{Engine, FILM_INFOS, OutputPath, PAPER_INFOS, Settings},
     photo::{
         CropRect, ExportFormat, ExportProgress, InputColor, InputEncoding, Photo, RawWhiteBalance,
     },
 };
 use canvas::CanvasState;
 use crop::CropEditor;
-use gpui::{Context, FocusHandle, PathPromptOptions, RenderImage, Window};
+use gpui::{Context, FocusHandle, PathPromptOptions, Point, RenderImage, ScrollHandle, Window};
 use image::{Frame, RgbaImage};
+use layout::{FilmCategory, PaperCategory, sync_film_category, sync_paper_category};
 use load::{LoadInput, LoadOutcome, LoadQueue, LoadRequest, LoadedPhoto};
 use std::{
     cell::Cell,
@@ -39,6 +40,10 @@ pub(crate) struct Darkroom {
     photo_session: u64,
     encoding: InputEncoding,
     settings: Settings,
+    film_category: FilmCategory,
+    paper_category: PaperCategory,
+    film_list_scroll: ScrollHandle,
+    paper_list_scroll: ScrollHandle,
     history: EditHistory,
     dragging_slider: Option<Rc<Cell<bool>>>,
     view_mode: ViewMode,
@@ -122,12 +127,17 @@ impl Darkroom {
         })
         .detach();
 
+        let settings = Settings::default();
         let mut this = Self {
             focus,
             photo: None,
             photo_session: 0,
             encoding: InputEncoding::Srgb,
-            settings: Settings::default(),
+            settings,
+            film_category: FilmCategory::of(&FILM_INFOS[settings.film]),
+            paper_category: PaperCategory::of(&PAPER_INFOS[settings.paper]),
+            film_list_scroll: ScrollHandle::new(),
+            paper_list_scroll: ScrollHandle::new(),
             history: EditHistory::default(),
             dragging_slider: None,
             view_mode: ViewMode::Processed,
@@ -783,6 +793,25 @@ impl Darkroom {
         }
     }
 
+    fn select_film_category(&mut self, category: FilmCategory, cx: &mut Context<Self>) {
+        if self.film_category != category {
+            self.film_category = category;
+            self.film_list_scroll.set_offset(Point::default());
+            cx.notify();
+        }
+    }
+
+    fn select_paper_category(&mut self, category: PaperCategory, cx: &mut Context<Self>) {
+        if self.settings.output_path == OutputPath::DirectScan {
+            return;
+        }
+        if self.paper_category != category {
+            self.paper_category = category;
+            self.paper_list_scroll.set_offset(Point::default());
+            cx.notify();
+        }
+    }
+
     fn select_output_path(
         &mut self,
         path: OutputPath,
@@ -806,6 +835,26 @@ impl Darkroom {
             && settings.output_path == OutputPath::DirectScan
         {
             window.focus(&self.focus);
+        }
+        let next_film_category = sync_film_category(
+            self.film_category,
+            self.settings.film,
+            settings.film,
+            &FILM_INFOS,
+        );
+        if next_film_category != self.film_category {
+            self.film_category = next_film_category;
+            self.film_list_scroll.set_offset(Point::default());
+        }
+        let next_paper_category = sync_paper_category(
+            self.paper_category,
+            self.settings.paper,
+            settings.paper,
+            &PAPER_INFOS,
+        );
+        if next_paper_category != self.paper_category {
+            self.paper_category = next_paper_category;
+            self.paper_list_scroll.set_offset(Point::default());
         }
         self.settings = settings;
     }
