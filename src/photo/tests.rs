@@ -1035,7 +1035,7 @@ fn check_spatial_hdr_tiles(
     let cancelled = AtomicBool::new(false);
     let directory = tempfile::tempdir().unwrap();
     let pixel_um = photo.full_pixel_size_um(engine);
-    let pad = engine.spatial_padding_px(pixel_um);
+    let pad = engine.spatial_padding_px(pixel_um, [crop.width, crop.height]);
     assert!(pad < crop.width - 512, "{pad}");
     assert_eq!(pad > 0, engine.has_active_film_spatial_effects());
     let densities = engine.develop_negative_buffer_at(
@@ -1180,7 +1180,7 @@ fn scanner_unsharp_tiles_and_float_files_match_rotated_untiled_frames() {
         })
         .unwrap();
         let pixel_um = photo.full_pixel_size_um(&engine);
-        let pad = engine.spatial_padding_px(pixel_um);
+        let pad = engine.spatial_padding_px(pixel_um, [crop.width, crop.height]);
         assert_eq!(pad > 0, spatial);
         assert!(pad + engine.unsharp_padding_px(sigma) < 256);
 
@@ -1849,7 +1849,7 @@ fn direct_scan_ignores_glare_in_preview_regions_and_export() {
     assert!(spatial.has_active_effects());
     assert!(!on.has_active_print_glare());
     assert!(!on.has_spatial_effects());
-    assert_eq!(on.spatial_padding_px(10.0), 0);
+    assert_eq!(on.spatial_padding_px(10.0, [crop.width, crop.height]), 0);
     for max_side in [23, 43] {
         let render = |engine| {
             photo
@@ -1952,7 +1952,10 @@ fn bypass_and_inactive_spatial_settings_keep_baseline_pixels() {
         )
         .unwrap();
         assert!(!engine.has_spatial_effects());
-        assert_eq!(engine.spatial_padding_px(10.0), 0);
+        assert_eq!(
+            engine.spatial_padding_px(10.0, [crop.width, crop.height]),
+            0
+        );
         assert!(engine.negative_key() == baseline.negative_key());
         for max_side in [23, 40] {
             let expected = photo
@@ -2852,4 +2855,300 @@ fn float_export_is_atomic_with_cancellation_and_no_clobber() {
         );
     }
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn diffusion_filters_tiles_and_exports_match_full_frame_without_seams() {
+    use crate::engine::{DiffusionFilterFamily, DiffusionFilterSettings};
+
+    let mut linear = Rgb32FImage::new(64, 48);
+    for (x, y, pixel) in linear.enumerate_pixels_mut() {
+        let mut r = if x < 30 { 0.06 } else { 0.45 } + 0.004 * y as f32;
+        let mut g = if y < 22 { 0.30 } else { 0.08 } + 0.003 * x as f32;
+        let mut b = if x < 24 && y < 30 { 0.38 } else { 0.07 };
+        if (x == 22 && y == 18) || (x == 45 && y == 31) || (x == 3 && y == 5) {
+            r = 7.5;
+            g = 6.2;
+            b = 5.4;
+        }
+        *pixel = Rgb([r, g, b]);
+    }
+    let photo = Photo::from_raster(linear, InputColor::Assumed(InputEncoding::LinearSrgb), 32);
+    let rotation = Rotation::Cw90;
+    let crop = CropRect {
+        x: 4,
+        y: 6,
+        width: 40,
+        height: 52,
+    };
+    let grid = SampleGrid {
+        rotation,
+        crop,
+        stride: 1,
+    };
+    let cancelled = AtomicBool::new(false);
+
+    let cases = [
+        Settings {
+            spatial: SpatialSettings {
+                film_format_mm: 35.0,
+                camera_diffusion: DiffusionFilterSettings {
+                    enabled: true,
+                    family: DiffusionFilterFamily::BlackProMist,
+                    strength: 0.75,
+                    spatial_scale: 1.0,
+                    halo_warmth: 0.4,
+                },
+                ..SpatialSettings::default()
+            },
+            ..Settings::default()
+        },
+        Settings {
+            spatial: SpatialSettings {
+                film_format_mm: 56.0,
+                enlarger_diffusion: DiffusionFilterSettings {
+                    enabled: true,
+                    family: DiffusionFilterFamily::CineBloom,
+                    strength: 0.5,
+                    spatial_scale: 0.9,
+                    halo_warmth: -0.35,
+                },
+                ..SpatialSettings::default()
+            },
+            ..Settings::default()
+        },
+        Settings {
+            spatial: SpatialSettings {
+                film_format_mm: 35.0,
+                camera_diffusion: DiffusionFilterSettings {
+                    enabled: true,
+                    family: DiffusionFilterFamily::Glimmerglass,
+                    strength: 0.5,
+                    spatial_scale: 1.0,
+                    halo_warmth: 0.0,
+                },
+                enlarger_diffusion: DiffusionFilterSettings {
+                    enabled: true,
+                    family: DiffusionFilterFamily::ProMist,
+                    strength: 0.5,
+                    spatial_scale: 1.1,
+                    halo_warmth: 0.25,
+                },
+                ..SpatialSettings::default()
+            },
+            scanner: ScannerSettings {
+                unsharp_enabled: true,
+                unsharp_sigma: 0.8,
+                unsharp_amount: 0.7,
+                ..ScannerSettings::default()
+            },
+            ..Settings::default()
+        },
+    ];
+
+    for (idx, settings) in cases.into_iter().enumerate() {
+        let engine = Engine::new(settings).unwrap();
+        let pixel_um = photo.full_pixel_size_um(&engine);
+        let full_dims = [crop.width, crop.height];
+        let mut full_pixels = photo
+            .sample_grid(grid, CropRect::full(crop.width, crop.height), &cancelled)
+            .unwrap();
+        engine
+            .develop_negative_in_place_cancellable(
+                &mut full_pixels,
+                crop.width as usize,
+                crop.height as usize,
+                pixel_um,
+                grid.origin(0, 0),
+                &cancelled,
+            )
+            .unwrap();
+        let mut full_linear: Vec<[f64; 3]> = if engine.has_active_enlarger_diffusion() {
+            engine
+                .expose_and_diffuse_print_cancellable(
+                    &full_pixels,
+                    [0, 0, crop.width, crop.height],
+                    [0, 0, crop.width, crop.height],
+                    full_dims,
+                    pixel_um,
+                    &cancelled,
+                )
+                .unwrap()
+                .into_iter()
+                .map(|raw| engine.linear_output_from_print_raw(raw, None))
+                .collect()
+        } else {
+            full_pixels
+                .into_iter()
+                .map(|d| engine.linear_output(d, None))
+                .collect()
+        };
+        if let Some((sigma, amount)) = engine.unsharp_mask() {
+            crate::engine::apply_unsharp_mask_cancellable(
+                &mut full_linear,
+                crop.width as usize,
+                crop.height as usize,
+                sigma,
+                amount,
+                &cancelled,
+            )
+            .unwrap();
+        }
+
+        // Check multiple sub-tiles (corner, edge, interior) via preview_region (1:1).
+        for (tx, ty, tw, th) in [(0, 0, 18, 22), (12, 16, 17, 19), (22, 30, 18, 22)] {
+            let tile = photo
+                .preview_region(
+                    rotation,
+                    Some(crop),
+                    PreviewRegion {
+                        x: tx,
+                        y: ty,
+                        width: tw,
+                        height: th,
+                        stride: 1,
+                    },
+                    Some(&engine),
+                    &cancelled,
+                )
+                .unwrap();
+            for y in 0..th {
+                for x in 0..tw {
+                    let fx = (tx as u32 + x) as usize;
+                    let fy = (ty as u32 + y) as usize;
+                    let expected = encode_scan(full_linear[fy * crop.width as usize + fx])
+                        .map(|v| (255.0 * v.clamp(0.0, 1.0)).round() as u8);
+                    let got = tile[(x, y)].0;
+                    assert_eq!(
+                        [got[0], got[1], got[2]],
+                        expected,
+                        "case {idx} tile ({tx},{ty}) pixel ({x},{y})"
+                    );
+                }
+            }
+        }
+
+        // Check float export matches full-frame linear output in sRGB.
+        let exported = photo
+            .render_export(
+                rotation,
+                crop,
+                &engine,
+                &engine.output_transform(OutputColorSpace::Srgb, false),
+                &ExportProgress::default(),
+                |v| v,
+            )
+            .unwrap();
+        let mut max_err = 0.0_f64;
+        for y in 0..crop.height {
+            for x in 0..crop.width {
+                let got = exported[(x, y)].0;
+                let expected = full_linear[(y * crop.width + x) as usize];
+                for c in 0..3 {
+                    max_err = max_err.max((got[c] - expected[c]).abs());
+                }
+            }
+        }
+        assert!(max_err < 1e-11, "case {idx} export max_err={max_err:e}");
+    }
+}
+
+#[test]
+fn enlarger_diffusion_reuses_negative_cache_and_skips_direct_scan() {
+    use crate::engine::{DiffusionFilterFamily, DiffusionFilterSettings};
+
+    let photo = preview_photo();
+    let cancelled = AtomicBool::new(false);
+    let base = Engine::new(Settings::default()).unwrap();
+    let rect = photo.rotated_full_rect(Rotation::None);
+    let d_base = photo
+        .preview_densities(40, Rotation::None, None, rect, &base, &cancelled)
+        .unwrap();
+
+    let enlarger_on = Engine::new(Settings {
+        spatial: SpatialSettings {
+            enlarger_diffusion: DiffusionFilterSettings {
+                enabled: true,
+                family: DiffusionFilterFamily::BlackProMist,
+                strength: 0.75,
+                spatial_scale: 1.2,
+                halo_warmth: 0.3,
+            },
+            ..SpatialSettings::default()
+        },
+        ..Settings::default()
+    })
+    .unwrap();
+    assert!(base.negative_key() == enlarger_on.negative_key());
+    let d_enlarger = photo
+        .preview_densities(40, Rotation::None, None, rect, &enlarger_on, &cancelled)
+        .unwrap();
+    assert!(Arc::ptr_eq(&d_base, &d_enlarger));
+    assert_ne!(
+        photo.preview(40, Some(&base)),
+        photo.preview(40, Some(&enlarger_on))
+    );
+
+    let camera_on = Engine::new(Settings {
+        spatial: SpatialSettings {
+            camera_diffusion: DiffusionFilterSettings {
+                enabled: true,
+                family: DiffusionFilterFamily::BlackProMist,
+                strength: 0.75,
+                spatial_scale: 1.0,
+                halo_warmth: 0.0,
+            },
+            ..SpatialSettings::default()
+        },
+        ..Settings::default()
+    })
+    .unwrap();
+    assert!(base.negative_key() != camera_on.negative_key());
+    let d_camera = photo
+        .preview_densities(40, Rotation::None, None, rect, &camera_on, &cancelled)
+        .unwrap();
+    assert!(!Arc::ptr_eq(&d_base, &d_camera));
+
+    // DirectScan skips enlarger diffusion across preview, tile, and export.
+    let direct_off = Engine::new(Settings {
+        output_path: OutputPath::DirectScan,
+        ..Settings::default()
+    })
+    .unwrap();
+    let direct_on = Engine::new(Settings {
+        output_path: OutputPath::DirectScan,
+        spatial: SpatialSettings {
+            enlarger_diffusion: DiffusionFilterSettings {
+                enabled: true,
+                family: DiffusionFilterFamily::CineBloom,
+                strength: 1.5,
+                spatial_scale: 1.5,
+                halo_warmth: 0.6,
+            },
+            ..SpatialSettings::default()
+        },
+        ..Settings::default()
+    })
+    .unwrap();
+    assert!(!direct_on.has_active_enlarger_diffusion());
+    assert!(!direct_on.has_spatial_effects());
+    assert_eq!(
+        photo.preview(40, Some(&direct_off)),
+        photo.preview(40, Some(&direct_on))
+    );
+    let region = PreviewRegion {
+        x: 0,
+        y: 0,
+        width: 24,
+        height: 16,
+        stride: 1,
+    };
+    assert_eq!(
+        photo
+            .preview_region(Rotation::None, None, region, Some(&direct_off), &cancelled)
+            .unwrap(),
+        photo
+            .preview_region(Rotation::None, None, region, Some(&direct_on), &cancelled)
+            .unwrap()
+    );
 }

@@ -2,8 +2,8 @@
 
 use crate::{
     engine::{
-        FILM_INFOS, OutputPath, PAPER_INFOS, PreflashSettings, PrintCurveMorphSettings,
-        ScannerSettings, Settings, SpatialSettings,
+        DiffusionFilterFamily, DiffusionFilterSettings, FILM_INFOS, OutputPath, PAPER_INFOS,
+        PreflashSettings, PrintCurveMorphSettings, ScannerSettings, Settings, SpatialSettings,
     },
     photo::{CropRect, InputEncoding, RawWhiteBalance, Rotation},
 };
@@ -609,11 +609,86 @@ impl From<StoredPrintCurveMorphSettings> for PrintCurveMorphSettings {
     }
 }
 
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum StoredDiffusionFilterFamily {
+    Glimmerglass,
+    #[default]
+    BlackProMist,
+    ProMist,
+    #[serde(rename = "cinebloom")]
+    CineBloom,
+}
+
+impl From<DiffusionFilterFamily> for StoredDiffusionFilterFamily {
+    fn from(family: DiffusionFilterFamily) -> Self {
+        match family {
+            DiffusionFilterFamily::Glimmerglass => Self::Glimmerglass,
+            DiffusionFilterFamily::BlackProMist => Self::BlackProMist,
+            DiffusionFilterFamily::ProMist => Self::ProMist,
+            DiffusionFilterFamily::CineBloom => Self::CineBloom,
+        }
+    }
+}
+
+impl From<StoredDiffusionFilterFamily> for DiffusionFilterFamily {
+    fn from(family: StoredDiffusionFilterFamily) -> Self {
+        match family {
+            StoredDiffusionFilterFamily::Glimmerglass => Self::Glimmerglass,
+            StoredDiffusionFilterFamily::BlackProMist => Self::BlackProMist,
+            StoredDiffusionFilterFamily::ProMist => Self::ProMist,
+            StoredDiffusionFilterFamily::CineBloom => Self::CineBloom,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct StoredDiffusionFilterSettings {
+    enabled: bool,
+    family: StoredDiffusionFilterFamily,
+    strength: f64,
+    spatial_scale: f64,
+    halo_warmth: f64,
+}
+
+impl Default for StoredDiffusionFilterSettings {
+    fn default() -> Self {
+        DiffusionFilterSettings::default().into()
+    }
+}
+
+impl From<DiffusionFilterSettings> for StoredDiffusionFilterSettings {
+    fn from(settings: DiffusionFilterSettings) -> Self {
+        Self {
+            enabled: settings.enabled,
+            family: settings.family.into(),
+            strength: settings.strength,
+            spatial_scale: settings.spatial_scale,
+            halo_warmth: settings.halo_warmth,
+        }
+    }
+}
+
+impl From<StoredDiffusionFilterSettings> for DiffusionFilterSettings {
+    fn from(settings: StoredDiffusionFilterSettings) -> Self {
+        Self {
+            enabled: settings.enabled,
+            family: settings.family.into(),
+            strength: settings.strength,
+            spatial_scale: settings.spatial_scale,
+            halo_warmth: settings.halo_warmth,
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 struct StoredSpatialSettings {
     bypass: bool,
     film_format_mm: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    camera_diffusion: Option<StoredDiffusionFilterSettings>,
     halation_enabled: bool,
     halation_amount: f64,
     halation_scale: f64,
@@ -626,6 +701,8 @@ struct StoredSpatialSettings {
     grain_blur: f64,
     dir_diffusion_enabled: bool,
     dir_diffusion_scale: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enlarger_diffusion: Option<StoredDiffusionFilterSettings>,
     print_glare_enabled: bool,
     print_glare_percent: f64,
     print_glare_roughness: f64,
@@ -642,6 +719,8 @@ impl From<SpatialSettings> for StoredSpatialSettings {
         Self {
             bypass: spatial.bypass,
             film_format_mm: spatial.film_format_mm,
+            camera_diffusion: (!spatial.camera_diffusion.is_default())
+                .then(|| spatial.camera_diffusion.into()),
             halation_enabled: spatial.halation_enabled,
             halation_amount: spatial.halation_amount,
             halation_scale: spatial.halation_scale,
@@ -654,6 +733,8 @@ impl From<SpatialSettings> for StoredSpatialSettings {
             grain_blur: spatial.grain_blur,
             dir_diffusion_enabled: spatial.dir_diffusion_enabled,
             dir_diffusion_scale: spatial.dir_diffusion_scale,
+            enlarger_diffusion: (!spatial.enlarger_diffusion.is_default())
+                .then(|| spatial.enlarger_diffusion.into()),
             print_glare_enabled: spatial.print_glare_enabled,
             print_glare_percent: spatial.print_glare_percent,
             print_glare_roughness: spatial.print_glare_roughness,
@@ -666,6 +747,7 @@ impl From<StoredSpatialSettings> for SpatialSettings {
         Self {
             bypass: spatial.bypass,
             film_format_mm: spatial.film_format_mm,
+            camera_diffusion: spatial.camera_diffusion.map(Into::into).unwrap_or_default(),
             halation_enabled: spatial.halation_enabled,
             halation_amount: spatial.halation_amount,
             halation_scale: spatial.halation_scale,
@@ -678,6 +760,10 @@ impl From<StoredSpatialSettings> for SpatialSettings {
             grain_blur: spatial.grain_blur,
             dir_diffusion_enabled: spatial.dir_diffusion_enabled,
             dir_diffusion_scale: spatial.dir_diffusion_scale,
+            enlarger_diffusion: spatial
+                .enlarger_diffusion
+                .map(Into::into)
+                .unwrap_or_default(),
             print_glare_enabled: spatial.print_glare_enabled,
             print_glare_percent: spatial.print_glare_percent,
             print_glare_roughness: spatial.print_glare_roughness,

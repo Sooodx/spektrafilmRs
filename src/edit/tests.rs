@@ -1610,3 +1610,126 @@ fn spatial_bounds_are_shared_by_engine_records_and_presets() {
         }
     }
 }
+
+#[test]
+fn diffusion_filter_settings_round_trip_and_validate_in_v1_records_and_presets() {
+    let directory = tempdir().unwrap();
+    let record_path = directory.path().join(RECORD_NAME);
+    let preset_path = directory.path().join("diffusion.spektrafilm-preset.json");
+    let source = directory.path().join("source.tif");
+
+    // Round-trip all 4 families for both camera and enlarger diffusion filters.
+    for (family, expected_id) in [
+        (DiffusionFilterFamily::Glimmerglass, "glimmerglass"),
+        (DiffusionFilterFamily::BlackProMist, "black-pro-mist"),
+        (DiffusionFilterFamily::ProMist, "pro-mist"),
+        (DiffusionFilterFamily::CineBloom, "cinebloom"),
+    ] {
+        let mut recipe = record(source.clone());
+        recipe.parameters.settings.spatial.camera_diffusion = DiffusionFilterSettings {
+            enabled: true,
+            family,
+            strength: 0.75,
+            spatial_scale: 1.35,
+            halo_warmth: 0.45,
+        };
+        recipe.parameters.settings.spatial.enlarger_diffusion = DiffusionFilterSettings {
+            enabled: true,
+            family,
+            strength: 0.375,
+            spatial_scale: 0.85,
+            halo_warmth: -0.6,
+        };
+        recipe.write(&record_path, true).unwrap();
+        EditPreset::from_parameters(recipe.parameters)
+            .write(&preset_path, None, true)
+            .unwrap();
+
+        for path in [&record_path, &preset_path] {
+            let stored: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(
+                stored["settings"]["spatial"]["camera_diffusion"]["family"],
+                expected_id
+            );
+            assert_eq!(
+                stored["settings"]["spatial"]["enlarger_diffusion"]["family"],
+                expected_id
+            );
+        }
+        assert_eq!(
+            EditRecord::read(&record_path)
+                .unwrap()
+                .parameters
+                .settings
+                .spatial,
+            recipe.parameters.settings.spatial
+        );
+        assert_eq!(
+            EditPreset::read(&preset_path).unwrap().settings.spatial,
+            recipe.parameters.settings.spatial
+        );
+    }
+
+    // Default diffusion sub-objects are omitted from JSON, and older v1 files without them deserialize cleanly.
+    let mut partial = record(source.clone());
+    partial.parameters.settings.spatial.halation_enabled = true;
+    partial.write(&record_path, true).unwrap();
+    let stored: Value = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+    assert!(
+        stored["settings"]["spatial"]
+            .get("camera_diffusion")
+            .is_none()
+    );
+    assert!(
+        stored["settings"]["spatial"]
+            .get("enlarger_diffusion")
+            .is_none()
+    );
+    let loaded = EditRecord::read(&record_path).unwrap();
+    assert_eq!(
+        loaded.parameters.settings.spatial.camera_diffusion,
+        DiffusionFilterSettings::default()
+    );
+    assert_eq!(
+        loaded.parameters.settings.spatial.enlarger_diffusion,
+        DiffusionFilterSettings::default()
+    );
+
+    // Reject unknown family, unknown nested field, and out-of-range values for both stages.
+    let mut base_recipe = record(source);
+    base_recipe
+        .parameters
+        .settings
+        .spatial
+        .camera_diffusion
+        .enabled = true;
+    base_recipe
+        .parameters
+        .settings
+        .spatial
+        .enlarger_diffusion
+        .enabled = true;
+    base_recipe.write(&record_path, true).unwrap();
+    let baseline: Value = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+
+    for stage_key in ["camera_diffusion", "enlarger_diffusion"] {
+        for (field, bad_val) in [
+            ("family", json!("unknown-mist")),
+            ("strength", json!(-0.01)),
+            ("strength", json!(2.01)),
+            ("spatial_scale", json!(0.24)),
+            ("spatial_scale", json!(3.01)),
+            ("halo_warmth", json!(-1.51)),
+            ("halo_warmth", json!(1.51)),
+            ("extra_field", json!(true)),
+        ] {
+            let mut invalid = baseline.clone();
+            invalid["settings"]["spatial"][stage_key][field] = bad_val;
+            fs::write(&record_path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+            assert!(
+                EditRecord::read(&record_path).is_err(),
+                "{stage_key}.{field} should fail validation"
+            );
+        }
+    }
+}

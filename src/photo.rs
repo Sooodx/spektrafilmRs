@@ -370,9 +370,14 @@ impl SampleGrid {
     }
 }
 
+enum SpatialTileStage {
+    Negative(Vec<[f64; 3]>),
+    PrintRaw(Vec<[f64; 3]>),
+}
+
 struct SpatialTile {
     rect: CropRect,
-    densities: Vec<[f64; 3]>,
+    stage: SpatialTileStage,
     glare: Option<GlareField>,
 }
 
@@ -382,42 +387,91 @@ enum ExportTile {
 }
 
 impl SpatialTile {
-    fn pixel(&self, x: u32, y: u32) -> ([f64; 3], Option<f64>) {
-        (
-            self.densities[self.rect.pixel_index(x, y)],
-            self.glare.as_ref().map(|field| field.amount(x, y)),
-        )
+    fn render(&self, engine: &Engine, x: u32, y: u32) -> [f64; 3] {
+        let index = self.rect.pixel_index(x, y);
+        let glare = self.glare.as_ref().map(|field| field.amount(x, y));
+        match &self.stage {
+            SpatialTileStage::Negative(densities) => {
+                engine.print_negative_with_glare(densities[index], glare)
+            }
+            SpatialTileStage::PrintRaw(print_raw) => {
+                encode_scan(engine.linear_output_from_print_raw(print_raw[index], glare))
+            }
+        }
     }
 
-    fn render(&self, engine: &Engine, x: u32, y: u32) -> [f64; 3] {
-        let (density, glare) = self.pixel(x, y);
-        engine.print_negative_with_glare(density, glare)
+    fn export_pixel(
+        &self,
+        engine: &Engine,
+        transform: &OutputTransform,
+        x: u32,
+        y: u32,
+    ) -> [f64; 3] {
+        let index = self.rect.pixel_index(x, y);
+        let glare = self.glare.as_ref().map(|field| field.amount(x, y));
+        match &self.stage {
+            SpatialTileStage::Negative(densities) => {
+                engine.print_negative_with_output(densities[index], glare, transform)
+            }
+            SpatialTileStage::PrintRaw(print_raw) => transform.encode_rgb(
+                engine.linear_output_from_print_raw_in(print_raw[index], glare, transform),
+            ),
+        }
     }
 
     fn sharpen(
         self,
         interior: CropRect,
         (sigma, amount): (f64, f64),
+        engine: &Engine,
+        output: Option<&OutputTransform>,
         cancelled: &AtomicBool,
-        linear_rgb: impl Fn([f64; 3], Option<f64>) -> [f64; 3] + Sync,
     ) -> Option<Vec<[f64; 3]>> {
-        let Self {
-            rect,
-            densities: mut pixels,
-            glare,
-        } = self;
-        pixels
-            .par_chunks_exact_mut(rect.width as usize)
-            .enumerate()
-            .try_for_each(|(row, pixels)| {
-                check_cancelled(cancelled)?;
-                let y = rect.y + row as u32;
-                for (pixel, x) in pixels.iter_mut().zip(rect.x..rect.x + rect.width) {
-                    *pixel = linear_rgb(*pixel, glare.as_ref().map(|field| field.amount(x, y)));
-                }
-                Ok::<_, ()>(())
-            })
-            .ok()?;
+        let Self { rect, stage, glare } = self;
+        let mut pixels = match stage {
+            SpatialTileStage::Negative(mut pixels) => {
+                pixels
+                    .par_chunks_exact_mut(rect.width as usize)
+                    .enumerate()
+                    .try_for_each(|(row, pixels)| {
+                        check_cancelled(cancelled)?;
+                        let y = rect.y + row as u32;
+                        for (pixel, x) in pixels.iter_mut().zip(rect.x..rect.x + rect.width) {
+                            let glare = glare.as_ref().map(|field| field.amount(x, y));
+                            *pixel = match output {
+                                Some(transform) => {
+                                    engine.linear_output_in(*pixel, glare, transform)
+                                }
+                                None => engine.linear_output(*pixel, glare),
+                            };
+                        }
+                        Ok::<_, ()>(())
+                    })
+                    .ok()?;
+                pixels
+            }
+            SpatialTileStage::PrintRaw(mut pixels) => {
+                pixels
+                    .par_chunks_exact_mut(rect.width as usize)
+                    .enumerate()
+                    .try_for_each(|(row, pixels)| {
+                        check_cancelled(cancelled)?;
+                        let y = rect.y + row as u32;
+                        for (pixel, x) in pixels.iter_mut().zip(rect.x..rect.x + rect.width) {
+                            let glare = glare.as_ref().map(|field| field.amount(x, y));
+                            *pixel = match output {
+                                Some(transform) => {
+                                    engine.linear_output_from_print_raw_in(*pixel, glare, transform)
+                                }
+                                None => engine.linear_output_from_print_raw(*pixel, glare),
+                            };
+                        }
+                        Ok::<_, ()>(())
+                    })
+                    .ok()?;
+                pixels
+            }
+        };
         apply_unsharp_mask_cancellable(
             &mut pixels,
             rect.width as usize,
@@ -1099,18 +1153,32 @@ impl Photo {
 
         let (width, height) = rect.thumbnail_dimensions(max_side.min(longest_side));
         if let Some(engine) = engine {
+            let preview_pixel_um = self.full_pixel_size_um(engine)
+                * (f64::from(longest_side) / f64::from(width.max(height)));
             if u64::from(width) * u64::from(height) <= MAX_CACHED_PREVIEW_PIXELS {
                 let densities =
                     self.preview_densities(max_side, rotation, crop, rect, engine, cancelled)?;
                 return render_preview_densities(
-                    engine, rect, width, height, &densities, cancelled,
+                    engine,
+                    rect,
+                    width,
+                    height,
+                    preview_pixel_um,
+                    &densities,
+                    cancelled,
                 );
             }
             if spatial || unsharp {
                 let densities = self
                     .spatial_preview_densities(max_side, rotation, crop, rect, engine, cancelled)?;
                 return render_preview_densities(
-                    engine, rect, width, height, &densities, cancelled,
+                    engine,
+                    rect,
+                    width,
+                    height,
+                    preview_pixel_um,
+                    &densities,
+                    cancelled,
                 );
             }
         }
@@ -1158,6 +1226,7 @@ impl Photo {
             engine.filter(|engine| engine.has_spatial_effects() || unsharp.is_some())
         {
             let pixel_um = self.full_pixel_size_um(engine) * f64::from(region.stride);
+            let grid_dims = [width, height];
             let x = sample_x(0);
             let y = sample_y(0);
             let interior = CropRect {
@@ -1166,20 +1235,33 @@ impl Photo {
                 width: sample_x(region.width - 1) - x + 1,
                 height: sample_y(region.height - 1) - y + 1,
             };
-            let pad = engine.spatial_padding_px(pixel_um);
+            let neg_pad = engine.spatial_padding_px(pixel_um, grid_dims);
+            let enlarger_pad = engine.enlarger_diffusion_padding_px(pixel_um, grid_dims);
             if let Some(mask @ (sigma, _)) = unsharp {
                 let expanded = interior.padded(engine.unsharp_padding_px(sigma), (width, height));
-                let tile =
-                    self.develop_spatial_tile(grid, expanded, pad, pixel_um, engine, cancelled)?;
-                let pixels = tile.sharpen(interior, mask, cancelled, |density, glare| {
-                    engine.linear_output(density, glare)
-                })?;
+                let tile = self.develop_spatial_tile(
+                    grid,
+                    expanded,
+                    neg_pad,
+                    enlarger_pad,
+                    pixel_um,
+                    engine,
+                    cancelled,
+                )?;
+                let pixels = tile.sharpen(interior, mask, engine, None, cancelled)?;
                 return render_display(region.width, region.height, cancelled, |x, y| {
                     encode_scan(pixels[interior.pixel_index(sample_x(x), sample_y(y))])
                 });
             }
-            let tile =
-                self.develop_spatial_tile(grid, interior, pad, pixel_um, engine, cancelled)?;
+            let tile = self.develop_spatial_tile(
+                grid,
+                interior,
+                neg_pad,
+                enlarger_pad,
+                pixel_um,
+                engine,
+                cancelled,
+            )?;
             return render_display(region.width, region.height, cancelled, |x, y| {
                 tile.render(engine, sample_x(x), sample_y(y))
             });
@@ -1211,28 +1293,57 @@ impl Photo {
         Some(samples)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn develop_spatial_tile(
         &self,
         grid: SampleGrid,
         interior: CropRect,
-        pad: u32,
+        neg_pad: u32,
+        enlarger_pad: u32,
         pixel_um: f64,
         engine: &Engine,
         cancelled: &AtomicBool,
     ) -> Option<SpatialTile> {
-        let rect = interior.padded(pad, grid.dimensions());
-        let densities = self.sample_grid(grid, rect, cancelled)?;
+        let dims = grid.dimensions();
+        let full_dims = [dims.0, dims.1];
+        let enlarger_rect = interior.padded(enlarger_pad, dims);
+        let neg_rect = enlarger_rect.padded(neg_pad, dims);
+        let densities = self.sample_grid(grid, neg_rect, cancelled)?;
         let densities = engine.develop_negative_tile_cancellable(
             densities,
-            [rect.x, rect.y, rect.width, rect.height],
-            [interior.x, interior.y, interior.width, interior.height],
+            [neg_rect.x, neg_rect.y, neg_rect.width, neg_rect.height],
+            [
+                enlarger_rect.x,
+                enlarger_rect.y,
+                enlarger_rect.width,
+                enlarger_rect.height,
+            ],
+            full_dims,
             pixel_um,
             grid.origin(0, 0),
             cancelled,
         )?;
+        let stage = if engine.has_active_enlarger_diffusion() {
+            let print_raw = engine.expose_and_diffuse_print_cancellable(
+                &densities,
+                [
+                    enlarger_rect.x,
+                    enlarger_rect.y,
+                    enlarger_rect.width,
+                    enlarger_rect.height,
+                ],
+                [interior.x, interior.y, interior.width, interior.height],
+                full_dims,
+                pixel_um,
+                cancelled,
+            )?;
+            SpatialTileStage::PrintRaw(print_raw)
+        } else {
+            SpatialTileStage::Negative(densities)
+        };
         Some(SpatialTile {
             rect: interior,
-            densities,
+            stage,
             glare: grid.print_glare(engine, interior, cancelled)?,
         })
     }
@@ -1386,10 +1497,14 @@ impl Photo {
 
         let crop = grid.crop;
         let pixel_um = self.full_pixel_size_um(engine);
-        let pad = engine.spatial_padding_px(pixel_um);
+        let grid_dims = [crop.width, crop.height];
+        let neg_pad = engine.spatial_padding_px(pixel_um, grid_dims);
+        let enlarger_pad = engine.enlarger_diffusion_padding_px(pixel_um, grid_dims);
         let unsharp = engine.unsharp_mask();
         let scan_pad = unsharp.map_or(0, |(sigma, _)| engine.unsharp_padding_px(sigma));
-        let total_pad = pad.saturating_add(scan_pad);
+        let total_pad = neg_pad
+            .saturating_add(enlarger_pad)
+            .saturating_add(scan_pad);
         let base = (total_pad.saturating_mul(2)).clamp(512, 2048);
         let tile_side = |size: u32| {
             if total_pad >= size.saturating_sub(base) {
@@ -1456,7 +1571,8 @@ impl Photo {
                     .develop_spatial_tile(
                         grid,
                         interior.padded(scan_pad, grid.dimensions()),
-                        pad,
+                        neg_pad,
+                        enlarger_pad,
                         pixel_um,
                         engine,
                         &progress.cancelled,
@@ -1464,9 +1580,13 @@ impl Photo {
                     .ok_or_else(|| CANCELLED.to_owned())?;
                 let tile = if let Some(mask) = unsharp {
                     let pixels = tile
-                        .sharpen(*interior, mask, &progress.cancelled, |density, glare| {
-                            engine.linear_output_in(density, glare, transform)
-                        })
+                        .sharpen(
+                            *interior,
+                            mask,
+                            engine,
+                            Some(transform),
+                            &progress.cancelled,
+                        )
                         .ok_or_else(|| CANCELLED.to_owned())?;
                     ExportTile::Sharpened(pixels)
                 } else {
@@ -1484,8 +1604,7 @@ impl Photo {
                                     transform.encode_rgb(pixels[interior.pixel_index(x, y)])
                                 }
                                 ExportTile::Unsharpened(tile) => {
-                                    let (density, glare) = tile.pixel(x, y);
-                                    engine.print_negative_with_output(density, glare, transform)
+                                    tile.export_pixel(engine, transform, x, y)
                                 }
                             };
                             dst.copy_from_slice(&samples.map(quantize));
@@ -1516,6 +1635,7 @@ fn render_preview_densities(
     crop: CropRect,
     width: u32,
     height: u32,
+    pixel_um: f64,
     densities: &[[f64; 3]],
     cancelled: &AtomicBool,
 ) -> Option<RgbaImage> {
@@ -1533,22 +1653,37 @@ fn render_preview_densities(
         0..height,
         cancelled,
     )?;
+    let enlarger_raw = if engine.has_active_enlarger_diffusion() {
+        Some(engine.expose_and_diffuse_print_cancellable(
+            densities,
+            [0, 0, width, height],
+            [0, 0, width, height],
+            [width, height],
+            pixel_um,
+            cancelled,
+        )?)
+    } else {
+        None
+    };
     if let Some((sigma, amount)) = engine.unsharp_mask() {
         let scale = f64::from(width.max(height)) / f64::from(crop.width.max(crop.height));
         let rect = CropRect::full(width, height);
-        let tile = SpatialTile {
-            rect,
-            densities: densities.to_vec(),
-            glare,
+        let stage = match enlarger_raw {
+            Some(print_raw) => SpatialTileStage::PrintRaw(print_raw),
+            None => SpatialTileStage::Negative(densities.to_vec()),
         };
-        let pixels = tile.sharpen(
-            rect,
-            (sigma * scale, amount),
-            cancelled,
-            |density, glare| engine.linear_output(density, glare),
-        )?;
+        let tile = SpatialTile { rect, stage, glare };
+        let pixels = tile.sharpen(rect, (sigma * scale, amount), engine, None, cancelled)?;
         return render_display(width, height, cancelled, |x, y| {
             encode_scan(pixels[rect.pixel_index(x, y)])
+        });
+    }
+    if let Some(print_raw) = enlarger_raw {
+        return render_display(width, height, cancelled, |x, y| {
+            encode_scan(engine.linear_output_from_print_raw(
+                print_raw[y as usize * width as usize + x as usize],
+                glare.as_ref().map(|field| field.amount(x, y)),
+            ))
         });
     }
     render_display(width, height, cancelled, |x, y| {

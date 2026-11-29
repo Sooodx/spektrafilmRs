@@ -25,6 +25,9 @@ pub(super) enum Adjustment {
     PrintGammaBlue,
     Kelvin,
     Tint,
+    CameraDiffusionStrength,
+    CameraDiffusionScale,
+    CameraDiffusionWarmth,
     HalationAmount,
     HalationScale,
     ScatterAmount,
@@ -32,6 +35,9 @@ pub(super) enum Adjustment {
     DirDiffusionScale,
     GrainSize,
     GrainBlur,
+    EnlargerDiffusionStrength,
+    EnlargerDiffusionScale,
+    EnlargerDiffusionWarmth,
     PrintGlarePercent,
     PrintGlareRoughness,
     ScannerWhiteLevel,
@@ -59,6 +65,9 @@ impl Adjustment {
             Self::PrintGammaBlue => "蓝通道反差",
             Self::Kelvin => "色温",
             Self::Tint => "色调",
+            Self::CameraDiffusionStrength | Self::EnlargerDiffusionStrength => "柔光强度",
+            Self::CameraDiffusionScale | Self::EnlargerDiffusionScale => "扩散尺度",
+            Self::CameraDiffusionWarmth | Self::EnlargerDiffusionWarmth => "光晕暖度",
             Self::HalationAmount => "晕光强度",
             Self::HalationScale => "晕光尺度",
             Self::ScatterAmount => "散射强度",
@@ -92,6 +101,9 @@ impl Adjustment {
             Self::PrintGammaGreen => &mut settings.print_curve_morph.gamma_factor_green,
             Self::PrintGammaBlue => &mut settings.print_curve_morph.gamma_factor_blue,
             Self::Kelvin | Self::Tint => return None,
+            Self::CameraDiffusionStrength => &mut settings.spatial.camera_diffusion.strength,
+            Self::CameraDiffusionScale => &mut settings.spatial.camera_diffusion.spatial_scale,
+            Self::CameraDiffusionWarmth => &mut settings.spatial.camera_diffusion.halo_warmth,
             Self::HalationAmount => &mut settings.spatial.halation_amount,
             Self::HalationScale => &mut settings.spatial.halation_scale,
             Self::ScatterAmount => &mut settings.spatial.scatter_amount,
@@ -99,6 +111,9 @@ impl Adjustment {
             Self::DirDiffusionScale => &mut settings.spatial.dir_diffusion_scale,
             Self::GrainSize => &mut settings.spatial.grain_size,
             Self::GrainBlur => &mut settings.spatial.grain_blur,
+            Self::EnlargerDiffusionStrength => &mut settings.spatial.enlarger_diffusion.strength,
+            Self::EnlargerDiffusionScale => &mut settings.spatial.enlarger_diffusion.spatial_scale,
+            Self::EnlargerDiffusionWarmth => &mut settings.spatial.enlarger_diffusion.halo_warmth,
             Self::PrintGlarePercent => &mut settings.spatial.print_glare_percent,
             Self::PrintGlareRoughness => &mut settings.spatial.print_glare_roughness,
             Self::ScannerWhiteLevel => &mut settings.scanner.white_level,
@@ -120,6 +135,7 @@ impl Adjustment {
     fn step(self) -> f64 {
         match self {
             Self::Camera | Self::Print => 0.25,
+            Self::CameraDiffusionStrength | Self::EnlargerDiffusionStrength => 0.125,
             Self::PreflashExposure | Self::ScannerWhiteLevel | Self::ScannerBlackLevel => 0.005,
             Self::PrintGamma | Self::PrintGammaFast | Self::PrintGammaSlow => 0.05,
             Self::PrintDeveloperExhaustion
@@ -128,7 +144,11 @@ impl Adjustment {
             | Self::PrintGammaBlue => 0.02,
             Self::Kelvin => 50.,
             Self::HalationAmount => 0.1,
-            Self::HalationScale
+            Self::CameraDiffusionScale
+            | Self::CameraDiffusionWarmth
+            | Self::EnlargerDiffusionScale
+            | Self::EnlargerDiffusionWarmth
+            | Self::HalationScale
             | Self::ScatterAmount
             | Self::ScatterScale
             | Self::DirDiffusionScale
@@ -157,8 +177,14 @@ impl Adjustment {
             Self::PrintDeveloperExhaustion => (0.0, 1.0),
             Self::Kelvin => (2500., 10000.),
             Self::Tint => (-100., 100.),
+            Self::CameraDiffusionStrength | Self::EnlargerDiffusionStrength => (0.0, 2.0),
+            Self::CameraDiffusionScale
+            | Self::EnlargerDiffusionScale
+            | Self::HalationScale
+            | Self::ScatterScale
+            | Self::DirDiffusionScale => (0.25, 3.0),
+            Self::CameraDiffusionWarmth | Self::EnlargerDiffusionWarmth => (-1.5, 1.5),
             Self::HalationAmount | Self::ScannerUnsharpSigma => (0.0, 5.0),
-            Self::HalationScale | Self::ScatterScale | Self::DirDiffusionScale => (0.25, 3.0),
             Self::ScatterAmount | Self::PrintGlarePercent => (0.0, 1.0),
             Self::GrainSize => (0.25, 4.0),
             Self::GrainBlur | Self::PrintGlareRoughness => (0.0, 2.0),
@@ -171,12 +197,15 @@ impl Adjustment {
     fn reference(self) -> f64 {
         match self {
             Self::Kelvin => f64::from(super::super::DEFAULT_CUSTOM_WHITE_BALANCE.0),
+            Self::CameraDiffusionStrength | Self::EnlargerDiffusionStrength => 0.25,
             Self::PrintGamma
             | Self::PrintGammaFast
             | Self::PrintGammaSlow
             | Self::PrintGammaRed
             | Self::PrintGammaGreen
             | Self::PrintGammaBlue
+            | Self::CameraDiffusionScale
+            | Self::EnlargerDiffusionScale
             | Self::HalationAmount
             | Self::HalationScale
             | Self::ScatterAmount
@@ -196,9 +225,11 @@ impl Adjustment {
 
     fn clean(self, value: f64) -> f64 {
         let rounded = match self {
-            Self::PreflashExposure | Self::ScannerWhiteLevel | Self::ScannerBlackLevel => {
-                (value * 1000.0).round() / 1000.0
-            }
+            Self::PreflashExposure
+            | Self::CameraDiffusionStrength
+            | Self::EnlargerDiffusionStrength
+            | Self::ScannerWhiteLevel
+            | Self::ScannerBlackLevel => (value * 1000.0).round() / 1000.0,
             Self::HalationAmount => (value * 10.0).round() / 10.0,
             Self::PrintGamma
             | Self::PrintGammaFast
@@ -207,6 +238,10 @@ impl Adjustment {
             | Self::PrintGammaRed
             | Self::PrintGammaGreen
             | Self::PrintGammaBlue
+            | Self::CameraDiffusionScale
+            | Self::CameraDiffusionWarmth
+            | Self::EnlargerDiffusionScale
+            | Self::EnlargerDiffusionWarmth
             | Self::HalationScale
             | Self::ScatterAmount
             | Self::ScatterScale
@@ -236,10 +271,19 @@ impl Adjustment {
             | Self::PrintGammaSlow
             | Self::PrintGammaRed
             | Self::PrintGammaGreen
-            | Self::PrintGammaBlue => format!("×{value:.2}"),
+            | Self::PrintGammaBlue
+            | Self::CameraDiffusionScale
+            | Self::EnlargerDiffusionScale => format!("×{value:.2}"),
             Self::PrintDeveloperExhaustion => format!("{:.0}%", value * 100.0),
             Self::Kelvin => format!("{value:.0} K"),
             Self::Tint => format!("{value:+.0}"),
+            Self::CameraDiffusionStrength | Self::EnlargerDiffusionStrength => {
+                super::spatial::format_diffusion_strength(value)
+            }
+            Self::CameraDiffusionWarmth | Self::EnlargerDiffusionWarmth => {
+                let value = if value == 0.0 { 0.0 } else { value };
+                format!("{value:+.2}")
+            }
             Self::HalationAmount => format!("{value:.1}×"),
             Self::HalationScale
             | Self::ScatterScale
@@ -330,31 +374,33 @@ impl Darkroom {
         let value = adjustment.current(self);
         let (min, max) = adjustment.range();
         let value_text = adjustment.format(value);
-        let [minus, plus] = [(0usize, "−", -1., value > min), (1, "+", 1., value < max)].map(
-            |(index, symbol, sign, can_step)| {
-                let focus = focus.clone();
-                button(
-                    (label, index),
-                    symbol,
-                    ButtonStyle::Normal,
-                    enabled && can_step,
-                    cx.listener(move |this, _, window, cx| {
-                        let value = adjustment.current(this);
-                        this.set_discrete_adjustment(
-                            adjustment,
-                            value + sign * adjustment.step(),
-                            &focus,
-                            window,
-                            cx,
-                        );
-                    }),
-                )
-                .w(px(30.))
-                .h(px(22.))
-                .px_0()
-                .text_base()
-            },
-        );
+        let [minus, plus] = [
+            ("adjustment-minus", "−", -1., value > min),
+            ("adjustment-plus", "+", 1., value < max),
+        ]
+        .map(|(id_prefix, symbol, sign, can_step)| {
+            let focus = focus.clone();
+            button(
+                (id_prefix, adjustment as usize),
+                symbol,
+                ButtonStyle::Normal,
+                enabled && can_step,
+                cx.listener(move |this, _, window, cx| {
+                    let value = adjustment.current(this);
+                    this.set_discrete_adjustment(
+                        adjustment,
+                        value + sign * adjustment.step(),
+                        &focus,
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .w(px(30.))
+            .h(px(22.))
+            .px_0()
+            .text_base()
+        });
 
         let track = canvas::<Option<gpui::Hitbox>>(
             move |bounds, window, _| {
@@ -699,6 +745,9 @@ mod tests {
             (Adjustment::PrintGammaBlue, 0.5, 2.0, 0.02),
             (Adjustment::Kelvin, 2500., 10000., 50.),
             (Adjustment::Tint, -100., 100., 1.),
+            (Adjustment::CameraDiffusionStrength, 0.0, 2.0, 0.125),
+            (Adjustment::CameraDiffusionScale, 0.25, 3.0, 0.05),
+            (Adjustment::CameraDiffusionWarmth, -1.5, 1.5, 0.05),
             (Adjustment::HalationAmount, 0.0, 5.0, 0.1),
             (Adjustment::HalationScale, 0.25, 3.0, 0.05),
             (Adjustment::ScatterAmount, 0.0, 1.0, 0.05),
@@ -706,6 +755,9 @@ mod tests {
             (Adjustment::DirDiffusionScale, 0.25, 3.0, 0.05),
             (Adjustment::GrainSize, 0.25, 4.0, 0.05),
             (Adjustment::GrainBlur, 0.0, 2.0, 0.05),
+            (Adjustment::EnlargerDiffusionStrength, 0.0, 2.0, 0.125),
+            (Adjustment::EnlargerDiffusionScale, 0.25, 3.0, 0.05),
+            (Adjustment::EnlargerDiffusionWarmth, -1.5, 1.5, 0.05),
             (Adjustment::PrintGlarePercent, 0.0, 1.0, 0.01),
             (Adjustment::PrintGlareRoughness, 0.0, 2.0, 0.05),
             (Adjustment::ScannerWhiteLevel, 0.55, 1.0, 0.005),
@@ -759,6 +811,42 @@ mod tests {
         assert_eq!(Adjustment::PrintGammaRed.format(1.06), "×1.06");
         assert_eq!(Adjustment::PrintGammaGreen.format(0.94), "×0.94");
         assert_eq!(Adjustment::PrintGammaBlue.format(1.12), "×1.12");
+
+        assert_eq!(Adjustment::CameraDiffusionStrength.reference(), 0.25);
+        assert_eq!(Adjustment::CameraDiffusionScale.reference(), 1.0);
+        assert_eq!(Adjustment::CameraDiffusionWarmth.reference(), 0.0);
+        assert_eq!(Adjustment::EnlargerDiffusionStrength.reference(), 0.25);
+        assert_eq!(Adjustment::EnlargerDiffusionScale.reference(), 1.0);
+        assert_eq!(Adjustment::EnlargerDiffusionWarmth.reference(), 0.0);
+        for strength in [
+            Adjustment::CameraDiffusionStrength,
+            Adjustment::EnlargerDiffusionStrength,
+        ] {
+            assert_eq!(strength.format(0.0), "0");
+            assert_eq!(strength.format(0.125), "1/8");
+            assert_eq!(strength.format(0.25), "1/4");
+            assert_eq!(strength.format(0.5), "1/2");
+            assert_eq!(strength.format(1.0), "1");
+            assert_eq!(strength.format(1.5), "1.5");
+            assert_eq!(strength.format(2.0), "2");
+        }
+        for scale in [
+            Adjustment::CameraDiffusionScale,
+            Adjustment::EnlargerDiffusionScale,
+        ] {
+            assert_eq!(scale.format(0.25), "×0.25");
+            assert_eq!(scale.format(1.0), "×1.00");
+            assert_eq!(scale.format(3.0), "×3.00");
+        }
+        for warmth in [
+            Adjustment::CameraDiffusionWarmth,
+            Adjustment::EnlargerDiffusionWarmth,
+        ] {
+            assert_eq!(warmth.format(-1.5), "-1.50");
+            assert_eq!(warmth.format(0.0), "+0.00");
+            assert_eq!(warmth.format(-0.0), "+0.00");
+            assert_eq!(warmth.format(0.75), "+0.75");
+        }
 
         assert_eq!(Adjustment::HalationAmount.format(1.0), "1.0×");
         assert_eq!(Adjustment::HalationScale.format(1.25), "1.25×");

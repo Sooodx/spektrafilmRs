@@ -19,7 +19,10 @@ use super::{
 };
 use crate::{
     edit::EditInput,
-    engine::{FILM_INFOS, FilmInfo, FilmKind, OutputColorSpace, OutputPath, PAPER_INFOS},
+    engine::{
+        DiffusionFilterFamily, DiffusionFilterSettings, FILM_INFOS, FilmInfo, FilmKind,
+        OutputColorSpace, OutputPath, PAPER_INFOS,
+    },
     photo::{
         CropRect, DisplayProfile, InputEncoding, MeteringMethod, RawWhiteBalance, Rotation,
         clamp_camera_ev_for_auto_exposure,
@@ -35,8 +38,8 @@ use print_advanced::{print_advanced_status_summary, print_rgb_gamma_status};
 use scanner::scanner_status_summary;
 use slider::Adjustment;
 use spatial::{
-    FilmFormatPreset, custom_film_format_label, film_halation_prior_note, format_effect_seed,
-    show_effect_seed_row, spatial_status_summary,
+    DIFFUSION_FAMILY_ROWS, FilmFormatPreset, custom_film_format_label, film_halation_prior_note,
+    format_effect_seed, show_effect_seed_row, spatial_status_summary,
 };
 use std::path::Path;
 
@@ -1390,6 +1393,20 @@ impl Darkroom {
                             .child(film_halation_prior_note(active_film)),
                     ),
             )
+            .child(self.diffusion_filter_controls(
+                false,
+                "镜头柔光滤镜",
+                spatial.camera_diffusion,
+                enabled,
+                [
+                    Adjustment::CameraDiffusionStrength,
+                    Adjustment::CameraDiffusionScale,
+                    Adjustment::CameraDiffusionWarmth,
+                ],
+                scroll,
+                window,
+                cx,
+            ))
             .child(toggle_row(
                 "spatial-halation-toggle",
                 "背反射晕光",
@@ -1496,6 +1513,19 @@ impl Darkroom {
         }
 
         let print_enabled = enabled && printing;
+        let print_hint = if !printing {
+            "直扫模式已停用"
+        } else {
+            match (
+                spatial.enlarger_diffusion.enabled,
+                spatial.print_glare_enabled,
+            ) {
+                (true, true) => "放大机柔光 · 眩光",
+                (true, false) => "放大机柔光",
+                (false, true) => "表面微反射",
+                (false, false) => "柔光与微反射",
+            }
+        };
         let mut print_stage = div()
             .mt_2()
             .pt_2()
@@ -1525,16 +1555,26 @@ impl Darkroom {
                             .truncate()
                             .text_right()
                             .text_color(rgb(MUTED))
-                            .child(if !printing {
-                                "直扫模式已停用"
-                            } else {
-                                "表面微反射"
-                            }),
+                            .child(print_hint),
                     ),
             )
             .when(!printing, |stage| {
                 stage.child(inspector_note("直扫模式已停用 · 切回印相后恢复"))
             })
+            .child(self.diffusion_filter_controls(
+                true,
+                "放大机柔光滤镜",
+                spatial.enlarger_diffusion,
+                print_enabled,
+                [
+                    Adjustment::EnlargerDiffusionStrength,
+                    Adjustment::EnlargerDiffusionScale,
+                    Adjustment::EnlargerDiffusionWarmth,
+                ],
+                scroll,
+                window,
+                cx,
+            ))
             .child(toggle_row(
                 "spatial-print-glare-toggle",
                 "相纸眩光",
@@ -1659,6 +1699,81 @@ impl Darkroom {
             .child(develop_stage)
             .child(print_stage)
             .children(seed_row)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn diffusion_filter_controls(
+        &self,
+        is_enlarger: bool,
+        title: &'static str,
+        settings: DiffusionFilterSettings,
+        enabled: bool,
+        adjustments: [Adjustment; 3],
+        scroll: &ScrollHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let toggle_id = if is_enlarger {
+            "spatial-enlarger-diffusion-toggle"
+        } else {
+            "spatial-camera-diffusion-toggle"
+        };
+        let family_prefix = if is_enlarger {
+            "spatial-enlarger-diffusion-family"
+        } else {
+            "spatial-camera-diffusion-family"
+        };
+        let mut container = div().flex().flex_col().gap_1().child(toggle_row(
+            toggle_id,
+            title,
+            settings.enabled,
+            enabled,
+            cx.listener(move |this, _, window, cx| {
+                if is_enlarger {
+                    this.toggle_enlarger_diffusion(window, cx);
+                } else {
+                    this.toggle_camera_diffusion(window, cx);
+                }
+            }),
+        ));
+        if settings.enabled {
+            let mut family_grid = div().flex().flex_col().gap_1();
+            for row in DIFFUSION_FAMILY_ROWS {
+                let buttons = row.map(|family| {
+                    let index = DiffusionFilterFamily::ALL
+                        .iter()
+                        .position(|&candidate| candidate == family)
+                        .unwrap_or(0);
+                    button(
+                        (family_prefix, index),
+                        family.label(),
+                        if settings.family == family {
+                            ButtonStyle::Selected
+                        } else {
+                            ButtonStyle::Normal
+                        },
+                        enabled,
+                        cx.listener(move |this, _, window, cx| {
+                            if is_enlarger {
+                                this.select_enlarger_diffusion_family(family, window, cx);
+                            } else {
+                                this.select_camera_diffusion_family(family, window, cx);
+                            }
+                        }),
+                    )
+                    .flex_1()
+                    .min_w_0()
+                    .px_1()
+                });
+                family_grid = family_grid.child(div().flex().gap_1().children(buttons));
+            }
+            container = container
+                .child(family_grid)
+                .child(self.adjustment(adjustments[0], enabled, scroll, window, cx))
+                .child(self.adjustment(adjustments[1], enabled, scroll, window, cx))
+                .child(self.adjustment(adjustments[2], enabled, scroll, window, cx));
+        }
+        container
     }
 
     fn scanner_controls(

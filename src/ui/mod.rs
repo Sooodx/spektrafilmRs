@@ -8,7 +8,10 @@ use crate::{
         EditHistory, EditInput, EditParameters, EditPreset, EditRecord, PRESET_SUFFIX,
         is_edit_record_path, is_preset_path,
     },
-    engine::{Engine, FILM_INFOS, OutputColorSpace, OutputPath, PAPER_INFOS, Settings},
+    engine::{
+        DiffusionFilterFamily, Engine, FILM_INFOS, OutputColorSpace, OutputPath, PAPER_INFOS,
+        Settings,
+    },
     photo::{
         CropRect, DisplayProfile, ExportFormat, ExportProgress, InputColor, InputEncoding,
         MeteringMethod, Photo, RawWhiteBalance, Rotation, clamp_camera_ev_for_auto_exposure,
@@ -1127,6 +1130,38 @@ impl Darkroom {
         self.request_preview(window, cx);
     }
 
+    fn toggle_camera_diffusion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.spatial.bypass {
+            return;
+        }
+        self.commit_edit_gesture(cx);
+        let mut settings = self.settings;
+        settings.spatial.camera_diffusion.enabled = !settings.spatial.camera_diffusion.enabled;
+        self.set_settings(settings, window);
+        self.record_history();
+        self.request_preview(window, cx);
+    }
+
+    fn select_camera_diffusion_family(
+        &mut self,
+        family: DiffusionFilterFamily,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.spatial.bypass
+            || !self.settings.spatial.camera_diffusion.enabled
+            || self.settings.spatial.camera_diffusion.family == family
+        {
+            return;
+        }
+        self.commit_edit_gesture(cx);
+        let mut settings = self.settings;
+        settings.spatial.camera_diffusion.family = family;
+        self.set_settings(settings, window);
+        self.record_history();
+        self.request_preview(window, cx);
+    }
+
     fn toggle_halation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.spatial.bypass {
             return;
@@ -1182,6 +1217,39 @@ impl Darkroom {
         self.commit_edit_gesture(cx);
         let mut settings = self.settings;
         settings.spatial.grain_sublayers = !settings.spatial.grain_sublayers;
+        self.set_settings(settings, window);
+        self.record_history();
+        self.request_preview(window, cx);
+    }
+
+    fn toggle_enlarger_diffusion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.spatial.bypass || self.settings.output_path == OutputPath::DirectScan {
+            return;
+        }
+        self.commit_edit_gesture(cx);
+        let mut settings = self.settings;
+        settings.spatial.enlarger_diffusion.enabled = !settings.spatial.enlarger_diffusion.enabled;
+        self.set_settings(settings, window);
+        self.record_history();
+        self.request_preview(window, cx);
+    }
+
+    fn select_enlarger_diffusion_family(
+        &mut self,
+        family: DiffusionFilterFamily,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.spatial.bypass
+            || self.settings.output_path == OutputPath::DirectScan
+            || !self.settings.spatial.enlarger_diffusion.enabled
+            || self.settings.spatial.enlarger_diffusion.family == family
+        {
+            return;
+        }
+        self.commit_edit_gesture(cx);
+        let mut settings = self.settings;
+        settings.spatial.enlarger_diffusion.family = family;
         self.set_settings(settings, window);
         self.record_history();
         self.request_preview(window, cx);
@@ -1931,8 +1999,18 @@ fn reset_settings_for_path(mut settings: Settings) -> Settings {
         settings.reset_filters();
         settings.preflash = defaults.preflash;
         settings.print_curve_morph = defaults.print_curve_morph;
+        settings.spatial = defaults.spatial;
+    } else {
+        let enlarger_diffusion = settings.spatial.enlarger_diffusion;
+        let print_glare_enabled = settings.spatial.print_glare_enabled;
+        let print_glare_percent = settings.spatial.print_glare_percent;
+        let print_glare_roughness = settings.spatial.print_glare_roughness;
+        settings.spatial = defaults.spatial;
+        settings.spatial.enlarger_diffusion = enlarger_diffusion;
+        settings.spatial.print_glare_enabled = print_glare_enabled;
+        settings.spatial.print_glare_percent = print_glare_percent;
+        settings.spatial.print_glare_roughness = print_glare_roughness;
     }
-    settings.spatial = defaults.spatial;
     if scanner_bw_applicable(settings.output_path, FILM_INFOS[settings.film].kind) {
         settings.scanner = defaults.scanner;
     } else {
@@ -2045,8 +2123,27 @@ mod tests {
             gamma_factor_blue: 1.08,
             developer_exhaustion: 0.2,
         };
+        let custom_camera_diffusion = crate::engine::DiffusionFilterSettings {
+            enabled: true,
+            family: DiffusionFilterFamily::ProMist,
+            strength: 0.5,
+            spatial_scale: 1.4,
+            halo_warmth: 0.25,
+        };
+        let custom_enlarger_diffusion = crate::engine::DiffusionFilterSettings {
+            enabled: true,
+            family: DiffusionFilterFamily::CineBloom,
+            strength: 0.75,
+            spatial_scale: 1.2,
+            halo_warmth: -0.3,
+        };
         let custom_spatial = SpatialSettings {
+            camera_diffusion: custom_camera_diffusion,
             halation_enabled: true,
+            enlarger_diffusion: custom_enlarger_diffusion,
+            print_glare_enabled: true,
+            print_glare_percent: 0.12,
+            print_glare_roughness: 1.1,
             ..SpatialSettings::default()
         };
         let custom_scanner = ScannerSettings {
@@ -2105,7 +2202,14 @@ mod tests {
         assert_eq!(scan_reset.magenta, -5.0);
         assert_eq!(scan_reset.preflash, custom_preflash);
         assert_eq!(scan_reset.print_curve_morph, custom_morph);
-        assert_eq!(scan_reset.spatial, SpatialSettings::default());
+        let expected_direct_scan_spatial = SpatialSettings {
+            enlarger_diffusion: custom_enlarger_diffusion,
+            print_glare_enabled: true,
+            print_glare_percent: 0.12,
+            print_glare_roughness: 1.1,
+            ..SpatialSettings::default()
+        };
+        assert_eq!(scan_reset.spatial, expected_direct_scan_spatial);
         assert_eq!(
             scan_reset.scanner,
             ScannerSettings {
@@ -2134,7 +2238,7 @@ mod tests {
         assert_eq!(positive_scan_reset.print_ev, -0.75);
         assert_eq!(positive_scan_reset.preflash, custom_preflash);
         assert_eq!(positive_scan_reset.print_curve_morph, custom_morph);
-        assert_eq!(positive_scan_reset.spatial, SpatialSettings::default());
+        assert_eq!(positive_scan_reset.spatial, expected_direct_scan_spatial);
         assert_eq!(positive_scan_reset.scanner, ScannerSettings::default());
     }
 }

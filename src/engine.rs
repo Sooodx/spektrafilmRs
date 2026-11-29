@@ -2,6 +2,7 @@
 
 mod calibration;
 mod color_ref;
+mod diffusion;
 mod gamut;
 mod grain;
 mod morph;
@@ -343,12 +344,94 @@ pub const PAPER_INFOS: [PaperInfo; 8] = [
     },
 ];
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DiffusionFilterFamily {
+    Glimmerglass,
+    #[default]
+    BlackProMist,
+    ProMist,
+    CineBloom,
+}
+
+impl DiffusionFilterFamily {
+    pub const ALL: [Self; 4] = [
+        Self::Glimmerglass,
+        Self::BlackProMist,
+        Self::ProMist,
+        Self::CineBloom,
+    ];
+
+    #[allow(dead_code)] // Stable ID shared with serialization tests.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Glimmerglass => "glimmerglass",
+            Self::BlackProMist => "black-pro-mist",
+            Self::ProMist => "pro-mist",
+            Self::CineBloom => "cinebloom",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Glimmerglass => "Glimmerglass",
+            Self::BlackProMist => "Black Pro-Mist",
+            Self::ProMist => "Pro-Mist",
+            Self::CineBloom => "CineBloom",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DiffusionFilterSettings {
+    pub enabled: bool,
+    pub family: DiffusionFilterFamily,
+    pub strength: f64,
+    pub spatial_scale: f64,
+    pub halo_warmth: f64,
+}
+
+impl Default for DiffusionFilterSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            family: DiffusionFilterFamily::BlackProMist,
+            strength: 0.25,
+            spatial_scale: 1.0,
+            halo_warmth: 0.0,
+        }
+    }
+}
+
+impl DiffusionFilterSettings {
+    pub fn is_default(self) -> bool {
+        self == Self::default()
+    }
+
+    pub fn is_active(self) -> bool {
+        self.enabled && self.strength > 0.0 && self.spatial_scale > 0.0
+    }
+
+    fn validate(self, stage: &str) -> Result<(), String> {
+        for (name, value, min, max) in [
+            ("柔光强度", self.strength, 0.0, 2.0),
+            ("柔光尺度", self.spatial_scale, 0.25, 3.0),
+            ("柔光光晕暖度", self.halo_warmth, -1.5, 1.5),
+        ] {
+            if !(min..=max).contains(&value) {
+                return Err(format!("{stage}{name}必须在 {min}–{max} 范围内"));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpatialSettings {
     /// Master bypass toggle: disables all spatial effects without clearing their parameters.
     pub bypass: bool,
     /// Film format longest side in millimeters (default 35.0 mm).
     pub film_format_mm: f64,
+    pub camera_diffusion: DiffusionFilterSettings,
     pub halation_enabled: bool,
     pub halation_amount: f64,
     pub halation_scale: f64,
@@ -365,6 +448,7 @@ pub struct SpatialSettings {
     pub dir_diffusion_enabled: bool,
     /// Multiplier on DIR coupler spatial diffusion radii (20 um Gaussian core, 200 um exponential tail), range 0.25..=3.0, default 1.0.
     pub dir_diffusion_scale: f64,
+    pub enlarger_diffusion: DiffusionFilterSettings,
     pub print_glare_enabled: bool,
     /// Print surface glare reflectance percent (default 0.03%, range 0.0..=1.0%).
     pub print_glare_percent: f64,
@@ -377,6 +461,7 @@ impl Default for SpatialSettings {
         Self {
             bypass: false,
             film_format_mm: 35.0,
+            camera_diffusion: DiffusionFilterSettings::default(),
             halation_enabled: false,
             halation_amount: 1.0,
             halation_scale: 1.0,
@@ -389,6 +474,7 @@ impl Default for SpatialSettings {
             grain_blur: 0.65,
             dir_diffusion_enabled: false,
             dir_diffusion_scale: 1.0,
+            enlarger_diffusion: DiffusionFilterSettings::default(),
             print_glare_enabled: false,
             print_glare_percent: 0.03,
             print_glare_roughness: 0.7,
@@ -399,6 +485,10 @@ impl Default for SpatialSettings {
 impl SpatialSettings {
     pub fn is_default(self) -> bool {
         self == Self::default()
+    }
+
+    pub fn has_active_camera_diffusion(self) -> bool {
+        !self.bypass && self.camera_diffusion.is_active()
     }
 
     pub fn has_active_halation(self) -> bool {
@@ -417,6 +507,10 @@ impl SpatialSettings {
         !self.bypass && self.dir_diffusion_enabled
     }
 
+    pub fn has_active_enlarger_diffusion(self, output_path: OutputPath) -> bool {
+        !self.bypass && output_path == OutputPath::Print && self.enlarger_diffusion.is_active()
+    }
+
     pub fn has_active_print_glare(self, output_path: OutputPath) -> bool {
         !self.bypass
             && output_path == OutputPath::Print
@@ -425,21 +519,26 @@ impl SpatialSettings {
     }
 
     pub fn has_active_film_effects(self) -> bool {
-        self.has_active_halation()
+        self.has_active_camera_diffusion()
+            || self.has_active_halation()
             || self.has_active_scatter()
             || self.has_active_dir_diffusion()
             || self.has_active_grain()
     }
 
-    #[allow(dead_code)] // Settings-level query for the UI, independent of the output path.
+    #[allow(dead_code)] // Settings-level query for tests/UI, independent of output path.
     pub fn has_active_effects(self) -> bool {
         self.has_active_film_effects()
-            || (!self.bypass && self.print_glare_enabled && self.print_glare_percent > 0.0)
+            || (!self.bypass
+                && (self.enlarger_diffusion.is_active()
+                    || (self.print_glare_enabled && self.print_glare_percent > 0.0)))
     }
 }
 
 impl SpatialSettings {
     pub(crate) fn validate(self) -> Result<(), String> {
+        self.camera_diffusion.validate("镜头")?;
+        self.enlarger_diffusion.validate("放大机")?;
         for (name, value, min, max) in [
             ("画幅长边（毫米）", self.film_format_mm, 8.0, 120.0),
             ("晕光强度", self.halation_amount, 0.0, 5.0),
@@ -773,6 +872,7 @@ pub(crate) struct NegativeKey {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SpatialNegativeKey {
     film_format_bits: u64,
+    camera_diffusion: Option<(DiffusionFilterFamily, [u64; 3])>,
     halation: Option<[u64; 2]>,
     scatter: Option<[u64; 2]>,
     dir_diffusion: Option<u64>,
@@ -961,8 +1061,15 @@ impl Engine {
         self.spatial.has_active_print_glare(self.output_path())
     }
 
+    pub fn has_active_enlarger_diffusion(&self) -> bool {
+        self.spatial
+            .has_active_enlarger_diffusion(self.output_path())
+    }
+
     pub fn has_spatial_effects(&self) -> bool {
-        self.has_active_film_spatial_effects() || self.has_active_print_glare()
+        self.has_active_film_spatial_effects()
+            || self.has_active_enlarger_diffusion()
+            || self.has_active_print_glare()
     }
 
     /// Scanner sharpening at full image resolution.
@@ -976,29 +1083,50 @@ impl Engine {
         spatial::unsharp_padding_px(sigma)
     }
 
+    pub(crate) fn enlarger_diffusion_padding_px(
+        &self,
+        pixel_size_um: f64,
+        full_dims: [u32; 2],
+    ) -> u32 {
+        if !self.has_active_enlarger_diffusion() {
+            return 0;
+        }
+        assert!(pixel_size_um.is_finite() && pixel_size_um > 0.0);
+        diffusion::radius_px(self.spatial.enlarger_diffusion, pixel_size_um, full_dims)
+    }
+
     pub fn film_format_mm(&self) -> f64 {
         self.spatial.film_format_mm
     }
 
-    /// Padding for negative development. The print glare field pads its own grid.
-    pub fn spatial_padding_px(&self, pixel_size_um: f64) -> u32 {
+    /// Padding for negative development. Enlarger diffusion and print glare pad their own stages.
+    pub fn spatial_padding_px(&self, pixel_size_um: f64, full_dims: [u32; 2]) -> u32 {
         if !self.has_active_film_spatial_effects() {
             return 0;
         }
         assert!(pixel_size_um.is_finite() && pixel_size_um > 0.0);
+        let camera_diffusion_pad = if self.spatial.has_active_camera_diffusion() {
+            diffusion::radius_px(self.spatial.camera_diffusion, pixel_size_um, full_dims)
+        } else {
+            0
+        };
         let filming_pad = spatial::padding_px(self.spatial, self.film, pixel_size_um);
         let dir_pad = spatial::dir_diffusion_padding_px(self.spatial, pixel_size_um);
         let grain_pad = self
             .grain
             .as_ref()
             .map_or(0, |grain| grain.padding_px(pixel_size_um));
-        filming_pad
+        camera_diffusion_pad
+            .saturating_add(filming_pad)
             .saturating_add(dir_pad)
             .saturating_add(grain_pad)
     }
 
     pub(crate) fn spatial_tile_bytes_per_pixel(&self) -> u64 {
-        if self.spatial.has_active_dir_diffusion() {
+        if self.spatial.has_active_camera_diffusion() || self.has_active_enlarger_diffusion() {
+            // 2D R2C FFT holds image + PSF half-spectra alongside the tile buffer.
+            96
+        } else if self.spatial.has_active_dir_diffusion() {
             // DIR holds a second RGB buffer for silver density during filtering.
             80
         } else {
@@ -1016,6 +1144,13 @@ impl Engine {
                 .has_active_film_effects()
                 .then(|| SpatialNegativeKey {
                     film_format_bits: spatial.film_format_mm.to_bits(),
+                    camera_diffusion: spatial.has_active_camera_diffusion().then(|| {
+                        let df = spatial.camera_diffusion;
+                        (
+                            df.family,
+                            [df.strength, df.spatial_scale, df.halo_warmth].map(f64::to_bits),
+                        )
+                    }),
                     halation: spatial.has_active_halation().then(|| {
                         [spatial.halation_amount, spatial.halation_scale].map(f64::to_bits)
                     }),
@@ -1094,6 +1229,18 @@ impl Engine {
             self.film.raw(pixel).map(|raw| raw * self.camera_scale)
         })?;
         assert!(pixel_size_um.is_finite() && pixel_size_um > 0.0);
+        if self.spatial.has_active_camera_diffusion() {
+            diffusion::apply_cancellable(
+                pixels,
+                width,
+                height,
+                self.spatial.camera_diffusion,
+                pixel_size_um,
+                [width as u32, height as u32],
+                diffusion::BoundaryReflect::ALL,
+                cancelled,
+            )?;
+        }
         spatial::apply_cancellable(
             pixels,
             width,
@@ -1138,8 +1285,9 @@ impl Engine {
     pub(crate) fn develop_negative_tile_cancellable(
         &self,
         mut pixels: Vec<Channels>,
-        padded: [u32; 4],   // [x, y, width, height] in sample-grid coords
-        interior: [u32; 4], // [x, y, width, height] inside padded
+        padded: [u32; 4],    // [x, y, width, height] in sample-grid coords
+        interior: [u32; 4],  // [x, y, width, height] inside padded
+        full_dims: [u32; 2], // [width, height] of the full sample grid
         pixel_size_um: f64,
         grid_origin: SpatialOrigin, // origin of sample-grid (0, 0)
         cancelled: &AtomicBool,
@@ -1163,6 +1311,8 @@ impl Engine {
         }
         assert!(pixel_size_um.is_finite() && pixel_size_um > 0.0);
 
+        let filming_pad = spatial::padding_px(self.spatial, self.film, pixel_size_um);
+        let dir_pad = spatial::dir_diffusion_padding_px(self.spatial, pixel_size_um);
         let grain_pad = self
             .grain
             .as_ref()
@@ -1196,10 +1346,26 @@ impl Engine {
             Some(cropped)
         };
 
-        // Stage 1: linear film raw + scatter & halation.
+        // Stage 1: linear film raw + camera diffusion + scatter & halation.
         map_pixels(&mut pixels, cancelled, |pixel| {
             self.film.raw(pixel).map(|raw| raw * self.camera_scale)
         })?;
+        if self.spatial.has_active_camera_diffusion() {
+            diffusion::apply_cancellable(
+                &mut pixels,
+                rw as usize,
+                rh as usize,
+                self.spatial.camera_diffusion,
+                pixel_size_um,
+                full_dims,
+                diffusion::BoundaryReflect::for_tile([rx, ry, rw, rh], full_dims),
+                cancelled,
+            )?;
+            let keep = filming_pad
+                .saturating_add(dir_pad)
+                .saturating_add(grain_pad);
+            pixels = shrink(pixels, &mut rx, &mut ry, &mut rw, &mut rh, keep)?;
+        }
         spatial::apply_cancellable(
             &mut pixels,
             rw as usize,
@@ -1322,6 +1488,104 @@ impl Engine {
             self.scan_negative_xyz(film_density, glare_amount),
             self.viewing_illuminant,
         )
+    }
+
+    /// Expose a developed negative tile through the enlarger, apply enlarger diffusion
+    /// on the linear paper irradiance before log10/paper development, and crop to `interior`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn expose_and_diffuse_print_cancellable(
+        &self,
+        densities: &[Channels],
+        padded: [u32; 4],
+        interior: [u32; 4],
+        full_dims: [u32; 2],
+        pixel_size_um: f64,
+        cancelled: &AtomicBool,
+    ) -> Option<Vec<Channels>> {
+        check_cancelled(cancelled).ok()?;
+        let OutputStage::Print { printer, .. } = &self.output else {
+            return None;
+        };
+        let [rx, ry, rw, rh] = padded;
+        let [ix, iy, iw, ih] = interior;
+        assert_eq!(
+            (rw as usize).checked_mul(rh as usize),
+            Some(densities.len())
+        );
+        let mut raw = vec![[0.0; 3]; densities.len()];
+        raw.par_chunks_mut(256)
+            .zip(densities.par_chunks(256))
+            .try_for_each(|(out, input)| {
+                check_cancelled(cancelled)?;
+                for (dst, &density) in out.iter_mut().zip(input) {
+                    *dst = printer.print_linear_exposure(density);
+                }
+                Ok::<_, ()>(())
+            })
+            .ok()?;
+        diffusion::apply_cancellable(
+            &mut raw,
+            rw as usize,
+            rh as usize,
+            self.spatial.enlarger_diffusion,
+            pixel_size_um,
+            full_dims,
+            diffusion::BoundaryReflect::for_tile(padded, full_dims),
+            cancelled,
+        )?;
+        if padded == interior {
+            return Some(raw);
+        }
+        crop_channels(
+            raw,
+            rw as usize,
+            (ix - rx) as usize,
+            (iy - ry) as usize,
+            iw as usize,
+            ih as usize,
+            cancelled,
+        )
+    }
+
+    pub(crate) fn linear_output_from_print_raw(
+        &self,
+        print_raw: Channels,
+        glare_amount: Option<f64>,
+    ) -> Channels {
+        self.preview_gamut.compress(matrix_vector(
+            self.preview_scan_to_rgb,
+            self.scan_print_raw_xyz(print_raw, glare_amount),
+        ))
+    }
+
+    pub(crate) fn linear_output_from_print_raw_in(
+        &self,
+        print_raw: Channels,
+        glare_amount: Option<f64>,
+        output: &OutputTransform,
+    ) -> Channels {
+        output.to_linear_rgb(
+            self.scan_print_raw_xyz(print_raw, glare_amount),
+            self.viewing_illuminant,
+        )
+    }
+
+    fn scan_print_raw_xyz(&self, print_raw: Channels, glare_amount: Option<f64>) -> Channels {
+        let correct = |xyz| {
+            self.color_reference
+                .map_or(xyz, |correction| correction.apply(xyz))
+        };
+        match &self.output {
+            OutputStage::Print { printer, scanner } => {
+                let print_log = print_raw.map(log_exposure);
+                let mut xyz = correct(scan_xyz(scanner, printer.paper_density(print_log)));
+                if let Some(amount) = glare_amount {
+                    xyz = printer.paper.add_glare(xyz, amount);
+                }
+                xyz
+            }
+            OutputStage::DirectScan { scanner } => correct(scan_xyz(scanner, print_raw)),
+        }
     }
 
     fn scan_negative(&self, film_density: Channels, glare_amount: Option<f64>) -> Channels {
@@ -1567,9 +1831,13 @@ impl Printer {
         self.enlarger_raw(negative).map(f64::log10)
     }
 
-    fn print_log_exposure(&self, negative: Channels) -> Channels {
+    fn print_linear_exposure(&self, negative: Channels) -> Channels {
         self.enlarger_raw(negative)
-            .map(|normalized| log_exposure(normalized * self.print_scale * self.bw_print_scale))
+            .map(|normalized| normalized * self.print_scale * self.bw_print_scale)
+    }
+
+    fn print_log_exposure(&self, negative: Channels) -> Channels {
+        self.print_linear_exposure(negative).map(log_exposure)
     }
 
     fn paper_density(&self, print_log: Channels) -> Channels {

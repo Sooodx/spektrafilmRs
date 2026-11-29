@@ -1146,3 +1146,172 @@ fn catalog_halation_priors_match_film_metadata() {
         );
     }
 }
+
+#[test]
+fn diffusion_filters_match_python_camera_and_enlarger_stages() {
+    use super::{DiffusionFilterFamily, DiffusionFilterSettings};
+
+    const WIDTH: usize = 96;
+    const HEIGHT: usize = 72;
+    let mut scene = vec![[0.0; 3]; WIDTH * HEIGHT];
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            scene[y * WIDTH + x] = [
+                (if x < 48 { 0.04 } else { 0.42 }) + 0.002 * y as f64,
+                (if y < 36 { 0.28 } else { 0.06 }) + 0.002 * x as f64,
+                (if x < 36 && y < 44 { 0.36 } else { 0.05 }) + 0.001 * (x + y) as f64,
+            ];
+        }
+    }
+    for y in 35..38 {
+        for x in 47..50 {
+            scene[y * WIDTH + x] = [10.0, 8.5, 7.2];
+        }
+    }
+    for y in 3..6 {
+        for x in 4..7 {
+            scene[y * WIDTH + x] = [7.5, 6.2, 5.4];
+        }
+    }
+    for y in 66..69 {
+        for x in 88..91 {
+            scene[y * WIDTH + x] = [6.5, 7.8, 9.0];
+        }
+    }
+    for y in 16..24 {
+        for x in 62..70 {
+            scene[y * WIDTH + x] = [0.0005, 0.0005, 0.0005];
+        }
+    }
+
+    let parse_family = |name: &str| match name {
+        "glimmerglass" => Some(DiffusionFilterFamily::Glimmerglass),
+        "black_pro_mist" => Some(DiffusionFilterFamily::BlackProMist),
+        "pro_mist" => Some(DiffusionFilterFamily::ProMist),
+        "cinebloom" => Some(DiffusionFilterFamily::CineBloom),
+        "none" => None,
+        other => panic!("unknown diffusion family {other}"),
+    };
+
+    let fixture = include_str!("reference_diffusion.csv");
+    let cancelled = AtomicBool::new(false);
+    let mut active_case = None;
+    let mut output_buf: Vec<Channels> = Vec::new();
+    let mut cases = 0;
+    let mut samples = 0;
+    let mut max_error = 0.0_f64;
+
+    for row in fixture.lines().skip(1) {
+        let cols: Vec<_> = row.split(',').collect();
+        let case_id = cols[0];
+        if active_case != Some(case_id) {
+            let scan_film = cols[1] == "1";
+            let format_mm: f64 = cols[2].parse().unwrap();
+            let camera_diffusion = match parse_family(cols[3]) {
+                Some(family) => DiffusionFilterSettings {
+                    enabled: true,
+                    family,
+                    strength: cols[4].parse().unwrap(),
+                    spatial_scale: cols[5].parse().unwrap(),
+                    halo_warmth: cols[6].parse().unwrap(),
+                },
+                None => DiffusionFilterSettings::default(),
+            };
+            let enlarger_diffusion = match parse_family(cols[7]) {
+                Some(family) => DiffusionFilterSettings {
+                    enabled: true,
+                    family,
+                    strength: cols[8].parse().unwrap(),
+                    spatial_scale: cols[9].parse().unwrap(),
+                    halo_warmth: cols[10].parse().unwrap(),
+                },
+                None => DiffusionFilterSettings::default(),
+            };
+            let engine = Engine::new(Settings {
+                output_path: if scan_film {
+                    OutputPath::DirectScan
+                } else {
+                    OutputPath::Print
+                },
+                spatial: SpatialSettings {
+                    film_format_mm: format_mm,
+                    camera_diffusion,
+                    enlarger_diffusion,
+                    ..SpatialSettings::default()
+                },
+                ..Settings::default()
+            })
+            .unwrap();
+            let pixel_um = format_mm * 1000.0 / WIDTH.max(HEIGHT) as f64;
+            let mut densities = scene.clone();
+            engine
+                .develop_negative_in_place_cancellable(
+                    &mut densities,
+                    WIDTH,
+                    HEIGHT,
+                    pixel_um,
+                    SpatialOrigin::default(),
+                    &cancelled,
+                )
+                .unwrap();
+            output_buf = if engine.has_active_enlarger_diffusion() {
+                let raw = engine
+                    .expose_and_diffuse_print_cancellable(
+                        &densities,
+                        [0, 0, WIDTH as u32, HEIGHT as u32],
+                        [0, 0, WIDTH as u32, HEIGHT as u32],
+                        [WIDTH as u32, HEIGHT as u32],
+                        pixel_um,
+                        &cancelled,
+                    )
+                    .unwrap();
+                raw.into_iter()
+                    .map(|p| engine.linear_output_from_print_raw(p, None))
+                    .collect()
+            } else {
+                densities
+                    .into_iter()
+                    .map(|d| engine.linear_output(d, None))
+                    .collect()
+            };
+            let baseline = Engine::new(Settings {
+                output_path: if scan_film {
+                    OutputPath::DirectScan
+                } else {
+                    OutputPath::Print
+                },
+                ..Settings::default()
+            })
+            .unwrap();
+            let shift = output_buf
+                .iter()
+                .zip(&scene)
+                .map(|(actual, &src)| {
+                    let off = baseline.linear_output(baseline.develop_negative(src), None);
+                    (0..3)
+                        .map(|c| (actual[c] - off[c]).abs())
+                        .fold(0.0_f64, f64::max)
+                })
+                .fold(0.0_f64, f64::max);
+            assert!(shift > 0.02, "{case_id} diffusion shift too small: {shift}");
+            active_case = Some(case_id);
+            cases += 1;
+        }
+        let x: usize = cols[11].parse().unwrap();
+        let y: usize = cols[12].parse().unwrap();
+        let actual = output_buf[y * WIDTH + x];
+        for c in 0..3 {
+            let expected: f64 = cols[13 + c].parse().unwrap();
+            let err = (actual[c] - expected).abs();
+            assert!(
+                err <= 1e-6,
+                "{case_id} ({x},{y}) ch{c}: got {} expected {expected} err {err:.3e}",
+                actual[c]
+            );
+            max_error = max_error.max(err);
+            samples += 1;
+        }
+    }
+    assert_eq!((cases, samples), (6, 252));
+    println!("Diffusion filters Python max error ({samples} components): {max_error:.16e}");
+}
