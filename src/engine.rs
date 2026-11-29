@@ -21,6 +21,10 @@ use calibration::{
 };
 use gamut::ScanGamut;
 
+pub(crate) fn linear_srgb_luminance(rgb: [f64; 3]) -> f64 {
+    dot(calibration::SRGB_TO_XYZ[1], rgb)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OutputPath {
     #[default]

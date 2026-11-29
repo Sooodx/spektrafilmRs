@@ -10,8 +10,8 @@ use crate::{
     },
     engine::{Engine, FILM_INFOS, OutputPath, PAPER_INFOS, Settings},
     photo::{
-        CropRect, ExportFormat, ExportProgress, InputColor, InputEncoding, Photo, RawWhiteBalance,
-        Rotation,
+        CropRect, ExportFormat, ExportProgress, InputColor, InputEncoding, MeteringMethod, Photo,
+        RawWhiteBalance, Rotation, clamp_camera_ev_for_auto_exposure,
     },
 };
 use canvas::CanvasState;
@@ -60,6 +60,9 @@ pub(crate) struct Darkroom {
     crop_editor: Option<CropEditor>,
     presets_expanded: bool,
     spatial_expanded: bool,
+    metering_method: MeteringMethod,
+    metering_picker_open: bool,
+    metered_ev: Option<f64>,
     export_format: ExportFormat,
     dialog_open: bool,
 
@@ -158,6 +161,9 @@ impl Darkroom {
             crop_editor: None,
             presets_expanded: false,
             spatial_expanded: false,
+            metering_method: MeteringMethod::CenterWeighted,
+            metering_picker_open: false,
+            metered_ev: None,
             export_format: ExportFormat::Tiff,
             dialog_open: false,
             loads: LoadQueue::default(),
@@ -443,11 +449,16 @@ impl Darkroom {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let old_rotation = self.rotation;
+        let old_crop = self.crop;
         let old_active_rotation = self.active_rotation();
         let old_active_crop = self.active_crop();
         self.crop_editor = None;
         self.rotation = parameters.rotation;
         self.crop = parameters.crop;
+        if old_rotation != self.rotation || old_crop != self.crop {
+            self.refresh_metered_ev();
+        }
         let reframe =
             old_active_rotation != self.active_rotation() || old_active_crop != self.active_crop();
         if reframe {
@@ -507,6 +518,57 @@ impl Darkroom {
             window.focus(&self.focus);
         }
         cx.notify();
+    }
+
+    fn refresh_metered_ev(&mut self) {
+        self.metered_ev = self.photo.as_ref().and_then(|loaded| {
+            loaded
+                .photo
+                .measure_auto_exposure(self.rotation, self.crop, self.metering_method)
+                .ok()
+        });
+    }
+
+    fn select_metering_method(&mut self, method: MeteringMethod, cx: &mut Context<Self>) {
+        if self.metering_method != method {
+            self.metering_method = method;
+            self.refresh_metered_ev();
+            cx.notify();
+        }
+    }
+
+    fn toggle_metering_picker(&mut self, cx: &mut Context<Self>) {
+        self.metering_picker_open = !self.metering_picker_open;
+        cx.notify();
+    }
+
+    fn can_apply_auto_exposure(&self) -> bool {
+        self.photo.is_some()
+            && !self.dialog_open
+            && self.loads.accepts_photo_edit()
+            && self.crop_editor.is_none()
+    }
+
+    fn apply_auto_exposure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_apply_auto_exposure() {
+            return;
+        }
+        self.commit_edit_gesture(cx);
+        let had_metered = self.metered_ev.is_some();
+        if !had_metered {
+            self.refresh_metered_ev();
+        }
+        let Some(ev) = self.metered_ev else {
+            return;
+        };
+        let next_ev = clamp_camera_ev_for_auto_exposure(ev);
+        if self.settings.camera_ev != next_ev {
+            self.settings.camera_ev = next_ev;
+            self.record_history();
+            self.request_preview(window, cx);
+        } else if !had_metered {
+            cx.notify();
+        }
     }
 
     fn can_edit_crop(&self) -> bool {
@@ -613,6 +675,7 @@ impl Darkroom {
             self.commit_edit_gesture(cx);
             self.rotation = next_rotation;
             self.crop = next_crop;
+            self.refresh_metered_ev();
             self.record_history();
         }
         let view_changed = old_active_rotation != next_rotation || old_active_crop != next_crop;
@@ -853,6 +916,7 @@ impl Darkroom {
         if let Some(old) = self.photo.replace(photo) {
             let _ = window.drop_image(old.original);
         }
+        self.refresh_metered_ev();
         self.refresh_cropped_original(window, cx);
         if let Some(old) = self.processed.take() {
             let _ = window.drop_image(old);

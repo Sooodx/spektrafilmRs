@@ -15,10 +15,21 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+mod meter;
+pub use meter::{MeteringMethod, measure_auto_exposure_ev};
 mod raw;
 pub(crate) use raw::{RawMetadata, RawWhiteBalance, is_raw_path};
 #[cfg(test)]
 mod raw_tests;
+
+/// Converts the measured EV to the range and increment used by camera exposure.
+#[allow(dead_code)] // Used when the UI applies a measurement.
+pub fn clamp_camera_ev_for_auto_exposure(ev: f64) -> f64 {
+    if !ev.is_finite() {
+        return 0.0;
+    }
+    (ev.clamp(-8.0, 8.0) * 20.0).round() / 20.0 + 0.0
+}
 
 /// Interpretation of untagged RGB files. An embedded profile takes precedence.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -639,6 +650,43 @@ impl Photo {
         }
     }
 
+    /// Measures the current rotated crop in linear sRGB without touching the overview cache.
+    pub fn measure_auto_exposure(
+        &self,
+        rotation: Rotation,
+        crop: Option<CropRect>,
+        method: MeteringMethod,
+    ) -> Result<f64, String> {
+        const MAX_SIDE: u32 = 256;
+        let rect = self
+            .resolve_crop(rotation, crop)?
+            .unwrap_or_else(|| self.rotated_full_rect(rotation));
+        let (width, height, samples) = if rect.width.max(rect.height) <= MAX_SIDE {
+            let samples = (rect.y..rect.y + rect.height)
+                .flat_map(|y| {
+                    (rect.x..rect.x + rect.width)
+                        .map(move |x| linear_pixel(&self.linear, rotation, x, y).map(f64::from))
+                })
+                .collect::<Vec<_>>();
+            (rect.width, rect.height, samples)
+        } else {
+            let image = self
+                .downsample_uncached(MAX_SIDE, rotation, rect, &AtomicBool::new(false))
+                .ok_or_else(|| "无法读取测光像素".to_string())?;
+            (
+                image.width(),
+                image.height(),
+                image.pixels().map(|pixel| pixel.0.map(f64::from)).collect(),
+            )
+        };
+        Ok(measure_auto_exposure_ev(
+            &samples,
+            width as usize,
+            height as usize,
+            method,
+        ))
+    }
+
     fn downsample(
         &self,
         max_side: u32,
@@ -655,6 +703,23 @@ impl Photo {
         {
             return Some(thumbnail.image.clone());
         }
+        let image = Arc::new(self.downsample_uncached(max_side, rotation, rect, cancelled)?);
+        *self.thumbnail.lock().unwrap() = Some(Thumbnail {
+            max_side,
+            rotation,
+            crop,
+            image: image.clone(),
+        });
+        Some(image)
+    }
+
+    fn downsample_uncached(
+        &self,
+        max_side: u32,
+        rotation: Rotation,
+        rect: CropRect,
+        cancelled: &AtomicBool,
+    ) -> Option<Rgb32FImage> {
         let (width, height) = rect.thumbnail_dimensions(max_side);
         let boundary =
             |i, size, target| (u64::from(i) * u64::from(size) / u64::from(target)) as u32;
@@ -679,14 +744,7 @@ impl Photo {
             })
             .ok()?;
         check_cancelled(cancelled).ok()?;
-        let image = Arc::new(pixels);
-        *self.thumbnail.lock().unwrap() = Some(Thumbnail {
-            max_side,
-            rotation,
-            crop,
-            image: image.clone(),
-        });
-        Some(image)
+        Some(pixels)
     }
 
     fn full_pixel_size_um(&self, engine: &Engine) -> f64 {

@@ -20,6 +20,133 @@ fn preview_photo() -> Photo {
 }
 
 #[test]
+fn auto_exposure_uses_the_active_crop() {
+    let mut photo = preview_photo();
+    photo.linear = Rgb32FImage::from_fn(50, 17, |x, _| Rgb([if x < 25 { 0.72 } else { 0.025 }; 3]));
+    let left = CropRect::full(25, 17);
+    let right = CropRect { x: 25, ..left };
+    let measure = |crop| {
+        photo.measure_auto_exposure(Rotation::None, Some(crop), MeteringMethod::CenterWeighted)
+    };
+    assert!(measure(left).unwrap() < 0.0);
+    assert!(measure(right).unwrap() > 0.0);
+    assert!(measure(CropRect { x: 26, ..right }).is_err());
+    assert!(measure(CropRect { width: 0, ..left }).is_err());
+    assert!(
+        photo
+            .measure_auto_exposure(Rotation::Cw90, Some(right), MeteringMethod::CenterWeighted)
+            .is_err()
+    );
+}
+
+#[test]
+fn auto_exposure_matches_an_independently_rotated_photo() {
+    let photo = preview_photo();
+    let crop = CropRect {
+        x: 7,
+        y: 3,
+        width: 19,
+        height: 21,
+    };
+    for (rotation, linear) in [
+        (Rotation::Cw90, image::imageops::rotate90(&photo.linear)),
+        (Rotation::R180, image::imageops::rotate180(&photo.linear)),
+        (Rotation::Cw270, image::imageops::rotate270(&photo.linear)),
+    ] {
+        for rect in [crop, CropRect::full(linear.width(), linear.height())] {
+            let cropped =
+                image::imageops::crop_imm(&linear, rect.x, rect.y, rect.width, rect.height)
+                    .to_image();
+            let samples: Vec<_> = cropped.pixels().map(|p| p.0.map(f64::from)).collect();
+            for method in MeteringMethod::ALL {
+                let expected = measure_auto_exposure_ev(
+                    &samples,
+                    rect.width as usize,
+                    rect.height as usize,
+                    method,
+                );
+                let actual = photo
+                    .measure_auto_exposure(rotation, Some(rect), method)
+                    .unwrap();
+                assert_eq!(actual, expected, "{rotation:?}, {rect:?}, {method:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn auto_exposure_downsamples_the_crop_without_replacing_the_overview_thumbnail() {
+    let mut photo = preview_photo();
+    let crop = CropRect {
+        x: 80,
+        y: 32,
+        width: 512,
+        height: 256,
+    };
+    let pixel = |x, y| Rgb([((x + 3 * y) % 13) as f32 / 14.0; 3]);
+    photo.linear = Rgb32FImage::from_fn(900, 362, |x, y| {
+        if (crop.x..crop.x + crop.width).contains(&x) && (crop.y..crop.y + crop.height).contains(&y)
+        {
+            pixel((x - crop.x) / 2, (y - crop.y) / 2)
+        } else {
+            Rgb([3.0; 3])
+        }
+    });
+    let cancelled = AtomicBool::new(false);
+    let thumbnail = photo
+        .downsample(
+            800,
+            Rotation::None,
+            None,
+            photo.rotated_full_rect(Rotation::None),
+            &cancelled,
+        )
+        .unwrap();
+
+    let expected = Rgb32FImage::from_fn(256, 128, pixel);
+    let samples: Vec<_> = expected.pixels().map(|p| p.0.map(f64::from)).collect();
+    let method = MeteringMethod::Partial;
+    assert_eq!(
+        photo
+            .measure_auto_exposure(Rotation::None, Some(crop), method)
+            .unwrap(),
+        measure_auto_exposure_ev(&samples, 256, 128, method),
+    );
+    let cache = photo.thumbnail.lock().unwrap();
+    let cached = cache.as_ref().unwrap();
+    assert_eq!(cached.max_side, 800);
+    assert_eq!(cached.rotation, Rotation::None);
+    assert_eq!(cached.crop, None);
+    assert!(Arc::ptr_eq(&thumbnail, &cached.image));
+}
+
+#[test]
+fn auto_exposure_clamps_and_rounds_camera_ev() {
+    for (input, expected) in [
+        (9.0, 8.0),
+        (-9.0, -8.0),
+        (7.99, 8.0),
+        (-7.99, -8.0),
+        (1.026, 1.05),
+        (-1.026, -1.05),
+        (1.024, 1.0),
+        (-1.024, -1.0),
+        (0.025, 0.05),
+        (-0.025, -0.05),
+        (-0.024, 0.0),
+        (-0.0, 0.0),
+        (f64::NAN, 0.0),
+        (f64::INFINITY, 0.0),
+        (f64::NEG_INFINITY, 0.0),
+    ] {
+        assert_eq!(
+            clamp_camera_ev_for_auto_exposure(input).to_bits(),
+            f64::to_bits(expected)
+        );
+    }
+}
+
+#[test]
 fn rotation_maps_asymmetric_pixels_and_crops_in_both_directions() {
     let image = image::GrayImage::from_raw(3, 2, vec![0, 1, 2, 3, 4, 5]).unwrap();
     let crop = CropRect {

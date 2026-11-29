@@ -16,7 +16,10 @@ use super::{
 use crate::{
     edit::EditInput,
     engine::{FILM_INFOS, FilmInfo, FilmKind, OutputPath, PAPER_INFOS},
-    photo::{CropRect, InputEncoding, RawWhiteBalance, Rotation},
+    photo::{
+        CropRect, InputEncoding, MeteringMethod, RawWhiteBalance, Rotation,
+        clamp_camera_ev_for_auto_exposure,
+    },
 };
 use gpui::{
     ClickEvent, Context, Div, ElementId, ExternalPaths, FontWeight, IntoElement, KeyDownEvent,
@@ -967,7 +970,8 @@ impl Darkroom {
                         FILM_LIST_SCROLL_THRESHOLD,
                         FILM_LIST_MAX_HEIGHT,
                     ))
-                    .child(camera),
+                    .child(camera)
+                    .child(self.light_meter_controls(cx)),
             )
             .child(rule())
             .child(
@@ -1456,6 +1460,109 @@ impl Darkroom {
             .children(seed_row)
     }
 
+    fn light_meter_controls(&self, cx: &Context<Self>) -> Div {
+        let metered_ev = self.metered_ev.filter(|_| self.photo.is_some());
+        let readout_color = if is_metered_ev_muted(metered_ev, self.settings.camera_ev) {
+            MUTED
+        } else {
+            SECONDARY
+        };
+        let row = div()
+            .mt_1()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                button(
+                    "metering-method-toggle",
+                    format!(
+                        "测光 · {} {}",
+                        self.metering_method.label(),
+                        if self.metering_picker_open {
+                            "▾"
+                        } else {
+                            "▸"
+                        }
+                    ),
+                    ButtonStyle::Normal,
+                    true,
+                    cx.listener(|this, _, _, cx| this.toggle_metering_picker(cx)),
+                )
+                .h(px(26.))
+                .px_2(),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .whitespace_nowrap()
+                            .text_color(rgb(readout_color))
+                            .child(format_metered_ev(metered_ev)),
+                    )
+                    .child(
+                        button(
+                            "apply-auto-exposure",
+                            "自动曝光",
+                            ButtonStyle::Normal,
+                            self.can_apply_auto_exposure(),
+                            cx.listener(|this, _, window, cx| this.apply_auto_exposure(window, cx)),
+                        )
+                        .h(px(26.))
+                        .px_2(),
+                    ),
+            );
+        let picker = self.metering_picker_open.then(|| {
+            let options = div()
+                .flex()
+                .gap_1()
+                .children(UI_METERING_METHODS.into_iter().map(|method| {
+                    button(
+                        method.id(),
+                        method.label(),
+                        if self.metering_method == method {
+                            ButtonStyle::Selected
+                        } else {
+                            ButtonStyle::Normal
+                        },
+                        true,
+                        cx.listener(move |this, _, _, cx| {
+                            this.select_metering_method(method, cx);
+                        }),
+                    )
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(26.))
+                    .px_1()
+                }));
+            div()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(LINE))
+                .bg(rgb(SHELL))
+                .p_1()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(options)
+                .when(self.crop.is_some(), |box_div| {
+                    box_div.child(
+                        div()
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("按当前裁切区域测光"),
+                    )
+                })
+        });
+        div().flex().flex_col().gap_1().child(row).children(picker)
+    }
+
     fn print_exposure_compensation(&self, enabled: bool, cx: &Context<Self>) -> Div {
         toggle_row(
             "print-exposure-compensation",
@@ -1894,6 +2001,26 @@ fn rule() -> Div {
     div().my_3().h(px(1.)).bg(rgb(LINE))
 }
 
+const UI_METERING_METHODS: [MeteringMethod; 3] = [
+    MeteringMethod::CenterWeighted,
+    MeteringMethod::HighlightWeighted,
+    MeteringMethod::Average,
+];
+
+fn format_metered_ev(ev: Option<f64>) -> String {
+    match ev {
+        Some(ev) => format!("{:+.2} EV", clamp_camera_ev_for_auto_exposure(ev)),
+        None => "—".into(),
+    }
+}
+
+fn is_metered_ev_muted(metered_ev: Option<f64>, camera_ev: f64) -> bool {
+    match metered_ev {
+        None => true,
+        Some(ev) => (clamp_camera_ev_for_auto_exposure(ev) - camera_ev).abs() < 1e-9,
+    }
+}
+
 fn crop_tab_label(has_crop: bool, rotation: Rotation) -> &'static str {
     if has_crop || rotation != Rotation::None {
         "裁切 •"
@@ -1952,5 +2079,56 @@ mod tests {
             crop_composition_summary(draft, Rotation::Cw270),
             "3000 × 2000 像素 · 旋转 270°"
         );
+    }
+
+    #[test]
+    fn format_metered_ev_handles_none_zero_signed_and_clamped_values() {
+        assert_eq!(format_metered_ev(None), "—");
+        assert_eq!(format_metered_ev(Some(0.0)), "+0.00 EV");
+        assert_eq!(format_metered_ev(Some(-0.0)), "+0.00 EV");
+        assert_eq!(format_metered_ev(Some(-0.01)), "+0.00 EV");
+        assert_eq!(format_metered_ev(Some(0.84)), "+0.85 EV");
+        assert_eq!(format_metered_ev(Some(-1.23)), "-1.25 EV");
+        assert_eq!(format_metered_ev(Some(8.0)), "+8.00 EV");
+        assert_eq!(format_metered_ev(Some(12.5)), "+8.00 EV");
+        assert_eq!(format_metered_ev(Some(-8.0)), "-8.00 EV");
+        assert_eq!(format_metered_ev(Some(-12.5)), "-8.00 EV");
+        assert_eq!(format_metered_ev(Some(f64::NAN)), "+0.00 EV");
+        assert_eq!(format_metered_ev(Some(f64::INFINITY)), "+0.00 EV");
+    }
+
+    #[test]
+    fn metered_ev_readout_is_muted_when_missing_or_matching_camera_ev() {
+        assert!(is_metered_ev_muted(None, 0.0));
+        assert!(is_metered_ev_muted(None, 1.5));
+        assert!(is_metered_ev_muted(Some(0.0), 0.0));
+        assert!(is_metered_ev_muted(Some(-0.01), 0.0));
+        assert!(is_metered_ev_muted(Some(0.84), 0.85));
+        assert!(!is_metered_ev_muted(Some(0.84), 0.0));
+        assert!(is_metered_ev_muted(Some(12.0), 8.0));
+        assert!(!is_metered_ev_muted(Some(12.0), 7.75));
+        assert!(is_metered_ev_muted(Some(-12.0), -8.0));
+        assert!(!is_metered_ev_muted(Some(-1.23), -1.0));
+    }
+
+    #[test]
+    fn ui_metering_methods_expose_the_three_streamlined_modes() {
+        assert_eq!(
+            UI_METERING_METHODS,
+            [
+                MeteringMethod::CenterWeighted,
+                MeteringMethod::HighlightWeighted,
+                MeteringMethod::Average,
+            ]
+        );
+        let unique_ids: std::collections::HashSet<&str> = UI_METERING_METHODS
+            .iter()
+            .map(|method| {
+                assert!(!method.id().is_empty());
+                assert!(!method.label().is_empty());
+                method.id()
+            })
+            .collect();
+        assert_eq!(unique_ids.len(), UI_METERING_METHODS.len());
     }
 }
