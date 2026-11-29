@@ -1,6 +1,6 @@
 use super::{PREVIEW_MAX_SIDE, file_name, render_image, white_balance_label};
 use crate::{
-    edit::{EditInput, EditParameters, EditRecord, is_edit_record_path},
+    edit::{EditInput, EditParameters, EditRecord, is_edit_record_path, is_preset_path},
     photo::{InputEncoding, Photo, RawWhiteBalance, is_raw_path},
 };
 use gpui::RenderImage;
@@ -16,8 +16,15 @@ const WHITE_BALANCE_DELAY: Duration = Duration::from_millis(100);
 pub(super) enum LoadInput {
     File(InputEncoding),
     WhiteBalance(RawWhiteBalance),
+    InputEncoding(InputEncoding),
     EditRecord,
     RelocatedSource(EditParameters),
+}
+
+impl LoadInput {
+    pub(super) fn is_photo_edit(self) -> bool {
+        matches!(self, Self::WhiteBalance(_) | Self::InputEncoding(_))
+    }
 }
 
 #[derive(Clone)]
@@ -32,17 +39,23 @@ impl LoadRequest {
     pub(super) fn selectable_encoding(&self) -> Option<InputEncoding> {
         match self.input {
             LoadInput::File(encoding) if !is_raw_path(&self.path) => Some(encoding),
+            LoadInput::InputEncoding(encoding) => Some(encoding),
             _ => None,
         }
     }
 
     pub(super) fn decode(self) -> Result<LoadOutcome, String> {
         let path = std::path::absolute(&self.path).unwrap_or(self.path);
-        let (photo, path, balance, parameters) = match self.input {
+        let (photo, path, input, parameters) = match self.input {
             LoadInput::File(encoding) => {
                 let photo = Photo::open(&path, encoding)
                     .map_err(|error| format!("无法读取「{}」：{error}", file_name(&path)))?;
-                (photo, path, RawWhiteBalance::default(), None)
+                let input = if photo.raw_metadata().is_some() {
+                    EditInput::Raw(RawWhiteBalance::default())
+                } else {
+                    EditInput::Raster(encoding)
+                };
+                (photo, path, input, None)
             }
             LoadInput::WhiteBalance(balance) => {
                 let photo = Photo::open_with_raw(&path, InputEncoding::default(), balance)
@@ -52,38 +65,46 @@ impl LoadRequest {
                             white_balance_label(balance)
                         )
                     })?;
-                (photo, path, balance, None)
+                (photo, path, EditInput::Raw(balance), None)
+            }
+            LoadInput::InputEncoding(encoding) => {
+                let photo = Photo::open(&path, encoding).map_err(|error| {
+                    format!("无法更新输入色彩「{}」：{error}", encoding.label())
+                })?;
+                (photo, path, EditInput::Raster(encoding), None)
             }
             LoadInput::EditRecord => {
                 let record = EditRecord::read(&path).map_err(|error| {
                     format!("无法读取编辑记录「{}」：{error}", file_name(&path))
                 })?;
-                let (photo, balance) = match open_record_source(&record.source, record.parameters) {
-                    Ok(result) => result,
-                    Err(_) if matches!(record.source.try_exists(), Ok(false)) => {
-                        return Ok(LoadOutcome::MissingSource(record));
-                    }
-                    Err(error) => {
-                        return Err(format!(
-                            "无法读取编辑记录原片「{}」：{error}",
-                            file_name(&record.source)
-                        ));
-                    }
-                };
-                (photo, record.source, balance, Some(record.parameters))
+                let (photo, parameters) =
+                    match open_record_source(&record.source, record.parameters) {
+                        Ok(decoded) => decoded,
+                        Err(_) if matches!(record.source.try_exists(), Ok(false)) => {
+                            return Ok(LoadOutcome::MissingSource(record));
+                        }
+                        Err(error) => {
+                            return Err(format!(
+                                "无法读取编辑记录原片「{}」：{error}",
+                                file_name(&record.source)
+                            ));
+                        }
+                    };
+                (photo, record.source, parameters.input, Some(parameters))
             }
             LoadInput::RelocatedSource(parameters) => {
-                let (photo, balance) = open_record_source(&path, parameters).map_err(|error| {
-                    format!("无法重新定位原片「{}」：{error}", file_name(&path))
-                })?;
-                (photo, path, balance, Some(parameters))
+                let (photo, parameters) =
+                    open_record_source(&path, parameters).map_err(|error| {
+                        format!("无法重新定位原片「{}」：{error}", file_name(&path))
+                    })?;
+                (photo, path, parameters.input, Some(parameters))
             }
         };
         let original = render_image(photo.preview(PREVIEW_MAX_SIDE, None));
         let loaded = LoadedPhoto {
             revision: self.revision,
             path,
-            raw_white_balance: photo.raw_metadata().map(|_| balance),
+            input,
             photo: Arc::new(photo),
             original,
         };
@@ -96,7 +117,7 @@ pub(super) struct LoadedPhoto {
     pub(super) path: PathBuf,
     pub(super) photo: Arc<Photo>,
     pub(super) original: Arc<RenderImage>,
-    pub(super) raw_white_balance: Option<RawWhiteBalance>,
+    pub(super) input: EditInput,
 }
 
 pub(super) enum LoadOutcome {
@@ -106,8 +127,8 @@ pub(super) enum LoadOutcome {
 
 fn open_record_source(
     path: &Path,
-    parameters: EditParameters,
-) -> Result<(Photo, RawWhiteBalance), String> {
+    mut parameters: EditParameters,
+) -> Result<(Photo, EditParameters), String> {
     if !path
         .metadata()
         .map_err(|error| error.to_string())?
@@ -115,22 +136,28 @@ fn open_record_source(
     {
         return Err("编辑记录的原片必须是普通文件".into());
     }
-    match parameters.input {
-        EditInput::Raster(encoding) if !is_raw_path(path) && !is_edit_record_path(path) => {
-            Ok((Photo::open(path, encoding)?, RawWhiteBalance::default()))
+    let photo = match parameters.input {
+        EditInput::Raster(encoding)
+            if !is_raw_path(path) && !is_edit_record_path(path) && !is_preset_path(path) =>
+        {
+            Photo::open(path, encoding)
         }
-        EditInput::Raw(balance) if is_raw_path(path) => Ok((
-            Photo::open_with_raw(path, InputEncoding::default(), balance)?,
-            balance,
-        )),
+        EditInput::Raw(balance) if is_raw_path(path) => {
+            Photo::open_with_raw(path, InputEncoding::default(), balance)
+        }
         EditInput::Raster(_) => Err("此编辑记录需要普通照片（PNG、JPEG 或 TIFF）".into()),
         EditInput::Raw(_) => Err("此编辑记录需要 RAW 原片（DNG、CR2 或 RW2）".into()),
+    }?;
+    if let Some(crop) = parameters.crop {
+        parameters.crop = crop.validate_for(photo.width(), photo.height())?;
     }
+    Ok((photo, parameters))
 }
 
 #[derive(Default)]
 pub(super) struct LoadQueue {
     revision: u64,
+    open_revision: u64,
     pending: Option<LoadRequest>,
 }
 
@@ -141,6 +168,10 @@ impl LoadQueue {
 
     pub(super) fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub(super) fn open_revision(&self) -> u64 {
+        self.open_revision
     }
 
     pub(super) fn open(&mut self, path: PathBuf, encoding: InputEncoding, now: Instant) {
@@ -156,9 +187,9 @@ impl LoadQueue {
         self.replace(path, LoadInput::RelocatedSource(parameters), now);
     }
 
-    pub(super) fn accepts_white_balance(&self) -> bool {
+    pub(super) fn accepts_photo_edit(&self) -> bool {
         self.pending()
-            .is_none_or(|request| matches!(request.input, LoadInput::WhiteBalance(_)))
+            .is_none_or(|request| request.input.is_photo_edit())
     }
 
     pub(super) fn white_balance(&self, applied: RawWhiteBalance) -> RawWhiteBalance {
@@ -175,7 +206,7 @@ impl LoadQueue {
         balance: RawWhiteBalance,
         now: Instant,
     ) -> bool {
-        if !self.accepts_white_balance() || self.white_balance(applied) == balance {
+        if !self.accepts_photo_edit() || self.white_balance(applied) == balance {
             return false;
         }
         if balance == applied {
@@ -186,6 +217,31 @@ impl LoadQueue {
                 LoadInput::WhiteBalance(balance),
                 now + WHITE_BALANCE_DELAY,
             );
+        }
+        true
+    }
+
+    pub(super) fn input_encoding(&self, applied: InputEncoding) -> InputEncoding {
+        match self.pending().map(|request| request.input) {
+            Some(LoadInput::InputEncoding(encoding)) => encoding,
+            _ => applied,
+        }
+    }
+
+    pub(super) fn select_input_encoding(
+        &mut self,
+        path: &Path,
+        applied: InputEncoding,
+        encoding: InputEncoding,
+        now: Instant,
+    ) -> bool {
+        if !self.accepts_photo_edit() || self.input_encoding(applied) == encoding {
+            return false;
+        }
+        if encoding == applied {
+            self.pending = None;
+        } else {
+            self.replace(path.to_owned(), LoadInput::InputEncoding(encoding), now);
         }
         true
     }
@@ -203,6 +259,9 @@ impl LoadQueue {
 
     fn replace(&mut self, path: PathBuf, input: LoadInput, ready_at: Instant) {
         self.revision += 1;
+        if !input.is_photo_edit() {
+            self.open_revision = self.revision;
+        }
         self.pending = Some(LoadRequest {
             revision: self.revision,
             path,
@@ -225,6 +284,62 @@ mod tests {
                 ..Settings::default()
             },
             input: EditInput::Raster(InputEncoding::LinearSrgb),
+            crop: None,
+        }
+    }
+
+    #[test]
+    fn record_open_and_relocation_validate_crop_against_the_decoded_photo() {
+        use crate::photo::CropRect;
+
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.png");
+        let path = directory.path().join("crop.spektrafilm.json");
+        image::RgbImage::new(8, 6).save(&source).unwrap();
+        let full = CropRect::full(8, 6);
+        let cropped = CropRect {
+            x: 2,
+            y: 2,
+            width: 6,
+            height: 4,
+        };
+        let invalid = CropRect { x: 3, ..cropped };
+        for (crop, expected) in [
+            (full, Ok(None)),
+            (cropped, Ok(Some(cropped))),
+            (invalid, Err(())),
+        ] {
+            let parameters = EditParameters {
+                crop: Some(crop),
+                ..raster_parameters()
+            };
+            EditRecord {
+                source: source.clone(),
+                parameters,
+            }
+            .write(&path, true)
+            .unwrap();
+            for (input, path) in [
+                (LoadInput::EditRecord, path.clone()),
+                (LoadInput::RelocatedSource(parameters), source.clone()),
+            ] {
+                let result = LoadRequest {
+                    revision: 1,
+                    path,
+                    input,
+                    ready_at: Instant::now(),
+                }
+                .decode();
+                match (result, expected) {
+                    (Ok(LoadOutcome::Photo(_, Some(parameters))), Ok(crop)) => {
+                        assert_eq!(parameters.crop, crop)
+                    }
+                    (Err(error), Err(())) => {
+                        assert!(error.contains("裁切区域超出原图范围"), "{error}")
+                    }
+                    _ => panic!("unexpected record load outcome for crop {crop:?}"),
+                }
+            }
         }
     }
 
@@ -240,7 +355,7 @@ mod tests {
 
         loads.relocate("moved.png".into(), raster_parameters(), now);
         assert!(loads.finish(record_revision).is_none());
-        assert!(!loads.accepts_white_balance());
+        assert!(!loads.accepts_photo_edit());
         let relocation_revision = loads.revision();
 
         loads.open("another.tif".into(), InputEncoding::Srgb, now);
@@ -290,6 +405,39 @@ mod tests {
             InputColor::Assumed(InputEncoding::LinearSrgb)
         ));
         assert_eq!(parameters.settings.print_ev, 0.75);
+    }
+
+    #[test]
+    fn a_preset_path_cannot_be_used_as_a_record_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("photo.SPEKTRAFILM-PRESET.JSON");
+        // Even an image with this suffix is rejected before raster decoding.
+        image::RgbImage::new(2, 3)
+            .save_with_format(&path, image::ImageFormat::Png)
+            .unwrap();
+        assert!(matches!(
+            open_record_source(&path, raster_parameters()),
+            Err(error) if error.contains("需要普通照片")
+        ));
+    }
+
+    #[test]
+    fn open_revision_detects_photo_open_attempts_after_they_finish() {
+        let mut loads = LoadQueue::default();
+        let now = Instant::now();
+        let source = Path::new("photo.dng");
+        loads.open(source.into(), InputEncoding::Srgb, now);
+        let previous_open = loads.open_revision();
+        assert!(loads.finish(previous_open).is_some());
+
+        assert!(loads.select_white_balance(source, Camera, Daylight, now));
+        assert!(loads.finish(loads.revision()).is_some());
+        assert_eq!(loads.open_revision(), previous_open);
+
+        loads.relocate("missing.png".into(), raster_parameters(), now);
+        assert!(loads.finish(loads.revision()).is_some());
+        assert!(loads.accepts_photo_edit());
+        assert_ne!(loads.open_revision(), previous_open);
     }
 
     #[test]
@@ -365,5 +513,76 @@ mod tests {
         assert!(loads.finish(obsolete).is_none());
         assert_eq!(loads.pending().unwrap().path, Path::new("next.tif"));
         assert_eq!(loads.white_balance(Camera), Camera);
+    }
+
+    #[test]
+    fn selecting_input_encoding_decodes_the_same_file_as_a_photo_edit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("photo.png");
+        image::RgbImage::new(2, 3).save(&path).unwrap();
+        let applied = InputEncoding::Srgb;
+        let selected = InputEncoding::LinearProPhoto;
+        let mut loads = LoadQueue::default();
+        let now = Instant::now();
+
+        assert!(!loads.select_input_encoding(&path, applied, applied, now));
+        assert!(loads.select_input_encoding(&path, applied, selected, now));
+        assert!(!loads.select_input_encoding(&path, applied, selected, now));
+        assert!(loads.accepts_photo_edit());
+        assert_eq!(loads.input_encoding(applied), selected);
+
+        let request = loads.finish(loads.revision()).unwrap();
+        assert_eq!(request.selectable_encoding(), Some(selected));
+        assert_eq!(request.ready_at, now);
+        assert!(
+            matches!(request.input, LoadInput::InputEncoding(encoding) if encoding == selected)
+        );
+        let LoadOutcome::Photo(loaded, None) = request.decode().unwrap() else {
+            panic!("expected the newly interpreted photo");
+        };
+        assert_eq!(loaded.path, path);
+        assert_eq!(loaded.input, EditInput::Raster(selected));
+        assert!(
+            matches!(loaded.photo.input_color, InputColor::Assumed(encoding) if encoding == selected)
+        );
+    }
+
+    #[test]
+    fn returning_to_the_applied_encoding_discards_an_in_flight_decode() {
+        let mut loads = LoadQueue::default();
+        let path = Path::new("photo.png");
+        let applied = InputEncoding::Srgb;
+        let now = Instant::now();
+        assert!(loads.select_input_encoding(path, applied, InputEncoding::LinearSrgb, now));
+        let obsolete = loads.revision();
+
+        assert!(loads.select_input_encoding(path, applied, applied, now));
+        assert!(loads.pending().is_none());
+        assert_eq!(loads.input_encoding(applied), applied);
+        assert!(loads.select_input_encoding(path, applied, InputEncoding::LinearProPhoto, now));
+        assert!(loads.finish(obsolete).is_none());
+        assert_eq!(loads.input_encoding(applied), InputEncoding::LinearProPhoto);
+    }
+
+    #[test]
+    fn opening_a_file_supersedes_pending_input_encoding() {
+        let mut loads = LoadQueue::default();
+        let path = Path::new("photo.png");
+        let applied = InputEncoding::Srgb;
+        let now = Instant::now();
+        assert!(loads.select_input_encoding(path, applied, InputEncoding::LinearSrgb, now));
+        let obsolete = loads.revision();
+
+        loads.open("next.tif".into(), InputEncoding::LinearProPhoto, now);
+        assert!(!loads.accepts_photo_edit());
+        assert!(!loads.select_input_encoding(path, applied, InputEncoding::LinearProPhoto, now));
+        assert!(loads.finish(obsolete).is_none());
+        assert_eq!(loads.input_encoding(applied), applied);
+        let request = loads.pending().unwrap();
+        assert_eq!(request.path, Path::new("next.tif"));
+        assert_eq!(
+            request.selectable_encoding(),
+            Some(InputEncoding::LinearProPhoto)
+        );
     }
 }

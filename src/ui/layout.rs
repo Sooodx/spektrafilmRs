@@ -1,10 +1,14 @@
 mod slider;
 
 use super::{
-    Darkroom, EditSaveState, ExportFormat, ExportState, ViewMode, file_name, load::LoadInput,
+    Darkroom, EditSaveState, ExportFormat, ExportState, PresetState, ViewMode,
+    crop::{CropAspect, CropEditor},
+    file_name,
+    load::LoadInput,
     white_balance_label,
 };
 use crate::{
+    edit::EditInput,
     engine::{FILMS, PAPERS},
     photo::{InputEncoding, RawWhiteBalance},
 };
@@ -24,7 +28,7 @@ const HOVER: u32 = 0x3a3e32;
 const TEXT: u32 = 0xf0f0e7;
 const SECONDARY: u32 = 0xb4b7a8;
 const MUTED: u32 = 0x929688;
-const ACCENT: u32 = 0xdbeda4;
+pub(super) const ACCENT: u32 = 0xdbeda4;
 const ACCENT_HOVER: u32 = 0xe6f5be;
 const SELECTED: u32 = 0x38412a;
 const SELECTED_LINE: u32 = 0x64754a;
@@ -68,6 +72,26 @@ impl Darkroom {
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let modifiers = &event.keystroke.modifiers;
+        if self.crop_editor.is_some() && !modifiers.modified() {
+            match key {
+                "enter" => {
+                    if !event.is_held {
+                        self.apply_crop_mode(window, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "escape" => {
+                    self.cancel_crop_mode(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if key == "tab" {
+            self.commit_edit_gesture(cx);
+        }
         if key == "tab" && !modifiers.control && !modifiers.alt && !modifiers.platform {
             if modifiers.shift {
                 window.focus_prev();
@@ -78,10 +102,13 @@ impl Darkroom {
         } else if key == "space" && !modifiers.modified() && self.photo.is_some() {
             self.set_compare_held(true, cx);
             cx.stop_propagation();
-        } else if !event.is_held && modifiers.secondary() && !modifiers.shift && !modifiers.alt {
-            match key {
-                "o" => self.choose_photo(window, cx),
-                "s" => self.choose_export(window, cx),
+        } else if !event.is_held && modifiers.secondary() && !modifiers.alt {
+            match (key, modifiers.shift) {
+                (key, false) if key.eq_ignore_ascii_case("z") => self.undo(window, cx),
+                (key, true) if key.eq_ignore_ascii_case("z") => self.redo(window, cx),
+                (key, false) if key.eq_ignore_ascii_case("y") => self.redo(window, cx),
+                ("o", false) => self.choose_photo(window, cx),
+                ("s", false) => self.choose_export(window, cx),
                 _ => return,
             }
             cx.stop_propagation();
@@ -123,7 +150,27 @@ impl Darkroom {
                         ButtonStyle::Normal,
                         !self.dialog_open,
                         cx.listener(|this, _, window, cx| this.choose_photo(window, cx)),
-                    )),
+                    ))
+                    .child(div().w(px(1.)).h_5().bg(rgb(LINE)))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(button(
+                                "undo-edit",
+                                "撤销",
+                                ButtonStyle::Normal,
+                                self.can_undo(),
+                                cx.listener(|this, _, window, cx| this.undo(window, cx)),
+                            ))
+                            .child(button(
+                                "redo-edit",
+                                "重做",
+                                ButtonStyle::Normal,
+                                self.can_redo(),
+                                cx.listener(|this, _, window, cx| this.redo(window, cx)),
+                            )),
+                    ),
             )
             .child(
                 div()
@@ -153,19 +200,31 @@ impl Darkroom {
 
     fn workspace(&self, cx: &Context<Self>) -> Div {
         let (title, detail) = match &self.photo {
-            Some(loaded) => (
-                file_name(&loaded.path),
-                format!(
-                    "{} × {} 像素 · {} 位/通道 · {}",
-                    loaded.photo.width(),
-                    loaded.photo.height(),
-                    loaded.photo.bits_per_channel,
-                    loaded.photo.input_color.label(),
-                ),
-            ),
+            Some(loaded) => {
+                let [width, height] = [loaded.photo.width(), loaded.photo.height()];
+                let dimensions = self.crop.map_or_else(
+                    || format!("{width} × {height} 像素"),
+                    |rect| {
+                        format!(
+                            "{} × {} 像素（原图 {width} × {height}）",
+                            rect.width, rect.height
+                        )
+                    },
+                );
+                (
+                    file_name(&loaded.path),
+                    format!(
+                        "{dimensions} · {} 位/通道 · {}",
+                        loaded.photo.bits_per_channel,
+                        loaded.photo.input_color.label(),
+                    ),
+                )
+            }
             None => ("照片预览".into(), "适应窗口".into()),
         };
         let has_photo = self.photo.is_some();
+        let editing_crop = self.crop_editor.is_some();
+        let can_zoom = has_photo && !editing_crop;
         let visible_mode = self.visible_mode();
         let compare = [
             ("show-original", "原图", ViewMode::Original),
@@ -196,7 +255,7 @@ impl Darkroom {
                 } else {
                     ButtonStyle::Normal
                 },
-                has_photo,
+                can_zoom,
                 cx.listener(|this, _, window, cx| this.fit_canvas(window, cx)),
             ),
             button(
@@ -207,14 +266,14 @@ impl Darkroom {
                 } else {
                     ButtonStyle::Normal
                 },
-                has_photo,
+                can_zoom,
                 cx.listener(|this, _, window, cx| this.native_canvas(window, cx)),
             ),
             button(
                 "zoom-out",
                 "−",
                 ButtonStyle::Normal,
-                has_photo,
+                can_zoom,
                 cx.listener(|this, _, window, cx| this.zoom_canvas(1.0 / 1.25, None, window, cx)),
             )
             .w(px(26.))
@@ -223,7 +282,7 @@ impl Darkroom {
                 "zoom-in",
                 "+",
                 ButtonStyle::Normal,
-                has_photo,
+                can_zoom,
                 cx.listener(|this, _, window, cx| this.zoom_canvas(1.25, None, window, cx)),
             )
             .w(px(26.))
@@ -269,10 +328,41 @@ impl Darkroom {
                     .flex()
                     .flex_none()
                     .items_center()
+                    .flex_wrap()
                     .gap_1()
                     .children(zoom)
                     .child(div().mx_1().w(px(1.)).h_5().bg(rgb(LINE)))
-                    .children(compare),
+                    .children(compare)
+                    .child(div().mx_1().w(px(1.)).h_5().bg(rgb(LINE)))
+                    .child(button(
+                        "toggle-crop",
+                        "裁切",
+                        if editing_crop || self.crop.is_some() {
+                            ButtonStyle::Selected
+                        } else {
+                            ButtonStyle::Normal
+                        },
+                        self.can_edit_crop(),
+                        cx.listener(|this, _, window, cx| {
+                            if this.crop_editor.is_some() {
+                                this.cancel_crop_mode(window, cx);
+                            } else {
+                                this.enter_crop_mode(window, cx);
+                            }
+                        }),
+                    ))
+                    .when(self.crop.is_some() && !editing_crop, |row| {
+                        row.child(
+                            button(
+                                "reset-crop",
+                                "重置裁切",
+                                ButtonStyle::Normal,
+                                self.can_edit_crop(),
+                                cx.listener(|this, _, window, cx| this.reset_crop(window, cx)),
+                            )
+                            .px_2(),
+                        )
+                    }),
             );
 
         let mut canvas = div()
@@ -292,22 +382,26 @@ impl Darkroom {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                        this.begin_pan(event.position, window, cx)
+                        this.canvas_mouse_down(event.position, window, cx)
                     }),
                 )
                 .on_scroll_wheel(cx.listener(Self::scroll_canvas))
                 .child(self.photo_canvas(cx).size_full());
-            let preview_label = match (
-                visible_mode,
-                self.processed.is_some(),
-                self.preview_error.is_some(),
-                self.preview_pending || self.preview_running,
-            ) {
-                (ViewMode::Processed, false, true, _) => Some("成片不可用 · 当前显示原图"),
-                (ViewMode::Processed, false, false, _) => Some("正在生成成片 · 当前显示原图"),
-                (ViewMode::Processed, true, true, _) => Some("更新失败 · 显示上一版成片"),
-                (ViewMode::Processed, true, false, true) => Some("正在更新成片"),
-                _ => None,
+            let preview_label = if self.active_crop().is_some() && self.cropped_original.is_none() {
+                Some("正在生成裁切预览")
+            } else {
+                match (
+                    visible_mode,
+                    self.processed.is_some(),
+                    self.preview_error.is_some(),
+                    self.preview_pending || self.preview_running,
+                ) {
+                    (ViewMode::Processed, false, true, _) => Some("成片不可用 · 当前显示原图"),
+                    (ViewMode::Processed, false, false, _) => Some("正在生成成片 · 当前显示原图"),
+                    (ViewMode::Processed, true, true, _) => Some("更新失败 · 显示上一版成片"),
+                    (ViewMode::Processed, true, false, true) => Some("正在更新成片"),
+                    _ => None,
+                }
             };
             let preview_label = preview_label.or_else(|| {
                 (self.loads.pending().is_none() && self.canvas_detail_pending(visible_mode))
@@ -372,7 +466,124 @@ impl Darkroom {
                     .border_1()
                     .border_color(rgb(LINE))
                     .child(header)
+                    .children(
+                        self.crop_editor
+                            .as_ref()
+                            .map(|editor| self.crop_bar(editor, cx)),
+                    )
                     .child(canvas),
+            )
+    }
+
+    fn crop_bar(&self, editor: &CropEditor, cx: &Context<Self>) -> Div {
+        let enabled = self.can_edit_crop();
+        let aspect_buttons = [
+            ("crop-free", "自由", CropAspect::Free),
+            ("crop-original", "原比例", CropAspect::Original),
+            ("crop-3-2", "3∶2", CropAspect::Ratio(3, 2)),
+            ("crop-4-3", "4∶3", CropAspect::Ratio(4, 3)),
+            ("crop-1-1", "1∶1", CropAspect::Ratio(1, 1)),
+            ("crop-16-9", "16∶9", CropAspect::Ratio(16, 9)),
+        ]
+        .map(|(id, label, aspect)| {
+            button(
+                id,
+                label,
+                if editor.aspect == aspect {
+                    ButtonStyle::Selected
+                } else {
+                    ButtonStyle::Normal
+                },
+                enabled,
+                cx.listener(move |this, _, _, cx| {
+                    if let (Some(loaded), Some(editor)) = (&this.photo, &mut this.crop_editor) {
+                        editor.select_aspect(aspect, [loaded.photo.width(), loaded.photo.height()]);
+                        cx.notify();
+                    }
+                }),
+            )
+            .px_2()
+        });
+        let can_swap = self
+            .photo
+            .as_ref()
+            .is_some_and(|loaded| editor.can_swap([loaded.photo.width(), loaded.photo.height()]));
+        div()
+            .flex()
+            .flex_none()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_4()
+            .py_2()
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(PANEL))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(aspect_buttons)
+                    .child(
+                        button(
+                            "crop-flip",
+                            "横竖翻转",
+                            ButtonStyle::Normal,
+                            enabled && can_swap,
+                            cx.listener(|this, _, _, cx| {
+                                if let (Some(loaded), Some(editor)) =
+                                    (&this.photo, &mut this.crop_editor)
+                                {
+                                    editor.swap_orientation([
+                                        loaded.photo.width(),
+                                        loaded.photo.height(),
+                                    ]);
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .px_2(),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .w(px(136.))
+                            .text_xs()
+                            .text_color(rgb(SECONDARY))
+                            .child(format!(
+                                "{} × {} 像素",
+                                editor.draft.width, editor.draft.height
+                            )),
+                    )
+                    .child(button(
+                        "crop-reset",
+                        "重置裁切",
+                        ButtonStyle::Normal,
+                        enabled,
+                        cx.listener(|this, _, window, cx| this.reset_crop(window, cx)),
+                    ))
+                    .child(button(
+                        "crop-cancel",
+                        "取消",
+                        ButtonStyle::Normal,
+                        !self.dialog_open,
+                        cx.listener(|this, _, window, cx| this.cancel_crop_mode(window, cx)),
+                    ))
+                    .child(button(
+                        "crop-apply",
+                        "应用裁切",
+                        ButtonStyle::Primary,
+                        enabled,
+                        cx.listener(|this, _, window, cx| this.apply_crop_mode(window, cx)),
+                    )),
             )
     }
 
@@ -389,6 +600,31 @@ impl Darkroom {
         ]
         .map(|adjustment| self.adjustment(adjustment, &scroll, window, cx));
         let input = self.input_controls(&scroll, window, cx);
+        let presets = group("预设").child(
+            div()
+                .flex()
+                .gap_2()
+                .child(
+                    button(
+                        "apply-preset",
+                        "应用预设…",
+                        ButtonStyle::Normal,
+                        self.can_apply_preset(),
+                        cx.listener(|this, _, window, cx| this.choose_apply_preset(window, cx)),
+                    )
+                    .flex_1(),
+                )
+                .child(
+                    button(
+                        "save-preset",
+                        "保存预设…",
+                        ButtonStyle::Normal,
+                        self.can_save_preset(),
+                        cx.listener(|this, _, window, cx| this.choose_save_preset(window, cx)),
+                    )
+                    .flex_1(),
+                ),
+        );
 
         let films = FILMS.into_iter().enumerate().map(|(index, name)| {
             option_row(
@@ -474,6 +710,8 @@ impl Darkroom {
                             .p_4()
                             .child(input)
                             .child(rule())
+                            .child(presets)
+                            .child(rule())
                             .child(group("胶片").children(films).child(camera))
                             .child(rule())
                             .child(
@@ -499,11 +737,11 @@ impl Darkroom {
         cx: &mut Context<Self>,
     ) -> Div {
         if let Some(loaded) = &self.photo
-            && let Some(applied) = loaded.raw_white_balance
+            && let EditInput::Raw(applied) = loaded.input
             && let Some(metadata) = loaded.photo.raw_metadata()
         {
             let selected = self.loads.white_balance(applied);
-            let enabled = self.loads.accepts_white_balance();
+            let enabled = self.loads.accepts_photo_edit();
             let (kelvin, tint) = self.custom_white_balance();
             let options = [
                 ("相机", RawWhiteBalance::Camera),
@@ -524,7 +762,7 @@ impl Darkroom {
                     },
                     enabled,
                     cx.listener(move |this, _, window, cx| {
-                        this.select_raw_white_balance(balance, window, cx);
+                        this.select_edit_input(EditInput::Raw(balance), window, cx);
                     }),
                 )
                 .flex_1()
@@ -605,9 +843,7 @@ impl Darkroom {
                 },
                 true,
                 cx.listener(|this, _, window, cx| {
-                    let enabled = &mut this.settings.print_exposure_compensation;
-                    *enabled = !*enabled;
-                    this.request_preview(window, cx);
+                    this.toggle_print_exposure_compensation(window, cx);
                 }),
             ))
     }
@@ -620,6 +856,9 @@ impl Darkroom {
                 LoadInput::File(_) => format!("正在读取 {}", file_name(&request.path)),
                 LoadInput::WhiteBalance(balance) => {
                     format!("正在更新 RAW 白平衡 · {}", white_balance_label(balance))
+                }
+                LoadInput::InputEncoding(encoding) => {
+                    format!("正在更新输入色彩 · {}", encoding.label())
                 }
                 LoadInput::EditRecord => format!("正在打开编辑记录 · {}", file_name(&request.path)),
                 LoadInput::RelocatedSource(_) => {
@@ -643,6 +882,24 @@ impl Darkroom {
                 Some((format!("已保存编辑记录 · {}", path.display()), ACCENT))
             }
             EditSaveState::Failed(error) => Some((error.clone(), ERROR)),
+        };
+        let preset = match &self.preset {
+            PresetState::Idle => None,
+            PresetState::Saving => Some(("正在保存预设…".into(), ACCENT)),
+            PresetState::Loading => Some(("正在读取预设…".into(), ACCENT)),
+            PresetState::Saved(path) => Some((format!("已保存预设 · {}", path.display()), ACCENT)),
+            PresetState::Applied {
+                name,
+                ignored_raw_wb,
+            } => {
+                let warning = if *ignored_raw_wb {
+                    "（非 RAW 照片已忽略白平衡）"
+                } else {
+                    ""
+                };
+                Some((format!("已应用预设 · {name}{warning}"), ACCENT))
+            }
+            PresetState::Failed(error) => Some((error.clone(), ERROR)),
         };
         let export = match &self.export {
             ExportState::Idle => None,
@@ -726,7 +983,7 @@ impl Darkroom {
                         )
                     }),
             )
-            .children(edit_save.map(|(text, color)| {
+            .children(edit_save.into_iter().chain(preset).map(|(text, color)| {
                 div()
                     .when(color != ERROR, |d| d.truncate())
                     .text_color(rgb(color))

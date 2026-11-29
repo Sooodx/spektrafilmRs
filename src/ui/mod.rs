@@ -1,18 +1,27 @@
 mod canvas;
+mod crop;
 mod layout;
 mod load;
 
 use crate::{
-    edit::{EditInput, EditParameters, EditRecord, is_edit_record_path},
+    edit::{
+        EditHistory, EditInput, EditParameters, EditPreset, EditRecord, PRESET_SUFFIX,
+        is_edit_record_path, is_preset_path,
+    },
     engine::{Engine, Settings},
-    photo::{ExportFormat, ExportProgress, InputColor, InputEncoding, Photo, RawWhiteBalance},
+    photo::{
+        CropRect, ExportFormat, ExportProgress, InputColor, InputEncoding, Photo, RawWhiteBalance,
+    },
 };
 use canvas::CanvasState;
+use crop::CropEditor;
 use gpui::{Context, FocusHandle, PathPromptOptions, RenderImage, Window};
 use image::{Frame, RgbaImage};
 use load::{LoadInput, LoadOutcome, LoadQueue, LoadRequest, LoadedPhoto};
 use std::{
+    cell::Cell,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -27,11 +36,17 @@ const EDIT_RECORD_SUFFIX: &str = ".spektrafilm.json";
 pub(crate) struct Darkroom {
     focus: FocusHandle,
     photo: Option<LoadedPhoto>,
+    photo_session: u64,
     encoding: InputEncoding,
     settings: Settings,
+    history: EditHistory,
+    dragging_slider: Option<Rc<Cell<bool>>>,
     view_mode: ViewMode,
     compare_held: bool,
     canvas: CanvasState,
+    crop: Option<CropRect>,
+    cropped_original: Option<Arc<RenderImage>>,
+    crop_editor: Option<CropEditor>,
     export_format: ExportFormat,
     dialog_open: bool,
 
@@ -50,6 +65,7 @@ pub(crate) struct Darkroom {
 
     export: ExportState,
     edit_save: EditSaveState,
+    preset: PresetState,
 }
 
 #[derive(Clone, Copy)]
@@ -82,6 +98,15 @@ enum EditSaveState {
     Failed(String),
 }
 
+enum PresetState {
+    Idle,
+    Saving,
+    Loading,
+    Saved(PathBuf),
+    Applied { name: String, ignored_raw_wb: bool },
+    Failed(String),
+}
+
 impl Darkroom {
     pub(crate) fn new(path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
@@ -89,7 +114,8 @@ impl Darkroom {
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 this.set_compare_held(false, cx);
-                if this.canvas.stop_drag() {
+                this.commit_edit_gesture(cx);
+                if this.stop_canvas_drag() {
                     cx.notify();
                 }
             }
@@ -99,11 +125,17 @@ impl Darkroom {
         let mut this = Self {
             focus,
             photo: None,
+            photo_session: 0,
             encoding: InputEncoding::Srgb,
             settings: Settings::default(),
+            history: EditHistory::default(),
+            dragging_slider: None,
             view_mode: ViewMode::Processed,
             compare_held: false,
             canvas: CanvasState::default(),
+            crop: None,
+            cropped_original: None,
+            crop_editor: None,
             export_format: ExportFormat::Tiff,
             dialog_open: false,
             loads: LoadQueue::default(),
@@ -119,6 +151,7 @@ impl Darkroom {
             preview_error: None,
             export: ExportState::Idle,
             edit_save: EditSaveState::Idle,
+            preset: PresetState::Idle,
         };
         if let Some(path) = path {
             this.load(path, window, cx);
@@ -157,6 +190,7 @@ impl Darkroom {
         if self.dialog_open {
             return;
         }
+        self.commit_edit_gesture(cx);
         self.dialog_open = true;
         self.load_error = None;
         cx.notify();
@@ -168,7 +202,7 @@ impl Darkroom {
             multiple: false,
             prompt: Some(
                 match action {
-                    OpenSelection::File => "打开照片或编辑记录",
+                    OpenSelection::File => "打开照片、编辑记录或预设",
                     OpenSelection::Relocate(_) => "重新定位原片",
                 }
                 .into(),
@@ -187,6 +221,7 @@ impl Darkroom {
                         match (action, result) {
                             (OpenSelection::File, Ok(Some(path))) => this.load(path, window, cx),
                             (OpenSelection::Relocate(parameters), Ok(Some(path))) => {
+                                this.commit_edit_gesture(cx);
                                 this.loads.relocate(path, parameters, Instant::now());
                                 this.start_load(window, cx);
                             }
@@ -207,20 +242,22 @@ impl Darkroom {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.selected_encoding() == encoding {
-            return;
-        }
-
-        let path = match self.loads.pending() {
-            Some(request) if request.selectable_encoding().is_some() => Some(&request.path),
-            Some(_) => return,
-            None => self.photo.as_ref().and_then(|loaded| {
-                matches!(loaded.photo.input_color, InputColor::Assumed(_)).then_some(&loaded.path)
-            }),
-        };
-        if let Some(path) = path.cloned() {
-            self.queue_open(path, encoding, window, cx);
-        } else {
+        if let Some(request) = self.loads.pending()
+            && !self.loads.accepts_photo_edit()
+        {
+            if request
+                .selectable_encoding()
+                .is_some_and(|selected| selected != encoding)
+            {
+                self.queue_open(request.path.clone(), encoding, window, cx);
+            }
+        } else if self
+            .photo
+            .as_ref()
+            .is_some_and(|loaded| matches!(loaded.photo.input_color, InputColor::Assumed(_)))
+        {
+            self.select_edit_input(EditInput::Raster(encoding), window, cx);
+        } else if self.encoding != encoding {
             self.encoding = encoding;
             cx.notify();
         }
@@ -234,6 +271,28 @@ impl Darkroom {
     }
 
     fn load(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if is_preset_path(&path) {
+            if self.can_apply_preset() {
+                self.apply_preset_path(path, window, cx);
+            } else {
+                self.load_error = Some(
+                    if self.dialog_open {
+                        "请先关闭当前对话框后再应用预设"
+                    } else if self.crop_editor.is_some() {
+                        "请先完成裁切，再应用预设"
+                    } else if matches!(self.preset, PresetState::Saving | PresetState::Loading) {
+                        "请等待当前预设操作完成后再应用预设"
+                    } else if self.photo.is_none() && self.loads.pending().is_none() {
+                        "请先打开照片，再应用预设"
+                    } else {
+                        "请等待当前照片加载完成后再应用预设"
+                    }
+                    .into(),
+                );
+                cx.notify();
+            }
+            return;
+        }
         self.missing_edit = None;
         self.queue_open(path, self.selected_encoding(), window, cx);
     }
@@ -245,6 +304,11 @@ impl Darkroom {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.commit_edit_gesture(cx);
+        if self.loads.pending().is_some() && self.loads.accepts_photo_edit() {
+            // The displayed photo may remain if the new file fails to open.
+            self.reconcile_applied_input();
+        }
         self.loads.open(path, encoding, Instant::now());
         self.load_error = None;
         self.start_load(window, cx);
@@ -252,7 +316,9 @@ impl Darkroom {
     }
 
     fn raw_white_balance(&self) -> Option<RawWhiteBalance> {
-        let applied = self.photo.as_ref()?.raw_white_balance?;
+        let EditInput::Raw(applied) = self.photo.as_ref()?.input else {
+            return None;
+        };
         Some(self.loads.white_balance(applied))
     }
 
@@ -263,26 +329,297 @@ impl Darkroom {
         }
     }
 
-    fn select_raw_white_balance(
+    fn remember_custom_white_balance(&mut self, input: EditInput) {
+        if let EditInput::Raw(RawWhiteBalance::Custom { kelvin, tint }) = input {
+            self.custom_white_balance = (kelvin, tint);
+        }
+    }
+
+    fn reconcile_applied_input(&mut self) {
+        if let Some(loaded) = &self.photo {
+            let input = loaded.input;
+            self.history.reconcile_failed_input(input);
+            self.remember_custom_white_balance(input);
+        }
+    }
+
+    fn edit_parameters(&self) -> Option<EditParameters> {
+        let loaded = self.photo.as_ref()?;
+        let input = match (&loaded.photo.input_color, loaded.input) {
+            (InputColor::Assumed(applied), _) => {
+                EditInput::Raster(self.loads.input_encoding(*applied))
+            }
+            (_, EditInput::Raw(applied)) => EditInput::Raw(self.loads.white_balance(applied)),
+            (_, input) => input,
+        };
+        Some(EditParameters {
+            settings: self.settings,
+            input,
+            crop: self.crop,
+        })
+    }
+
+    fn begin_edit_gesture(&mut self, dragging: Rc<Cell<bool>>, cx: &mut Context<Self>) {
+        self.commit_edit_gesture(cx);
+        dragging.set(true);
+        self.dragging_slider = Some(dragging);
+        self.history.begin_gesture();
+    }
+
+    fn commit_edit_gesture(&mut self, cx: &mut Context<Self>) {
+        if let Some(dragging) = self.dragging_slider.take() {
+            dragging.set(false);
+            if let Some(after) = self.edit_parameters()
+                && self.history.commit_gesture(after)
+            {
+                cx.notify();
+            }
+        }
+    }
+
+    fn record_history(&mut self) {
+        if let Some(next) = self.edit_parameters() {
+            self.history.record(next);
+        }
+    }
+
+    fn can_navigate_history(&self) -> bool {
+        self.photo.is_some() && !self.dialog_open && self.loads.accepts_photo_edit()
+    }
+
+    fn can_undo(&self) -> bool {
+        self.can_navigate_history() && self.history.can_undo()
+    }
+
+    fn can_redo(&self) -> bool {
+        self.can_navigate_history() && self.history.can_redo()
+    }
+
+    fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit_gesture(cx);
+        if self.can_undo()
+            && let Some(parameters) = self.history.undo()
+        {
+            self.restore_edit(parameters, window, cx);
+        }
+    }
+
+    fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit_gesture(cx);
+        if self.can_redo()
+            && let Some(parameters) = self.history.redo()
+        {
+            self.restore_edit(parameters, window, cx);
+        }
+    }
+
+    fn restore_edit(
         &mut self,
-        balance: RawWhiteBalance,
+        parameters: EditParameters,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(loaded) = &self.photo else { return };
-        let Some(applied) = loaded.raw_white_balance else {
+        let old_active_crop = self.active_crop();
+        self.crop_editor = None;
+        let crop_changed = self.crop != parameters.crop;
+        if crop_changed {
+            self.crop = parameters.crop;
+            self.refresh_cropped_original(window, cx);
+        }
+        let reframe = crop_changed || old_active_crop != self.active_crop();
+        if reframe {
+            self.invalidate_crop_view(window);
+        }
+
+        self.remember_custom_white_balance(parameters.input);
+        let input_changed = self.queue_edit_input(parameters.input);
+        let settings_changed = self.settings != parameters.settings;
+        self.settings = parameters.settings;
+        if reframe || settings_changed {
+            self.request_preview(window, cx);
+        }
+        if reframe {
+            self.update_canvas(window, cx);
+        }
+        if input_changed {
+            self.refresh_edit_input(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn active_crop(&self) -> Option<CropRect> {
+        self.crop.filter(|_| self.crop_editor.is_none())
+    }
+
+    fn active_rect(&self) -> Option<CropRect> {
+        let loaded = self.photo.as_ref()?;
+        Some(
+            self.active_crop()
+                .unwrap_or_else(|| loaded.photo.full_rect()),
+        )
+    }
+
+    fn can_edit_crop(&self) -> bool {
+        self.photo.is_some() && !self.dialog_open && self.loads.accepts_photo_edit()
+    }
+
+    fn enter_crop_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_edit_crop() || self.crop_editor.is_some() {
+            return;
+        }
+        self.commit_edit_gesture(cx);
+        let Some(rect) = self.active_rect() else {
             return;
         };
-        if self
-            .loads
-            .select_white_balance(&loaded.path, applied, balance, Instant::now())
-        {
-            self.load_error = None;
-            self.start_load(window, cx);
-            self.start_preview(window, cx);
-            self.start_detail(window, cx);
-            cx.notify();
+        self.crop_editor = Some(CropEditor::new(rect));
+        self.canvas.reset_framing();
+        window.focus(&self.focus);
+        if self.crop.is_some() {
+            self.invalidate_crop_view(window);
+            self.request_preview(window, cx);
         }
+        self.update_canvas(window, cx);
+    }
+
+    fn apply_crop_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_edit_crop() {
+            return;
+        }
+        let (Some(loaded), Some(editor)) = (&self.photo, &self.crop_editor) else {
+            return;
+        };
+        match editor
+            .draft
+            .validate_for(loaded.photo.width(), loaded.photo.height())
+        {
+            Ok(crop) => self.finish_crop(crop, window, cx),
+            Err(error) => {
+                self.load_error = Some(error);
+                cx.notify();
+            }
+        }
+    }
+
+    fn cancel_crop_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.crop_editor.is_some() {
+            self.finish_crop(self.crop, window, cx);
+        }
+    }
+
+    fn reset_crop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_edit_crop() {
+            return;
+        }
+        self.commit_edit_gesture(cx);
+        if let Some(editor) = &mut self.crop_editor {
+            if let Some(loaded) = &self.photo {
+                editor.reset(loaded.photo.full_rect());
+                cx.notify();
+            }
+        } else if self.crop.is_some() {
+            self.finish_crop(None, window, cx);
+        }
+    }
+
+    fn finish_crop(
+        &mut self,
+        next_crop: Option<CropRect>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let old_active_crop = self.active_crop();
+        self.crop_editor = None;
+        let crop_changed = self.crop != next_crop;
+        if crop_changed {
+            self.commit_edit_gesture(cx);
+            self.crop = next_crop;
+            self.record_history();
+            self.refresh_cropped_original(window, cx);
+        }
+        if crop_changed || old_active_crop != next_crop {
+            self.invalidate_crop_view(window);
+            self.request_preview(window, cx);
+        }
+        self.update_canvas(window, cx);
+    }
+
+    fn invalidate_crop_view(&mut self, window: &mut Window) {
+        self.canvas.reset_framing();
+        self.canvas.invalidate(true, window);
+        if let Some(old) = self.processed.take() {
+            let _ = window.drop_image(old);
+        }
+    }
+
+    fn refresh_cropped_original(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(old) = self.cropped_original.take() {
+            let _ = window.drop_image(old);
+        }
+        let (Some(crop), Some(loaded)) = (self.crop, &self.photo) else {
+            return;
+        };
+        let photo = loaded.photo.clone();
+        let revision = loaded.revision;
+        let job = cx.background_executor().spawn(async move {
+            photo
+                .preview_cancellable(PREVIEW_MAX_SIDE, Some(crop), None, &AtomicBool::new(false))
+                .map(render_image)
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let overview = job.await;
+            let _ = cx.update(|window, cx| {
+                view.update(cx, |this, cx| {
+                    if this.crop == Some(crop)
+                        && this
+                            .photo
+                            .as_ref()
+                            .is_some_and(|loaded| loaded.revision == revision)
+                        && this.cropped_original.is_none()
+                    {
+                        this.cropped_original = overview;
+                        this.start_preview(window, cx);
+                        cx.notify();
+                    }
+                })
+            });
+        })
+        .detach();
+    }
+
+    fn select_edit_input(&mut self, input: EditInput, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit_gesture(cx);
+        if self.queue_edit_input(input) {
+            self.record_history();
+            self.refresh_edit_input(window, cx);
+        }
+    }
+
+    fn queue_edit_input(&mut self, input: EditInput) -> bool {
+        let Some(loaded) = &self.photo else {
+            return false;
+        };
+        let now = Instant::now();
+        let changed = match (input, loaded.input, &loaded.photo.input_color) {
+            (EditInput::Raw(balance), EditInput::Raw(applied), _) => self
+                .loads
+                .select_white_balance(&loaded.path, applied, balance, now),
+            (EditInput::Raster(encoding), _, InputColor::Assumed(applied)) => self
+                .loads
+                .select_input_encoding(&loaded.path, *applied, encoding, now),
+            _ => false,
+        };
+        if changed {
+            self.remember_custom_white_balance(input);
+        }
+        changed
+    }
+
+    fn refresh_edit_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_error = None;
+        self.start_load(window, cx);
+        self.start_preview(window, cx);
+        self.start_detail(window, cx);
+        cx.notify();
     }
 
     fn start_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -326,6 +663,18 @@ impl Darkroom {
                         cx.notify();
                         return;
                     };
+                    let result = result.and_then(|outcome| {
+                        // Same-photo reloads retain draft and history coordinates.
+                        if request.input.is_photo_edit()
+                            && let LoadOutcome::Photo(next, _) = &outcome
+                            && this.photo.as_ref().is_some_and(|current| {
+                                current.photo.full_rect() != next.photo.full_rect()
+                            })
+                        {
+                            return Err("原片尺寸已改变，请重新打开照片".into());
+                        }
+                        Ok(outcome)
+                    });
                     match result {
                         Ok(LoadOutcome::Photo(photo, parameters)) => {
                             this.apply_photo(photo, request.input, parameters, window, cx);
@@ -335,6 +684,12 @@ impl Darkroom {
                             this.start_preview(window, cx);
                         }
                         Err(error) => {
+                            if matches!(
+                                request.input,
+                                LoadInput::WhiteBalance(_) | LoadInput::InputEncoding(_)
+                            ) {
+                                this.reconcile_applied_input();
+                            }
                             this.load_error = Some(error);
                             this.start_preview(window, cx);
                         }
@@ -354,28 +709,49 @@ impl Darkroom {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.photo.as_ref().is_none_or(|old| old.path != photo.path) {
-            self.view_mode = ViewMode::Processed;
-            self.canvas.reset_framing();
+        let opened = matches!(
+            request,
+            LoadInput::File(_) | LoadInput::EditRecord | LoadInput::RelocatedSource(_)
+        );
+        if opened {
+            self.photo_session += 1;
+            self.commit_edit_gesture(cx);
+            let crop = parameters.and_then(|parameters| parameters.crop);
+            let different_file = self.photo.as_ref().is_none_or(|old| old.path != photo.path);
+            if different_file {
+                self.view_mode = ViewMode::Processed;
+            }
+            let next_rect = crop.unwrap_or_else(|| photo.photo.full_rect());
+            if different_file || self.active_rect() != Some(next_rect) || self.crop_editor.is_some()
+            {
+                self.canvas.reset_framing();
+            }
+            self.crop = crop;
+            self.crop_editor = None;
+            self.custom_white_balance = DEFAULT_CUSTOM_WHITE_BALANCE;
         }
         if let Some(parameters) = parameters {
             self.settings = parameters.settings;
             if let EditInput::Raster(encoding) = parameters.input {
                 self.encoding = encoding;
             }
-            self.custom_white_balance = DEFAULT_CUSTOM_WHITE_BALANCE;
             self.missing_edit = None;
-        } else if let LoadInput::File(encoding) = request {
+        } else if let LoadInput::File(encoding) | LoadInput::InputEncoding(encoding) = request {
             self.encoding = encoding;
-            self.custom_white_balance = DEFAULT_CUSTOM_WHITE_BALANCE;
         }
-        if let Some(RawWhiteBalance::Custom { kelvin, tint }) = photo.raw_white_balance {
-            self.custom_white_balance = (kelvin, tint);
+        self.remember_custom_white_balance(photo.input);
+        if opened {
+            self.history.reset(EditParameters {
+                settings: self.settings,
+                input: photo.input,
+                crop: self.crop,
+            });
         }
         self.canvas.invalidate(true, window);
         if let Some(old) = self.photo.replace(photo) {
             let _ = window.drop_image(old.original);
         }
+        self.refresh_cropped_original(window, cx);
         if let Some(old) = self.processed.take() {
             let _ = window.drop_image(old);
         }
@@ -389,6 +765,7 @@ impl Darkroom {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.commit_edit_gesture(cx);
         let material = if paper {
             &mut self.settings.paper
         } else {
@@ -399,16 +776,29 @@ impl Darkroom {
             let defaults = Settings::default();
             self.settings.yellow = defaults.yellow;
             self.settings.magenta = defaults.magenta;
+            self.record_history();
             self.request_preview(window, cx);
         }
     }
 
     fn reset_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings = Settings {
+        self.commit_edit_gesture(cx);
+        let settings = Settings {
             film: self.settings.film,
             paper: self.settings.paper,
             ..Settings::default()
         };
+        if self.settings != settings {
+            self.settings = settings;
+            self.record_history();
+            self.request_preview(window, cx);
+        }
+    }
+
+    fn toggle_print_exposure_compensation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit_gesture(cx);
+        self.settings.print_exposure_compensation = !self.settings.print_exposure_compensation;
+        self.record_history();
         self.request_preview(window, cx);
     }
 
@@ -425,7 +815,12 @@ impl Darkroom {
     }
 
     fn start_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.preview_running || !self.preview_pending || self.loads.pending().is_some() {
+        let crop = self.active_crop();
+        if self.preview_running
+            || !self.preview_pending
+            || self.loads.pending().is_some()
+            || (crop.is_some() && self.cropped_original.is_none())
+        {
             return;
         }
         let Some(loaded) = &self.photo else {
@@ -443,7 +838,7 @@ impl Darkroom {
             let engine = Engine::new(settings)?;
             Ok::<_, String>(
                 photo
-                    .preview_cancellable(PREVIEW_MAX_SIDE, Some(&engine), &cancelled)
+                    .preview_cancellable(PREVIEW_MAX_SIDE, crop, Some(&engine), &cancelled)
                     .map(render_image),
             )
         });
@@ -492,14 +887,16 @@ impl Darkroom {
     }
 
     fn can_export(&self) -> bool {
-        !self.dialog_open
+        self.crop_editor.is_none()
+            && !self.dialog_open
             && self.loads.pending().is_none()
             && self.photo.is_some()
             && !matches!(self.export, ExportState::Running { .. })
     }
 
     fn can_save_edit(&self) -> bool {
-        !self.dialog_open
+        self.crop_editor.is_none()
+            && !self.dialog_open
             && !self.load_running
             && self.loads.pending().is_none()
             && self.photo.is_some()
@@ -507,18 +904,16 @@ impl Darkroom {
     }
 
     fn choose_save_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit_gesture(cx);
         let Some(loaded) = self.photo.as_ref().filter(|_| self.can_save_edit()) else {
             return;
         };
-        let source = loaded.path.clone();
-        let input = loaded
-            .raw_white_balance
-            .map_or(EditInput::Raster(self.encoding), EditInput::Raw);
         let record = EditRecord {
-            source,
+            source: loaded.path.clone(),
             parameters: EditParameters {
                 settings: self.settings,
-                input,
+                input: loaded.input,
+                crop: self.crop,
             },
         };
         let stem = record
@@ -573,7 +968,199 @@ impl Darkroom {
         .detach();
     }
 
+    fn can_save_preset(&self) -> bool {
+        !self.dialog_open
+            && !self.load_running
+            && self.loads.pending().is_none()
+            && self.photo.is_some()
+            && !matches!(self.preset, PresetState::Saving | PresetState::Loading)
+    }
+
+    fn can_apply_preset(&self) -> bool {
+        self.crop_editor.is_none()
+            && !self.dialog_open
+            && self.photo.is_some()
+            && self.loads.accepts_photo_edit()
+            && !matches!(self.preset, PresetState::Saving | PresetState::Loading)
+    }
+
+    fn choose_save_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit_gesture(cx);
+        let Some(loaded) = self.photo.as_ref().filter(|_| self.can_save_preset()) else {
+            return;
+        };
+        let source = loaded.path.clone();
+        let preset = EditPreset::from_parameters(EditParameters {
+            settings: self.settings,
+            input: loaded.input,
+            crop: self.crop,
+        });
+        let suggestion = match preset.default_file_name() {
+            Ok(name) => name,
+            Err(error) => {
+                self.preset = PresetState::Failed(format!("保存预设失败：{error}"));
+                cx.notify();
+                return;
+            }
+        };
+        let directory = source.parent().unwrap_or(Path::new("/"));
+        let selection = cx.prompt_for_new_path(directory, Some(&suggestion));
+        self.dialog_open = true;
+        self.preset = PresetState::Idle;
+        cx.notify();
+
+        cx.spawn_in(window, async move |view, cx| {
+            let result = match selection.await {
+                Ok(Ok(path)) => Ok(path),
+                Ok(Err(error)) => Err(format!("无法打开保存对话框：{error}")),
+                Err(_) => Err("保存对话框意外关闭".into()),
+            };
+            let started = view.update(cx, |this, cx| {
+                this.dialog_open = false;
+                let path = match result {
+                    Ok(Some(path)) => {
+                        this.preset = PresetState::Saving;
+                        Some(path)
+                    }
+                    Ok(None) => None,
+                    Err(error) => {
+                        this.preset = PresetState::Failed(error);
+                        None
+                    }
+                };
+                cx.notify();
+                path
+            });
+            let Ok(Some(path)) = started else {
+                return;
+            };
+
+            let result = cx
+                .background_executor()
+                .spawn(async move { save_preset(&preset, &source, path) })
+                .await;
+            let _ = view.update(cx, |this, cx| {
+                this.preset = match result {
+                    Ok(path) => PresetState::Saved(path),
+                    Err(error) => PresetState::Failed(format!("保存预设失败：{error}")),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn choose_apply_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit_gesture(cx);
+        if !self.can_apply_preset() {
+            return;
+        }
+        let session = self.photo_session;
+        let selection = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("应用预设".into()),
+        });
+        self.dialog_open = true;
+        self.preset = PresetState::Idle;
+        cx.notify();
+
+        cx.spawn_in(window, async move |view, cx| {
+            let result = match selection.await {
+                Ok(Ok(paths)) => Ok(paths.and_then(|paths| paths.into_iter().next())),
+                Ok(Err(error)) => Err(format!("无法打开文件选择器：{error}")),
+                Err(_) => Err("文件选择器意外关闭".into()),
+            };
+            let _ = cx.update(|window, cx| {
+                view.update(cx, |this, cx| {
+                    this.dialog_open = false;
+                    if this.photo_session == session && this.can_apply_preset() {
+                        match result {
+                            Ok(Some(path)) => this.apply_preset_path(path, window, cx),
+                            Ok(None) => {}
+                            Err(error) => this.preset = PresetState::Failed(error),
+                        }
+                    }
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+    }
+
+    fn apply_preset_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit_gesture(cx);
+        if !self.can_apply_preset() {
+            if self.photo.is_none() {
+                self.preset = PresetState::Failed("请先打开照片，再应用预设".into());
+                cx.notify();
+            }
+            return;
+        }
+        self.preset = PresetState::Loading;
+        self.load_error = None;
+        cx.notify();
+
+        let session = self.photo_session;
+        let open_revision = self.loads.open_revision();
+        let name = file_name(&path);
+        let job = cx
+            .background_executor()
+            .spawn(async move { EditPreset::read(&path) });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = job.await;
+            let _ = cx.update(|window, cx| {
+                view.update(cx, |this, cx| {
+                    if this.photo_session != session
+                        || this.loads.open_revision() != open_revision
+                        || !this.loads.accepts_photo_edit()
+                    {
+                        this.preset = PresetState::Idle;
+                        cx.notify();
+                        return;
+                    }
+                    if this.crop_editor.is_some() {
+                        this.preset = PresetState::Failed("请先完成裁切，再应用预设".into());
+                        cx.notify();
+                        return;
+                    }
+                    match result {
+                        Ok(preset) => {
+                            this.commit_edit_gesture(cx);
+                            let Some(current) = this.edit_parameters() else {
+                                this.preset = PresetState::Idle;
+                                cx.notify();
+                                return;
+                            };
+                            let (target, ignored_raw_wb) = preset.apply_to(current);
+                            let input_changed = this.queue_edit_input(target.input);
+                            if this.settings != target.settings {
+                                this.settings = target.settings;
+                                this.request_preview(window, cx);
+                            }
+                            this.record_history();
+                            if input_changed {
+                                this.refresh_edit_input(window, cx);
+                            }
+                            this.preset = PresetState::Applied {
+                                name,
+                                ignored_raw_wb,
+                            };
+                        }
+                        Err(error) => {
+                            this.preset = PresetState::Failed(format!("应用预设失败：{error}"));
+                        }
+                    }
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+    }
+
     fn choose_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit_gesture(cx);
         let Some(loaded) = self.photo.as_ref().filter(|_| self.can_export()) else {
             return;
         };
@@ -582,6 +1169,7 @@ impl Darkroom {
         let photo = loaded.photo.clone();
         let settings = self.settings;
         let format = self.export_format;
+        let crop = self.crop;
         let stem = source.file_stem().unwrap_or_default().to_string_lossy();
         let suggestion = format!("{stem}-暗房.{}", format.extension());
         let directory = source.parent().unwrap_or(Path::new("/"));
@@ -602,7 +1190,7 @@ impl Darkroom {
                     Ok(Some(path)) => {
                         this.export = ExportState::Running {
                             progress: progress.clone(),
-                            height: photo.height(),
+                            height: crop.map_or_else(|| photo.height(), |rect| rect.height),
                         };
                         Some(path)
                     }
@@ -644,7 +1232,15 @@ impl Darkroom {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    export_photo(&photo, settings, &source, path, format, &export_progress)
+                    export_photo(
+                        &photo,
+                        settings,
+                        &source,
+                        path,
+                        format,
+                        crop,
+                        &export_progress,
+                    )
                 })
                 .await;
             let _ = view.update(cx, |this, cx| {
@@ -680,6 +1276,7 @@ fn export_photo(
     source: &Path,
     mut path: PathBuf,
     format: ExportFormat,
+    crop: Option<CropRect>,
     progress: &ExportProgress,
 ) -> Result<PathBuf, String> {
     let needs_extension = path
@@ -701,7 +1298,7 @@ fn export_photo(
 
     let engine = Engine::new(settings)?;
     // The save dialog could only confirm overwrite for the exact path it returned.
-    photo.export(&path, &engine, format, !needs_extension, progress)?;
+    photo.export(&path, &engine, format, crop, !needs_extension, progress)?;
     Ok(path)
 }
 
@@ -712,6 +1309,16 @@ fn save_edit_record(record: &EditRecord, mut path: PathBuf) -> Result<PathBuf, S
     }
     // The save dialog could only confirm overwrite for the exact path it returned.
     record.write(&path, replace_existing)?;
+    Ok(path)
+}
+
+fn save_preset(preset: &EditPreset, source: &Path, mut path: PathBuf) -> Result<PathBuf, String> {
+    let replace_existing = is_preset_path(&path);
+    if !replace_existing {
+        path.as_mut_os_string().push(PRESET_SUFFIX);
+    }
+    // The save dialog could only confirm overwrite for the exact path it returned.
+    preset.write(&path, Some(source), replace_existing)?;
     Ok(path)
 }
 
@@ -745,6 +1352,7 @@ mod tests {
             parameters: EditParameters {
                 settings: Settings::default(),
                 input: EditInput::Raster(InputEncoding::Srgb),
+                crop: None,
             },
         };
         let saved = save_edit_record(&record, selected.clone()).unwrap();
@@ -759,5 +1367,36 @@ mod tests {
         assert_eq!(save_edit_record(&record, saved.clone()).unwrap(), saved);
         let updated = EditRecord::read(&saved).unwrap();
         assert_eq!(updated.parameters.settings.camera_ev, 1.25);
+    }
+
+    #[test]
+    fn preset_save_only_replaces_the_exact_path_confirmed_by_the_dialog() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("photo.png");
+        let selected = directory.path().join("copy.v1");
+        let expected = directory.path().join("copy.v1.spektrafilm-preset.json");
+        let mut preset = EditPreset::from_parameters(EditParameters {
+            settings: Settings::default(),
+            input: EditInput::Raw(RawWhiteBalance::Daylight),
+            crop: None,
+        });
+        let saved = save_preset(&preset, &source, selected.clone()).unwrap();
+        assert_eq!(saved, expected);
+        assert!(!selected.exists());
+
+        preset.settings.camera_ev = 1.25;
+        assert_eq!(
+            save_preset(&preset, &source, selected),
+            Err("预设目标已存在".into())
+        );
+        assert_eq!(EditPreset::read(&saved).unwrap().settings.camera_ev, 0.0);
+
+        let confirmed = directory.path().join("copy.v1.SPEKTRAFILM-PRESET.JSON");
+        std::fs::rename(&saved, &confirmed).unwrap();
+        assert_eq!(
+            save_preset(&preset, &source, confirmed.clone()).unwrap(),
+            confirmed
+        );
+        assert_eq!(EditPreset::read(&confirmed).unwrap(), preset);
     }
 }

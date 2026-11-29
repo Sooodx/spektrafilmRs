@@ -8,17 +8,22 @@ fn record(source: PathBuf) -> EditRecord {
     EditRecord {
         source,
         parameters: EditParameters {
-            settings: Settings {
-                film: 1,
-                paper: 1,
-                camera_ev: f64::from_bits(0x3ff0_0000_0000_0001),
-                print_ev: -0.0,
-                print_exposure_compensation: false,
-                yellow: f64::from_bits(1),
-                magenta: -39.999_999_999_999_99,
-            },
+            settings: recipe_settings(),
             input: EditInput::Raster(InputEncoding::LinearProPhoto),
+            crop: None,
         },
+    }
+}
+
+fn recipe_settings() -> Settings {
+    Settings {
+        film: 1,
+        paper: 1,
+        camera_ev: f64::from_bits(0x3ff0_0000_0000_0001),
+        print_ev: -0.0,
+        print_exposure_compensation: false,
+        yellow: f64::from_bits(1),
+        magenta: -39.999_999_999_999_99,
     }
 }
 
@@ -327,4 +332,395 @@ fn round_trips_unix_path_bytes() {
     fs::write(&source, b"original photo").unwrap();
     record(source.clone()).write(&path, false).unwrap();
     assert_eq!(EditRecord::read(&path).unwrap().source, source);
+}
+
+const PRESET_NAME: &str = "print.spektrafilm-preset.json";
+
+fn preset_parameters(input: EditInput) -> EditParameters {
+    EditParameters {
+        settings: recipe_settings(),
+        input,
+        crop: None,
+    }
+}
+
+#[test]
+fn recognizes_only_the_preset_compound_suffix() {
+    for name in [
+        PRESET_NAME,
+        "photos/photo.SPEKTRAFILM-PRESET.Json",
+        ".spektrafilm-preset.json",
+    ] {
+        assert!(is_preset_path(Path::new(name)), "{name}");
+        assert!(!is_edit_record_path(Path::new(name)), "{name}");
+    }
+    for name in [
+        RECORD_NAME,
+        "photo.json",
+        "photo.spektrafilm-preset.json.bak",
+        "print.spektrafilm-preset.json/",
+        "print.spektrafilm-preset.json/.",
+        "print.spektrafilm-preset.json/child",
+        ".",
+    ] {
+        assert!(!is_preset_path(Path::new(name)), "{name}");
+    }
+}
+
+#[test]
+fn raster_preset_uses_material_ids_and_omits_input_fields() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join(PRESET_NAME);
+    let preset = EditPreset::from_parameters(preset_parameters(EditInput::Raster(
+        InputEncoding::LinearProPhoto,
+    )));
+    assert_eq!(
+        preset.default_file_name().unwrap(),
+        "fujifilm-pro-400h-fujifilm-crystal-archive-type-ii.spektrafilm-preset.json"
+    );
+    preset.write(&path, None, false).unwrap();
+
+    let bytes = fs::read(&path).unwrap();
+    assert!(bytes.ends_with(b"\n"));
+    let mut stored: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(stored["kind"], "spektrafilm.preset");
+    assert_eq!(stored["version"], 1);
+    assert_eq!(stored["settings"]["film"], "fujifilm-pro-400h");
+    assert_eq!(
+        stored["settings"]["paper"],
+        "fujifilm-crystal-archive-type-ii"
+    );
+    assert_eq!(stored.as_object().unwrap().len(), 3);
+    assert!(stored.get("raw_white_balance").is_none());
+    assert_eq!(preset.raw_white_balance, None);
+    assert_eq!(EditPreset::read(&path).unwrap(), preset);
+
+    stored["raw_white_balance"] = Value::Null;
+    fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+    assert_eq!(EditPreset::read(&path).unwrap(), preset);
+}
+
+#[test]
+fn raw_presets_round_trip_each_white_balance_mode() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join(PRESET_NAME);
+    for (balance, expected) in [
+        (RawWhiteBalance::Camera, json!({"mode":"camera"})),
+        (RawWhiteBalance::Daylight, json!({"mode":"daylight"})),
+        (RawWhiteBalance::Tungsten, json!({"mode":"tungsten"})),
+        (
+            RawWhiteBalance::Custom {
+                kelvin: 2500,
+                tint: -100,
+            },
+            json!({"mode":"custom", "kelvin":2500, "tint":-100}),
+        ),
+        (
+            RawWhiteBalance::Custom {
+                kelvin: 10000,
+                tint: 100,
+            },
+            json!({"mode":"custom", "kelvin":10000, "tint":100}),
+        ),
+    ] {
+        let preset = EditPreset::from_parameters(preset_parameters(EditInput::Raw(balance)));
+        assert_eq!(preset.raw_white_balance, Some(balance));
+        preset.write(&path, None, true).unwrap();
+        let stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored["raw_white_balance"], expected);
+        assert_eq!(EditPreset::read(&path).unwrap(), preset);
+    }
+}
+
+#[test]
+fn applying_a_preset_changes_only_settings_and_compatible_white_balance() {
+    let raw = EditInput::Raw(RawWhiteBalance::Custom {
+        kelvin: 7500,
+        tint: -42,
+    });
+    let raster = EditInput::Raster(InputEncoding::LinearProPhoto);
+    let raw_preset = EditPreset::from_parameters(preset_parameters(raw));
+    let raster_preset =
+        EditPreset::from_parameters(preset_parameters(EditInput::Raster(InputEncoding::Srgb)));
+    let camera = EditInput::Raw(RawWhiteBalance::Camera);
+    for (preset, current_input, expected_input, expected_ignored) in [
+        (raw_preset, camera, raw, false),
+        (raw_preset, raster, raster, true),
+        (raster_preset, camera, camera, false),
+        (raster_preset, raster, raster, false),
+    ] {
+        let current = EditParameters {
+            settings: Settings::default(),
+            input: current_input,
+            crop: Some(CropRect::full(20, 16)),
+        };
+        let (target, ignored) = preset.apply_to(current);
+        assert_ne!(current.settings, preset.settings);
+        assert_eq!(target.settings, preset.settings);
+        assert_eq!(target.input, expected_input);
+        assert_eq!(target.crop, current.crop);
+        assert_eq!(ignored, expected_ignored);
+    }
+}
+
+#[test]
+fn preset_read_checks_file_type_size_kind_and_version_before_settings() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join(PRESET_NAME);
+    let edit_path = directory.path().join(RECORD_NAME);
+    record(directory.path().join("photo.png"))
+        .write(&edit_path, false)
+        .unwrap();
+    assert_eq!(
+        EditPreset::read(&edit_path),
+        Err("该文件不是 spektrafilm 预设".into())
+    );
+    assert_eq!(
+        EditPreset::read(directory.path()),
+        Err("预设必须是普通文件".into())
+    );
+    for contents in [b" [1, 2]".as_slice(), b"null", b"", b"\xff"] {
+        fs::write(&path, contents).unwrap();
+        assert_eq!(EditPreset::read(&path), Err("预设必须是 JSON 对象".into()));
+    }
+    fs::write(&path, b"{").unwrap();
+    assert!(EditPreset::read(&path).is_err());
+    fs::write(&path, br#"{"kind":"another.preset","version":2}"#).unwrap();
+    assert_eq!(
+        EditPreset::read(&path),
+        Err("该文件不是 spektrafilm 预设".into())
+    );
+    fs::write(
+        &path,
+        br#"{"kind":"spektrafilm.preset","version":2,"settings":false}"#,
+    )
+    .unwrap();
+    assert_eq!(EditPreset::read(&path), Err("不支持预设版本 2".into()));
+
+    let preset =
+        EditPreset::from_parameters(preset_parameters(EditInput::Raw(RawWhiteBalance::Camera)));
+    preset.write(&path, None, true).unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.resize(MAX_RECORD_BYTES as usize, b' ');
+    fs::write(&path, &bytes).unwrap();
+    assert_eq!(EditPreset::read(&path).unwrap(), preset);
+    bytes.push(b' ');
+    fs::write(&path, bytes).unwrap();
+    assert_eq!(EditPreset::read(&path), Err("预设超过 64 KiB".into()));
+}
+
+#[test]
+fn preset_read_rejects_unknown_fields_materials_and_out_of_range_adjustments() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join(PRESET_NAME);
+    let preset =
+        EditPreset::from_parameters(preset_parameters(EditInput::Raw(RawWhiteBalance::Custom {
+            kelvin: 6500,
+            tint: 12,
+        })));
+    preset.write(&path, None, false).unwrap();
+    let stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for (location, field, invalid) in [
+        ("", "source", json!("photo.png")),
+        ("", "input", json!({"kind":"raster", "encoding":"srgb"})),
+        ("/settings", "unexpected", json!(true)),
+        ("/settings", "film", json!("unknown-film")),
+        ("/settings", "paper", json!("unknown-paper")),
+        ("/settings", "camera_ev", json!(8.01)),
+        ("/settings", "print_ev", json!(-8.01)),
+        ("/settings", "yellow_cc", json!(40.01)),
+        ("/settings", "magenta_cc", json!(-40.01)),
+        ("/raw_white_balance", "unexpected", json!(true)),
+        ("/raw_white_balance", "kelvin", json!(2499)),
+        ("/raw_white_balance", "kelvin", json!(10001)),
+        ("/raw_white_balance", "tint", json!(-101)),
+        ("/raw_white_balance", "tint", json!(101)),
+    ] {
+        let mut value = stored.clone();
+        value.pointer_mut(location).unwrap()[field] = invalid;
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(
+            EditPreset::read(&path).is_err(),
+            "{location}/{field} · {value}"
+        );
+    }
+    let mut value = stored;
+    value["raw_white_balance"] = json!({"mode":"camera", "kelvin":5500});
+    fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    assert!(EditPreset::read(&path).is_err(), "{value}");
+}
+
+#[test]
+fn preset_write_validates_values_and_only_replaces_when_requested() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join(PRESET_NAME);
+    fs::write(&path, b"existing preset").unwrap();
+    let preset =
+        EditPreset::from_parameters(preset_parameters(EditInput::Raw(RawWhiteBalance::Camera)));
+    let mut invalid = preset;
+    invalid.settings.camera_ev = f64::NAN;
+    assert!(invalid.write(&path, None, true).is_err());
+    invalid = preset;
+    invalid.settings.film = usize::MAX;
+    assert!(invalid.default_file_name().is_err());
+    assert!(invalid.write(&path, None, true).is_err());
+    invalid = preset;
+    invalid.raw_white_balance = Some(RawWhiteBalance::Custom {
+        kelvin: 5500,
+        tint: 101,
+    });
+    assert!(invalid.write(&path, None, true).is_err());
+    assert_eq!(
+        preset.write(&path, None, false),
+        Err("预设目标已存在".into())
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"existing preset");
+    assert_eq!(directory.path().read_dir().unwrap().count(), 1);
+    preset.write(&path, None, true).unwrap();
+    assert_eq!(EditPreset::read(&path).unwrap(), preset);
+}
+
+#[test]
+fn preset_write_protects_the_source_and_its_aliases() {
+    let directory = tempdir().unwrap();
+    let source = directory.path().join(PRESET_NAME);
+    let preset =
+        EditPreset::from_parameters(preset_parameters(EditInput::Raster(InputEncoding::Srgb)));
+    let source_error = "预设不能覆盖原片或指向原片的文件";
+    assert_eq!(
+        preset.write(&source, Some(&source), false),
+        Err(source_error.into())
+    );
+    assert!(!source.exists());
+    fs::write(&source, b"original photo").unwrap();
+    assert_eq!(
+        preset.write(&source, Some(&source), true),
+        Err(source_error.into())
+    );
+    let hard_link = directory.path().join("hard-link.spektrafilm-preset.json");
+    fs::hard_link(&source, &hard_link).unwrap();
+    assert_eq!(
+        preset.write(&hard_link, Some(&source), true),
+        Err(source_error.into())
+    );
+    #[cfg(unix)]
+    {
+        let symlink = directory.path().join("symlink.spektrafilm-preset.json");
+        std::os::unix::fs::symlink(&source, &symlink).unwrap();
+        assert_eq!(
+            preset.write(&symlink, Some(&source), true),
+            Err(source_error.into())
+        );
+        assert!(fs::symlink_metadata(&symlink).unwrap().is_symlink());
+    }
+    assert_eq!(fs::read(&source).unwrap(), b"original photo");
+    assert_eq!(fs::read(&hard_link).unwrap(), b"original photo");
+}
+
+#[test]
+fn applying_a_preset_is_one_history_step_and_an_identical_preset_preserves_redo() {
+    let initial = EditParameters {
+        settings: Settings::default(),
+        input: EditInput::Raw(RawWhiteBalance::Camera),
+        crop: None,
+    };
+    let expected = preset_parameters(EditInput::Raw(RawWhiteBalance::Custom {
+        kelvin: 4700,
+        tint: 35,
+    }));
+    let preset = EditPreset::from_parameters(expected);
+    let mut history = EditHistory::default();
+    history.reset(initial);
+
+    let (target, _) = preset.apply_to(initial);
+    assert_eq!(target, expected);
+    assert!(history.record(target));
+    assert_eq!(history.undo(), Some(initial));
+    assert_eq!(history.undo(), None);
+
+    let identical = EditPreset::from_parameters(initial);
+    let (unchanged, _) = identical.apply_to(initial);
+    assert!(!history.record(unchanged));
+    assert_eq!(history.redo(), Some(expected));
+    assert_eq!(history.redo(), None);
+}
+
+#[test]
+fn v1_records_round_trip_optional_crops_and_validate_the_nested_schema() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join(RECORD_NAME);
+    let mut record = record(directory.path().join("source.png"));
+    record.write(&path, false).unwrap();
+    let uncropped: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(uncropped["version"], 1);
+    assert!(uncropped.get("crop").is_none());
+    assert_eq!(EditRecord::read(&path).unwrap().parameters.crop, None);
+
+    let crop = CropRect {
+        x: 7,
+        y: 10,
+        width: 22,
+        height: 30,
+    };
+    record.parameters.crop = Some(crop);
+    record.write(&path, true).unwrap();
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        saved["crop"],
+        json!({"x": 7, "y": 10, "width": 22, "height": 30})
+    );
+    assert_eq!(
+        EditRecord::read(&path).unwrap().parameters,
+        record.parameters
+    );
+
+    for (field, value, message) in [
+        ("width", json!(0), "裁切区域宽高必须大于 0"),
+        ("height", json!(0), "裁切区域宽高必须大于 0"),
+        ("x", json!(u32::MAX), "裁切区域超出原图范围"),
+        ("extra", json!(0), "unknown field"),
+    ] {
+        let mut invalid = saved.clone();
+        invalid["crop"][field] = value;
+        fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+        assert!(matches!(EditRecord::read(&path), Err(error) if error.contains(message)));
+    }
+    record.parameters.crop = Some(CropRect { width: 0, ..crop });
+    assert_eq!(
+        record.write(&path, true),
+        Err("裁切区域宽高必须大于 0".into())
+    );
+}
+
+#[test]
+fn presets_omit_crop_and_history_restores_whole_crop_in_one_step() {
+    let initial = preset_parameters(EditInput::Raster(InputEncoding::Srgb));
+    let cropped = EditParameters {
+        crop: Some(CropRect {
+            x: 4,
+            y: 12,
+            width: 40,
+            height: 30,
+        }),
+        ..initial
+    };
+    let directory = tempdir().unwrap();
+    let path = directory.path().join(PRESET_NAME);
+    let preset = EditPreset::from_parameters(cropped);
+    preset.write(&path, None, false).unwrap();
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(saved.get("crop").is_none());
+    assert_eq!(preset.apply_to(cropped).0.crop, cropped.crop);
+    assert_eq!(preset.apply_to(initial).0.crop, None);
+
+    let mut history = EditHistory::default();
+    history.reset(initial);
+    assert!(history.record(cropped));
+    assert!(!history.record(cropped));
+    assert_eq!(history.undo(), Some(initial));
+    assert_eq!(history.undo(), None);
+    assert_eq!(history.redo(), Some(cropped));
+    assert_eq!(history.redo(), None);
+    assert!(history.record(initial));
+    assert_eq!(history.undo(), Some(cropped));
 }

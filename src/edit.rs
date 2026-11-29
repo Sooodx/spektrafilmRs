@@ -2,7 +2,7 @@
 
 use crate::{
     engine::{FILMS, PAPERS, Settings},
-    photo::{InputEncoding, RawWhiteBalance},
+    photo::{CropRect, InputEncoding, RawWhiteBalance},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -13,8 +13,13 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+mod history;
+mod preset;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use history::EditHistory;
+pub(crate) use preset::{EditPreset, PRESET_SUFFIX, is_preset_path};
 
 const SUFFIX: &[u8] = b".spektrafilm.json";
 const KIND: &str = "spektrafilm.edit";
@@ -34,16 +39,17 @@ const PAPER_IDS: &[(&str, &str)] = &[
     ),
 ];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum EditInput {
     Raster(InputEncoding),
     Raw(RawWhiteBalance),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct EditParameters {
     pub(crate) settings: Settings,
     pub(crate) input: EditInput,
+    pub(crate) crop: Option<CropRect>,
 }
 
 #[derive(Clone)]
@@ -53,38 +59,21 @@ pub(crate) struct EditRecord {
 }
 
 pub(crate) fn is_edit_record_path(path: &Path) -> bool {
+    has_suffix(path, SUFFIX)
+}
+
+fn has_suffix(path: &Path, suffix: &[u8]) -> bool {
     file_name(path).is_some_and(|name| {
         let bytes = name.as_encoded_bytes();
-        bytes.len() >= SUFFIX.len()
-            && bytes[bytes.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX)
+        bytes.len() >= suffix.len()
+            && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
     })
 }
 
 impl EditRecord {
     pub(crate) fn read(path: &Path) -> Result<Self, String> {
         let path = path::absolute(path).map_err(|err| format!("无法定位编辑记录 · {err}"))?;
-        let metadata = fs::metadata(&path).map_err(record_read_error)?;
-        if !metadata.is_file() {
-            return Err("编辑记录必须是普通文件".into());
-        }
-        if metadata.len() > MAX_RECORD_BYTES {
-            return Err(record_size_error());
-        }
-        let mut bytes = Vec::new();
-        File::open(&path)
-            .map_err(record_read_error)?
-            .take(MAX_RECORD_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(record_read_error)?;
-        if bytes.len() as u64 > MAX_RECORD_BYTES {
-            return Err(record_size_error());
-        }
-        if !matches!(
-            bytes.iter().find(|byte| !byte.is_ascii_whitespace()),
-            Some(b'{')
-        ) {
-            return Err("编辑记录必须是 JSON 对象".into());
-        }
+        let bytes = read_json_object(&path, "编辑记录")?;
 
         // Inspect the version before attempting to decode that version's fields.
         let header: RecordHeader = serde_json::from_slice(&bytes).map_err(record_read_error)?;
@@ -98,8 +87,9 @@ impl EditRecord {
         let source = stored.source.into_path()?;
         let directory = path.parent().ok_or("无法定位编辑记录的所在目录")?;
         let parameters = EditParameters {
-            settings: stored.settings.into_settings()?,
+            settings: stored.settings.into_settings("编辑记录")?,
             input: stored.input.into(),
+            crop: stored.crop.map(Into::into),
         };
         parameters.validate()?;
         Ok(Self {
@@ -111,13 +101,8 @@ impl EditRecord {
     /// Commit to the specified path. Replacement applies to the directory entry at that path.
     pub(crate) fn write(&self, path: &Path, replace_existing: bool) -> Result<(), String> {
         self.parameters.validate()?;
-        validate_source_path(&self.source)?;
-        let source = path::absolute(&self.source).map_err(|err| format!("无法定位原片 · {err}"))?;
-        let name = file_name(path).ok_or("编辑记录需要文件名")?;
-        let path = path::absolute(path).map_err(record_write_error)?;
-        let directory = path.parent().ok_or("无法定位编辑记录的所在目录")?;
-        // Resolve the parent once so the temporary and final paths share the same directory.
-        let directory = directory.canonicalize().map_err(record_write_error)?;
+        let source = absolute_source(&self.source, "编辑记录")?;
+        let (directory, name) = write_target(path, "编辑记录")?;
         let target = directory.join(name);
         let stored_source = match source
             .parent()
@@ -132,57 +117,113 @@ impl EditRecord {
             kind: KIND.into(),
             version: VERSION,
             source: StoredPath::from_path(stored_source)?,
-            settings: StoredSettings::from_settings(self.parameters.settings)?,
+            settings: StoredSettings::from_settings(self.parameters.settings, "编辑记录")?,
             input: self.parameters.input.into(),
+            crop: self.parameters.crop.map(Into::into),
         };
-        let bytes = serde_json::to_vec_pretty(&stored).map_err(record_write_error)?;
-        if bytes.len() as u64 >= MAX_RECORD_BYTES {
-            return Err(record_size_error());
-        }
-
-        let mut temporary = NamedTempFile::new_in(&directory).map_err(record_write_error)?;
-        temporary.write_all(&bytes).map_err(record_write_error)?;
-        temporary.write_all(b"\n").map_err(record_write_error)?;
-        temporary.as_file().sync_all().map_err(record_write_error)?;
-        protect_source(&source, &target)?;
-        if replace_existing {
-            temporary.persist(&target)
-        } else {
-            temporary.persist_noclobber(&target)
-        }
-        .map_err(|err| {
-            if !replace_existing && err.error.kind() == io::ErrorKind::AlreadyExists {
-                "编辑记录目标已存在".into()
-            } else {
-                record_write_error(err.error)
-            }
-        })?;
-        Ok(())
+        write_json(
+            &target,
+            &stored,
+            Some(&source),
+            replace_existing,
+            "编辑记录",
+        )
     }
+}
+
+fn read_json_object(path: &Path, label: &str) -> Result<Vec<u8>, String> {
+    let read_error = |err| format!("无法读取{label} · {err}");
+    let metadata = fs::metadata(path).map_err(read_error)?;
+    if !metadata.is_file() {
+        return Err(format!("{label}必须是普通文件"));
+    }
+    if metadata.len() > MAX_RECORD_BYTES {
+        return Err(format!("{label}超过 64 KiB"));
+    }
+    let mut bytes = Vec::new();
+    File::open(path)
+        .map_err(read_error)?
+        .take(MAX_RECORD_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(read_error)?;
+    if bytes.len() as u64 > MAX_RECORD_BYTES {
+        return Err(format!("{label}超过 64 KiB"));
+    }
+    if !matches!(
+        bytes.iter().find(|byte| !byte.is_ascii_whitespace()),
+        Some(b'{')
+    ) {
+        return Err(format!("{label}必须是 JSON 对象"));
+    }
+    Ok(bytes)
+}
+
+fn write_target<'a>(path: &'a Path, label: &str) -> Result<(PathBuf, &'a OsStr), String> {
+    let name = file_name(path).ok_or_else(|| format!("{label}需要文件名"))?;
+    let path = path::absolute(path).map_err(|err| format!("无法保存{label} · {err}"))?;
+    let directory = path
+        .parent()
+        .ok_or_else(|| format!("无法定位{label}的所在目录"))?;
+    // Resolve the parent once so the temporary and final paths share the same directory.
+    let directory = directory
+        .canonicalize()
+        .map_err(|err| format!("无法保存{label} · {err}"))?;
+    Ok((directory, name))
+}
+
+fn write_json(
+    target: &Path,
+    stored: &impl Serialize,
+    protected_source: Option<&Path>,
+    replace_existing: bool,
+    label: &str,
+) -> Result<(), String> {
+    let write_error = |err| format!("无法保存{label} · {err}");
+    let bytes =
+        serde_json::to_vec_pretty(stored).map_err(|err| format!("无法保存{label} · {err}"))?;
+    if bytes.len() as u64 >= MAX_RECORD_BYTES {
+        return Err(format!("{label}超过 64 KiB"));
+    }
+
+    let directory = target
+        .parent()
+        .ok_or_else(|| format!("无法定位{label}的所在目录"))?;
+    let mut temporary = NamedTempFile::new_in(directory).map_err(write_error)?;
+    temporary.write_all(&bytes).map_err(write_error)?;
+    temporary.write_all(b"\n").map_err(write_error)?;
+    temporary.as_file().sync_all().map_err(write_error)?;
+    if let Some(source) = protected_source {
+        protect_source(source, target, label)?;
+    }
+    if replace_existing {
+        temporary.persist(target)
+    } else {
+        temporary.persist_noclobber(target)
+    }
+    .map_err(|err| {
+        if !replace_existing && err.error.kind() == io::ErrorKind::AlreadyExists {
+            format!("{label}目标已存在")
+        } else {
+            write_error(err.error)
+        }
+    })?;
+    Ok(())
 }
 
 fn record_read_error(err: impl std::fmt::Display) -> String {
     format!("无法读取编辑记录 · {err}")
 }
 
-fn record_write_error(err: impl std::fmt::Display) -> String {
-    format!("无法保存编辑记录 · {err}")
-}
-
-fn record_size_error() -> String {
-    "编辑记录超过 64 KiB".into()
-}
-
-fn protect_source(source: &Path, target: &Path) -> Result<(), String> {
+fn protect_source(source: &Path, target: &Path, label: &str) -> Result<(), String> {
     let resolved_source_entry = source.parent().and_then(|parent| {
         let name = source.file_name()?;
         Some(parent.canonicalize().ok()?.join(name))
     });
     if source == target
         || resolved_source_entry.as_deref() == Some(target)
-        || same_file(source, target).map_err(record_write_error)?
+        || same_file(source, target).map_err(|err| format!("无法保存{label} · {err}"))?
     {
-        return Err("编辑记录不能覆盖原片或指向原片的文件".into());
+        return Err(format!("{label}不能覆盖原片或指向原片的文件"));
     }
     Ok(())
 }
@@ -213,7 +254,12 @@ fn same_file(source: &Path, target: &Path) -> io::Result<bool> {
     }
 }
 
-fn validate_source_path(path: &Path) -> Result<(), String> {
+fn absolute_source(source: &Path, label: &str) -> Result<PathBuf, String> {
+    validate_source_path(source, label)?;
+    path::absolute(source).map_err(|err| format!("无法定位原片 · {err}"))
+}
+
+fn validate_source_path(path: &Path, label: &str) -> Result<(), String> {
     let has_partial_root = !path.is_absolute()
         && matches!(
             path.components().next(),
@@ -223,7 +269,7 @@ fn validate_source_path(path: &Path) -> Result<(), String> {
         || file_name(path).is_none()
         || path.as_os_str().as_encoded_bytes().contains(&0)
     {
-        return Err("编辑记录的原片路径无效".into());
+        return Err(format!("{label}的原片路径无效"));
     }
     Ok(())
 }
@@ -239,24 +285,40 @@ fn file_name(path: &Path) -> Option<&OsStr> {
 
 impl EditParameters {
     fn validate(self) -> Result<(), String> {
-        let settings = self.settings;
-        for (label, value, limit) in [
-            ("相机曝光", settings.camera_ev, 8.0),
-            ("放大曝光", settings.print_ev, 8.0),
-            ("黄色滤色", settings.yellow, 40.0),
-            ("品红滤色", settings.magenta, 40.0),
-        ] {
-            if !(-limit..=limit).contains(&value) {
-                return Err(format!("编辑记录的{label}必须在 ±{limit} 范围内"));
-            }
+        if let Some(crop) = self.crop {
+            crop.validate_shape()?;
         }
-        if let EditInput::Raw(RawWhiteBalance::Custom { kelvin, tint }) = self.input
-            && (!(2500..=10000).contains(&kelvin) || !(-100..=100).contains(&tint))
-        {
-            return Err("编辑记录的自定义白平衡需要 2500–10000 K 和 ±100 色调".into());
-        }
-        Ok(())
+        let raw_white_balance = match self.input {
+            EditInput::Raw(balance) => Some(balance),
+            EditInput::Raster(_) => None,
+        };
+        validate_adjustments(self.settings, raw_white_balance, "编辑记录")
     }
+}
+
+fn validate_adjustments(
+    settings: Settings,
+    raw_white_balance: Option<RawWhiteBalance>,
+    label: &str,
+) -> Result<(), String> {
+    for (name, value, limit) in [
+        ("相机曝光", settings.camera_ev, 8.0),
+        ("放大曝光", settings.print_ev, 8.0),
+        ("黄色滤色", settings.yellow, 40.0),
+        ("品红滤色", settings.magenta, 40.0),
+    ] {
+        if !(-limit..=limit).contains(&value) {
+            return Err(format!("{label}的{name}必须在 ±{limit} 范围内"));
+        }
+    }
+    if let Some(RawWhiteBalance::Custom { kelvin, tint }) = raw_white_balance
+        && (!(2500..=10000).contains(&kelvin) || !(-100..=100).contains(&tint))
+    {
+        return Err(format!(
+            "{label}的自定义白平衡需要 2500–10000 K 和 ±100 色调"
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -273,6 +335,53 @@ struct StoredRecord {
     source: StoredPath,
     settings: StoredSettings,
     input: StoredInput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    crop: Option<StoredCrop>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoredCrop {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+impl From<CropRect> for StoredCrop {
+    fn from(
+        CropRect {
+            x,
+            y,
+            width,
+            height,
+        }: CropRect,
+    ) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+impl From<StoredCrop> for CropRect {
+    fn from(
+        StoredCrop {
+            x,
+            y,
+            width,
+            height,
+        }: StoredCrop,
+    ) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -309,7 +418,7 @@ impl StoredPath {
             #[cfg(not(unix))]
             Self::Unix { .. } => return Err("当前系统无法读取 Unix 原片路径".into()),
         };
-        validate_source_path(&path)?;
+        validate_source_path(&path, "编辑记录")?;
         Ok(path)
     }
 }
@@ -327,17 +436,11 @@ struct StoredSettings {
 }
 
 impl StoredSettings {
-    fn from_settings(settings: Settings) -> Result<Self, String> {
-        let material_id = |index, names: &[&str], ids: &[(&str, &str)], label| {
-            names
-                .get(index)
-                .and_then(|name| ids.iter().find(|(_, stock)| stock == name))
-                .map(|(id, _)| String::from(*id))
-                .ok_or_else(|| format!("编辑记录的{label}编号无效 · {index}"))
-        };
+    fn from_settings(settings: Settings, label: &str) -> Result<Self, String> {
+        let (film, paper) = material_ids(settings, label)?;
         Ok(Self {
-            film: material_id(settings.film, &FILMS, FILM_IDS, "负片")?,
-            paper: material_id(settings.paper, &PAPERS, PAPER_IDS, "相纸")?,
+            film: film.into(),
+            paper: paper.into(),
             camera_ev: settings.camera_ev,
             print_ev: settings.print_ev,
             print_exposure_compensation: settings.print_exposure_compensation,
@@ -346,12 +449,12 @@ impl StoredSettings {
         })
     }
 
-    fn into_settings(self) -> Result<Settings, String> {
-        let material_index = |id: &str, names: &[&str], ids: &[(&str, &str)], label| {
+    fn into_settings(self, label: &str) -> Result<Settings, String> {
+        let material_index = |id: &str, names: &[&str], ids: &[(&str, &str)], material| {
             ids.iter()
                 .find(|(stored, _)| *stored == id)
                 .and_then(|(_, stock)| names.iter().position(|name| name == stock))
-                .ok_or_else(|| format!("编辑记录的{label}不存在 · {id}"))
+                .ok_or_else(|| format!("{label}的{material}不存在 · {id}"))
         };
         Ok(Settings {
             film: material_index(&self.film, &FILMS, FILM_IDS, "负片")?,
@@ -363,6 +466,20 @@ impl StoredSettings {
             magenta: self.magenta_cc,
         })
     }
+}
+
+fn material_ids(settings: Settings, label: &str) -> Result<(&'static str, &'static str), String> {
+    let id = |index, names: &[&str], ids: &[(&'static str, &str)], material| {
+        names
+            .get(index)
+            .and_then(|name| ids.iter().find(|(_, stock)| stock == name))
+            .map(|(id, _)| *id)
+            .ok_or_else(|| format!("{label}的{material}编号无效 · {index}"))
+    };
+    Ok((
+        id(settings.film, &FILMS, FILM_IDS, "负片")?,
+        id(settings.paper, &PAPERS, PAPER_IDS, "相纸")?,
+    ))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -383,9 +500,10 @@ enum StoredEncoding {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]
 enum StoredWhiteBalance {
-    Camera,
-    Daylight,
-    Tungsten,
+    // Empty struct variants enforce deny_unknown_fields for the payload-free modes.
+    Camera {},
+    Daylight {},
+    Tungsten {},
     Custom { kelvin: u16, tint: i16 },
 }
 
@@ -400,14 +518,7 @@ impl From<EditInput> for StoredInput {
                 },
             },
             EditInput::Raw(white_balance) => Self::Raw {
-                white_balance: match white_balance {
-                    RawWhiteBalance::Camera => StoredWhiteBalance::Camera,
-                    RawWhiteBalance::Daylight => StoredWhiteBalance::Daylight,
-                    RawWhiteBalance::Tungsten => StoredWhiteBalance::Tungsten,
-                    RawWhiteBalance::Custom { kelvin, tint } => {
-                        StoredWhiteBalance::Custom { kelvin, tint }
-                    }
-                },
+                white_balance: white_balance.into(),
             },
         }
     }
@@ -421,14 +532,29 @@ impl From<StoredInput> for EditInput {
                 StoredEncoding::LinearSrgb => InputEncoding::LinearSrgb,
                 StoredEncoding::LinearProPhoto => InputEncoding::LinearProPhoto,
             }),
-            StoredInput::Raw { white_balance } => Self::Raw(match white_balance {
-                StoredWhiteBalance::Camera => RawWhiteBalance::Camera,
-                StoredWhiteBalance::Daylight => RawWhiteBalance::Daylight,
-                StoredWhiteBalance::Tungsten => RawWhiteBalance::Tungsten,
-                StoredWhiteBalance::Custom { kelvin, tint } => {
-                    RawWhiteBalance::Custom { kelvin, tint }
-                }
-            }),
+            StoredInput::Raw { white_balance } => Self::Raw(white_balance.into()),
+        }
+    }
+}
+
+impl From<RawWhiteBalance> for StoredWhiteBalance {
+    fn from(white_balance: RawWhiteBalance) -> Self {
+        match white_balance {
+            RawWhiteBalance::Camera => Self::Camera {},
+            RawWhiteBalance::Daylight => Self::Daylight {},
+            RawWhiteBalance::Tungsten => Self::Tungsten {},
+            RawWhiteBalance::Custom { kelvin, tint } => Self::Custom { kelvin, tint },
+        }
+    }
+}
+
+impl From<StoredWhiteBalance> for RawWhiteBalance {
+    fn from(white_balance: StoredWhiteBalance) -> Self {
+        match white_balance {
+            StoredWhiteBalance::Camera {} => Self::Camera,
+            StoredWhiteBalance::Daylight {} => Self::Daylight,
+            StoredWhiteBalance::Tungsten {} => Self::Tungsten,
+            StoredWhiteBalance::Custom { kelvin, tint } => Self::Custom { kelvin, tint },
         }
     }
 }

@@ -17,7 +17,7 @@ use gamut::ScanGamut;
 pub const FILMS: [&str; 2] = ["Kodak Portra 400", "Fujifilm Pro 400H"];
 pub const PAPERS: [&str; 2] = ["Kodak Portra Endura", "Fujifilm Crystal Archive Type II"];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     pub film: usize,
     pub paper: usize,

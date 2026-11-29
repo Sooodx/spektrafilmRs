@@ -141,7 +141,7 @@ fn assert_raw_reference(
             let export = (balance == RawWhiteBalance::Camera).then(|| {
                 let progress = ExportProgress::default();
                 photo
-                    .export(&tiff, &engine, ExportFormat::Tiff, true, &progress)
+                    .export(&tiff, &engine, ExportFormat::Tiff, None, true, &progress)
                     .unwrap();
                 assert_eq!(progress.rows(), size.1);
                 let mut decoder = image::codecs::tiff::TiffDecoder::new(std::io::BufReader::new(

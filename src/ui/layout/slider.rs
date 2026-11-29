@@ -1,9 +1,9 @@
 use super::{ACCENT, ButtonStyle, Darkroom, HOVER, LINE, MUTED, SECONDARY, button};
-use crate::{engine::Settings, photo::RawWhiteBalance};
+use crate::{edit::EditInput, engine::Settings, photo::RawWhiteBalance};
 use gpui::{
-    App, Bounds, Context, Div, FocusHandle, HitboxBehavior, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollHandle, Subscription, Window,
-    canvas, div, fill, point, prelude::*, px, rgb, size, transparent_black,
+    Bounds, Context, Div, FocusHandle, HitboxBehavior, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, ScrollHandle, Subscription, WeakEntity, Window, canvas,
+    div, fill, point, prelude::*, px, rgb, size, transparent_black,
 };
 use std::{cell::Cell, rc::Rc};
 
@@ -86,12 +86,17 @@ struct SliderState {
     focus: FocusHandle,
     dragging: Rc<Cell<bool>>,
     row_bounds: Rc<Cell<Bounds<Pixels>>>,
-    _activation: Subscription,
+    _blur: Subscription,
     _focus: Subscription,
 }
 
 impl SliderState {
-    fn new(scroll: ScrollHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        scroll: ScrollHandle,
+        darkroom: WeakEntity<Darkroom>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle().tab_index(0).tab_stop(true);
         let row_bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
         let bounds = row_bounds.clone();
@@ -109,16 +114,24 @@ impl SliderState {
             // GPUI delivers focus changes during drawing, so refresh after that frame.
             window.defer(cx, |window, _| window.refresh());
         });
-        let activation = cx.observe_window_activation(window, |slider, window, _| {
-            if !window.is_window_active() {
-                slider.dragging.set(false);
+        let blurred_focus = focus.clone();
+        let blur = cx.on_blur(&focus, window, move |slider, window, cx| {
+            if slider.dragging.get() {
+                let dragging = slider.dragging.clone();
+                let focus = blurred_focus.clone();
+                let darkroom = darkroom.clone();
+                window.defer(cx, move |window, cx| {
+                    if dragging.get() && !focus.is_focused(window) {
+                        let _ = darkroom.update(cx, |this, cx| this.commit_edit_gesture(cx));
+                    }
+                });
             }
         });
         Self {
             focus,
             dragging: Rc::default(),
             row_bounds,
-            _activation: activation,
+            _blur: blur,
             _focus: focus_subscription,
         }
     }
@@ -133,9 +146,10 @@ impl Darkroom {
         cx: &mut Context<Self>,
     ) -> Div {
         let label = adjustment.label();
+        let view = cx.weak_entity();
         let state =
             window.use_keyed_state(("adjustment", adjustment as usize), cx, |window, cx| {
-                SliderState::new(scroll.clone(), window, cx)
+                SliderState::new(scroll.clone(), view.clone(), window, cx)
             });
         let state = state.read(cx);
         let focus = state.focus.clone();
@@ -153,7 +167,7 @@ impl Darkroom {
                     enabled,
                     cx.listener(move |this, _, window, cx| {
                         let value = adjustment.current(this);
-                        this.set_adjustment(
+                        this.set_discrete_adjustment(
                             adjustment,
                             value + sign * adjustment.step(),
                             window,
@@ -168,7 +182,6 @@ impl Darkroom {
             },
         );
 
-        let view = cx.weak_entity();
         let track = canvas::<gpui::Hitbox>(
             |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
             {
@@ -177,26 +190,32 @@ impl Darkroom {
                 move |bounds, hitbox, window, _| {
                     let track = Track::new(bounds);
                     track.paint(bounds, adjustment, value, window);
-                    let set_from_pointer = move |x, window: &mut Window, cx: &mut App| {
-                        let value = track.value_at(x, adjustment);
-                        let _ = view.update(cx, |this, cx| {
+                    let set_from_pointer =
+                        move |this: &mut Darkroom,
+                              x,
+                              window: &mut Window,
+                              cx: &mut Context<Self>| {
+                            let value = track.value_at(x, adjustment);
                             this.set_adjustment(adjustment, value, window, cx);
-                        });
-                    };
+                        };
                     window.on_mouse_event({
                         let focus = focus.clone();
                         let dragging = dragging.clone();
-                        let set_from_pointer = set_from_pointer.clone();
+                        let view = view.clone();
                         move |event: &MouseDownEvent, phase, window, cx| {
-                            if event.button == MouseButton::Left {
-                                if phase.capture() {
-                                    dragging.set(false);
-                                } else if hitbox.is_hovered(window) {
-                                    window.focus(&focus);
-                                    dragging.set(true);
-                                    set_from_pointer(event.position.x, window, cx);
-                                    cx.stop_propagation();
+                            if phase.capture() {
+                                if dragging.get() {
+                                    let _ =
+                                        view.update(cx, |this, cx| this.commit_edit_gesture(cx));
                                 }
+                            } else if event.button == MouseButton::Left && hitbox.is_hovered(window)
+                            {
+                                window.focus(&focus);
+                                let _ = view.update(cx, |this, cx| {
+                                    this.begin_edit_gesture(dragging.clone(), cx);
+                                    set_from_pointer(this, event.position.x, window, cx);
+                                });
+                                cx.stop_propagation();
                             }
                         }
                     });
@@ -205,24 +224,27 @@ impl Darkroom {
                     window.on_mouse_event({
                         let focus = focus.clone();
                         let dragging = dragging.clone();
-                        let set_from_pointer = set_from_pointer.clone();
+                        let view = view.clone();
                         move |event: &MouseMoveEvent, phase, window, cx| {
                             if phase.capture() && dragging.get() {
-                                if event.dragging() && focus.is_focused(window) {
-                                    set_from_pointer(event.position.x, window, cx);
-                                } else {
-                                    dragging.set(false);
-                                }
+                                let _ = view.update(cx, |this, cx| {
+                                    if event.dragging() && focus.is_focused(window) {
+                                        set_from_pointer(this, event.position.x, window, cx);
+                                    } else {
+                                        this.commit_edit_gesture(cx);
+                                    }
+                                });
                             }
                         }
                     });
                     window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                        if phase.capture()
-                            && event.button == MouseButton::Left
-                            && dragging.replace(false)
-                            && focus.is_focused(window)
-                        {
-                            set_from_pointer(event.position.x, window, cx);
+                        if phase.capture() && event.button == MouseButton::Left && dragging.get() {
+                            let _ = view.update(cx, |this, cx| {
+                                if focus.is_focused(window) {
+                                    set_from_pointer(this, event.position.x, window, cx);
+                                }
+                                this.commit_edit_gesture(cx);
+                            });
                         }
                     });
                 }
@@ -269,10 +291,6 @@ impl Darkroom {
                             .on_key_down(cx.listener(
                                 move |this, event: &KeyDownEvent, window, cx| {
                                     let key = event.keystroke.key.as_str();
-                                    if key == "tab" {
-                                        dragging.set(false);
-                                        return;
-                                    }
                                     if event.keystroke.modifiers.modified() {
                                         return;
                                     }
@@ -284,7 +302,7 @@ impl Darkroom {
                                         "end" => max,
                                         _ => return,
                                     };
-                                    this.set_adjustment(adjustment, next, window, cx);
+                                    this.set_discrete_adjustment(adjustment, next, window, cx);
                                     cx.stop_propagation();
                                 },
                             ))
@@ -292,6 +310,18 @@ impl Darkroom {
                     )
                     .child(plus),
             )
+    }
+
+    fn set_discrete_adjustment(
+        &mut self,
+        adjustment: Adjustment,
+        value: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_edit_gesture(cx);
+        self.set_adjustment(adjustment, value, window, cx);
+        self.record_history();
     }
 
     fn set_adjustment(
@@ -303,6 +333,7 @@ impl Darkroom {
     ) {
         let (min, max) = adjustment.range();
         let value = value.clamp(min, max);
+        let value = if value == 0.0 { 0.0 } else { value };
         if let Some(current) = adjustment.setting(&mut self.settings) {
             if *current != value {
                 *current = value;
@@ -322,7 +353,9 @@ impl Darkroom {
             Adjustment::Tint => tint = value.round() as i16,
             _ => return,
         }
-        self.select_raw_white_balance(RawWhiteBalance::Custom { kelvin, tint }, window, cx);
+        if self.queue_edit_input(EditInput::Raw(RawWhiteBalance::Custom { kelvin, tint })) {
+            self.refresh_edit_input(window, cx);
+        }
     }
 }
 

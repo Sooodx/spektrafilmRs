@@ -61,9 +61,62 @@ impl InputColor {
     }
 }
 
+/// A nonempty rectangle in orientation-corrected source pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CropRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl CropRect {
+    pub fn full(width: u32, height: u32) -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
+
+    pub fn validate_shape(self) -> Result<(), String> {
+        if self.width == 0 || self.height == 0 {
+            return Err("裁切区域宽高必须大于 0".into());
+        }
+        if self.x.checked_add(self.width).is_none() || self.y.checked_add(self.height).is_none() {
+            return Err("裁切区域超出原图范围".into());
+        }
+        Ok(())
+    }
+
+    pub fn validate_for(self, image_width: u32, image_height: u32) -> Result<Option<Self>, String> {
+        self.validate_shape()?;
+        if u64::from(self.x) + u64::from(self.width) > u64::from(image_width)
+            || u64::from(self.y) + u64::from(self.height) > u64::from(image_height)
+        {
+            return Err("裁切区域超出原图范围".into());
+        }
+        Ok((self != Self::full(image_width, image_height)).then_some(self))
+    }
+
+    fn thumbnail_dimensions(self, max_side: u32) -> (u32, u32) {
+        let scale = f64::from(max_side) / f64::from(self.width.max(self.height));
+        let width = (f64::from(self.width) * scale).round().max(1.) as u32;
+        let height = (f64::from(self.height) * scale).round().max(1.) as u32;
+        (width, height)
+    }
+}
+
+struct Thumbnail {
+    max_side: u32,
+    crop: Option<CropRect>,
+    image: Arc<Rgb32FImage>,
+}
+
 pub struct Photo {
     linear: Rgb32FImage,
-    thumbnail: Mutex<Option<(u32, Arc<Rgb32FImage>)>>,
+    thumbnail: Mutex<Option<Thumbnail>>,
     preview_negatives: Mutex<PreviewNegativeCache>,
     raw_metadata: Option<RawMetadata>,
     pub input_color: InputColor,
@@ -76,6 +129,7 @@ const MAX_CACHED_PREVIEW_PIXELS: u64 = 800 * 800;
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PreviewNegativeKey {
     max_side: u32,
+    crop: Option<CropRect>,
     negative: NegativeKey,
 }
 
@@ -116,7 +170,7 @@ impl PreviewNegativeCache {
     }
 }
 
-/// A rectangle in a source-aligned sample grid. A stride of one reads exact
+/// A rectangle in a sample grid aligned to the active crop. A stride of one reads exact
 /// source pixels. Coordinates beyond the grid repeat its outermost sample.
 #[derive(Clone, Copy)]
 pub struct PreviewRegion {
@@ -389,43 +443,60 @@ impl Photo {
         self.linear.height()
     }
 
-    fn thumbnail_dimensions(&self, max_side: u32) -> (u32, u32) {
-        let scale = f64::from(max_side) / f64::from(self.width().max(self.height()));
-        let width = (f64::from(self.width()) * scale).round().max(1.) as u32;
-        let height = (f64::from(self.height()) * scale).round().max(1.) as u32;
-        (width, height)
+    pub(crate) fn full_rect(&self) -> CropRect {
+        CropRect::full(self.width(), self.height())
     }
 
-    fn downsample(&self, max_side: u32, (width, height): (u32, u32)) -> Arc<Rgb32FImage> {
-        if let Some((side, image)) = &*self.thumbnail.lock().unwrap()
-            && *side == max_side
-        {
-            return image.clone();
+    fn resolve_crop(&self, crop: Option<CropRect>) -> Result<Option<CropRect>, String> {
+        match crop {
+            Some(rect) => rect.validate_for(self.width(), self.height()),
+            None => Ok(None),
         }
+    }
+
+    fn downsample(
+        &self,
+        max_side: u32,
+        crop: Option<CropRect>,
+        rect: CropRect,
+    ) -> Arc<Rgb32FImage> {
+        if let Some(thumbnail) = &*self.thumbnail.lock().unwrap()
+            && thumbnail.max_side == max_side
+            && thumbnail.crop == crop
+        {
+            return thumbnail.image.clone();
+        }
+        let (width, height) = rect.thumbnail_dimensions(max_side);
         let boundary =
             |i, size, target| (u64::from(i) * u64::from(size) / u64::from(target)) as u32;
         let pixels = Rgb32FImage::from_par_fn(width, height, |x, y| {
-            let left = boundary(x, self.width(), width);
-            let right = boundary(x + 1, self.width(), width);
-            let top = boundary(y, self.height(), height);
-            let bottom = boundary(y + 1, self.height(), height);
+            let left = rect.x + boundary(x, rect.width, width);
+            let right = rect.x + boundary(x + 1, rect.width, width);
+            let top = rect.y + boundary(y, rect.height, height);
+            let bottom = rect.y + boundary(y + 1, rect.height, height);
             Rgb(average_linear(&self.linear, left, top, right, bottom).map(|value| value as f32))
         });
         let image = Arc::new(pixels);
-        *self.thumbnail.lock().unwrap() = Some((max_side, image.clone()));
+        *self.thumbnail.lock().unwrap() = Some(Thumbnail {
+            max_side,
+            crop,
+            image: image.clone(),
+        });
         image
     }
 
     fn preview_densities(
         &self,
         max_side: u32,
-        dimensions: (u32, u32),
+        crop: Option<CropRect>,
+        rect: CropRect,
         engine: &Engine,
         cancelled: &AtomicBool,
     ) -> Option<Arc<Vec<[f64; 3]>>> {
         // Photo owns immutable linear pixels for a single input interpretation.
         let key = PreviewNegativeKey {
             max_side,
+            crop,
             negative: engine.negative_key(),
         };
         let cached = {
@@ -439,7 +510,7 @@ impl Photo {
             return Some(cached);
         }
 
-        let thumbnail = self.downsample(max_side, dimensions);
+        let thumbnail = self.downsample(max_side, crop, rect);
         if cancelled.load(Ordering::Relaxed) {
             return None;
         }
@@ -468,40 +539,39 @@ impl Photo {
     }
 
     pub fn preview(&self, max_side: u32, engine: Option<&Engine>) -> RgbaImage {
-        self.preview_cancellable(max_side, engine, &AtomicBool::new(false))
+        self.preview_cancellable(max_side, None, engine, &AtomicBool::new(false))
             .expect("preview without cancellation")
     }
 
     pub fn preview_cancellable(
         &self,
         max_side: u32,
+        crop: Option<CropRect>,
         engine: Option<&Engine>,
         cancelled: &AtomicBool,
     ) -> Option<RgbaImage> {
         if cancelled.load(Ordering::Relaxed) {
             return None;
         }
+        let crop = self.resolve_crop(crop).ok()?;
+        let rect = crop.unwrap_or_else(|| self.full_rect());
         let max_side = max_side.max(1);
-        if self.width().max(self.height()) <= max_side {
-            return render_linear_display(
-                self.width(),
-                self.height(),
-                engine,
-                cancelled,
-                |x, y| self.linear[(x, y)].0.map(f64::from),
-            );
+        if rect.width.max(rect.height) <= max_side {
+            return render_linear_display(rect.width, rect.height, engine, cancelled, |x, y| {
+                self.linear[(rect.x + x, rect.y + y)].0.map(f64::from)
+            });
         }
 
-        let (width, height) = self.thumbnail_dimensions(max_side);
+        let (width, height) = rect.thumbnail_dimensions(max_side);
         if let Some(engine) = engine
             && u64::from(width) * u64::from(height) <= MAX_CACHED_PREVIEW_PIXELS
         {
-            let densities = self.preview_densities(max_side, (width, height), engine, cancelled)?;
+            let densities = self.preview_densities(max_side, crop, rect, engine, cancelled)?;
             return render_display(width, height, cancelled, |x, y| {
                 engine.print_negative(densities[y as usize * width as usize + x as usize])
             });
         }
-        let thumbnail = self.downsample(max_side, (width, height));
+        let thumbnail = self.downsample(max_side, crop, rect);
         render_linear_display(width, height, engine, cancelled, |x, y| {
             thumbnail[(x, y)].0.map(f64::from)
         })
@@ -509,21 +579,28 @@ impl Photo {
 
     pub fn preview_region(
         &self,
+        crop: Option<CropRect>,
         region: PreviewRegion,
         engine: Option<&Engine>,
         cancelled: &AtomicBool,
     ) -> Option<RgbaImage> {
+        let rect = self
+            .resolve_crop(crop)
+            .ok()?
+            .unwrap_or_else(|| self.full_rect());
         let stride = region.stride;
-        let last_x = i64::from((self.width() - 1) / stride);
-        let last_y = i64::from((self.height() - 1) / stride);
+        let last_x = i64::from((rect.width - 1) / stride);
+        let last_y = i64::from((rect.height - 1) / stride);
         render_linear_display(region.width, region.height, engine, cancelled, |x, y| {
-            let left = (region.x + i64::from(x)).clamp(0, last_x) as u32 * stride;
-            let top = (region.y + i64::from(y)).clamp(0, last_y) as u32 * stride;
+            let sample_x = region.x.saturating_add(i64::from(x)).clamp(0, last_x) as u32;
+            let sample_y = region.y.saturating_add(i64::from(y)).clamp(0, last_y) as u32;
+            let left = rect.x + sample_x * stride;
+            let top = rect.y + sample_y * stride;
             if stride == 1 {
                 return self.linear[(left, top)].0.map(f64::from);
             }
-            let right = left.saturating_add(stride).min(self.width());
-            let bottom = top.saturating_add(stride).min(self.height());
+            let right = left.saturating_add(stride).min(rect.x + rect.width);
+            let bottom = top.saturating_add(stride).min(rect.y + rect.height);
             average_linear(&self.linear, left, top, right, bottom)
         })
     }
@@ -533,13 +610,15 @@ impl Photo {
         path: &Path,
         engine: &Engine,
         format: ExportFormat,
+        crop: Option<CropRect>,
         replace_existing: bool,
         progress: &ExportProgress,
     ) -> Result<(), String> {
         if !format.accepts(path) {
             return Err(format.extension_error().into());
         }
-        if format == ExportFormat::Jpeg && self.width().max(self.height()) > u32::from(u16::MAX) {
+        let rect = self.resolve_crop(crop)?.unwrap_or_else(|| self.full_rect());
+        if format == ExportFormat::Jpeg && rect.width.max(rect.height) > u32::from(u16::MAX) {
             return Err("JPEG 的宽和高不能超过 65535 像素".into());
         }
         progress.check_cancelled()?;
@@ -553,7 +632,8 @@ impl Photo {
             .map_err(|e| e.to_string())?;
         match format {
             ExportFormat::Tiff => {
-                let rgb = self.render_export(engine, progress, |v| (65535. * v).round() as u16)?;
+                let rgb =
+                    self.render_export(rect, engine, progress, |v| (65535. * v).round() as u16)?;
                 let mut encoder = TiffEncoder::new(output.as_file_mut());
                 encoder
                     .set_icc_profile(profile)
@@ -563,7 +643,8 @@ impl Photo {
                     .map_err(|e| e.to_string())?;
             }
             ExportFormat::Jpeg => {
-                let rgb = self.render_export(engine, progress, |v| (255. * v).round() as u8)?;
+                let rgb =
+                    self.render_export(rect, engine, progress, |v| (255. * v).round() as u8)?;
                 let mut encoder = JpegEncoder::new_with_quality(output.as_file_mut(), 95);
                 encoder
                     .set_icc_profile(profile)
@@ -583,6 +664,7 @@ impl Photo {
 
     fn render_export<T: image::Primitive + Send>(
         &self,
+        rect: CropRect,
         engine: &Engine,
         progress: &ExportProgress,
         quantize: impl Fn(f64) -> T + Sync,
@@ -590,14 +672,19 @@ impl Photo {
     where
         Rgb<T>: image::Pixel<Subpixel = T>,
     {
-        let mut output = ImageBuffer::new(self.width(), self.height());
-        let row_samples = self.width() as usize * 3;
+        let mut output = ImageBuffer::new(rect.width, rect.height);
+        let row_samples = rect.width as usize * 3;
+        let stride = self.width() as usize * 3;
+        let start = rect.y as usize * stride + rect.x as usize * 3;
+        let source = self.linear.as_raw();
         let output_samples: &mut [T] = output.as_mut();
         output_samples
             .par_chunks_exact_mut(row_samples)
-            .zip(self.linear.as_raw().par_chunks_exact(row_samples))
-            .try_for_each(|(output, input)| {
+            .enumerate()
+            .try_for_each(|(y, output)| {
                 progress.check_cancelled()?;
+                let offset = start + y * stride;
+                let input = &source[offset..offset + row_samples];
                 for (dst, src) in output.chunks_exact_mut(3).zip(input.chunks_exact(3)) {
                     let rgb = [src[0], src[1], src[2]].map(f64::from);
                     let samples = engine.pixel(rgb).map(|v| quantize(v.clamp(0., 1.)));
@@ -693,8 +780,8 @@ mod tests {
 
     fn check_preview(photo: &Photo, max_side: u32, engine: &Engine) -> RgbaImage {
         let rendered = photo.preview(max_side, Some(engine));
-        let (width, height) = photo.thumbnail_dimensions(max_side);
-        let input = photo.downsample(max_side, (width, height));
+        let (width, height) = photo.full_rect().thumbnail_dimensions(max_side);
+        let input = photo.downsample(max_side, None, photo.full_rect());
         let cancel = AtomicBool::new(false);
         let expected = render_linear_display(width, height, Some(engine), &cancel, |x, y| {
             input[(x, y)].0.map(f64::from)
@@ -727,7 +814,7 @@ mod tests {
         let max_side = 23;
         let original = check_preview(&photo, max_side, &engine);
         let densities = cached_negatives(&photo);
-        let input = photo.downsample(max_side, original.dimensions());
+        let input = photo.downsample(max_side, None, photo.full_rect());
         assert_eq!(densities.len(), input.pixels().len());
         for (&density, rgb) in densities.iter().zip(input.pixels()) {
             let expected = engine.develop_negative(rgb.0.map(f64::from));
@@ -813,10 +900,12 @@ mod tests {
         let original_densities = cached_negatives(&photo);
         let original_key = PreviewNegativeKey {
             max_side,
+            crop: None,
             negative: original.negative_key(),
         };
         let edited_key = PreviewNegativeKey {
             max_side,
+            crop: None,
             negative: edited.negative_key(),
         };
         let cancelled = AtomicBool::new(false);
@@ -833,7 +922,7 @@ mod tests {
         for engine in [&original, &edited] {
             assert!(
                 photo
-                    .preview_cancellable(max_side, Some(engine), &cancelled)
+                    .preview_cancellable(max_side, None, Some(engine), &cancelled)
                     .is_none()
             );
         }
@@ -861,9 +950,12 @@ mod tests {
         })
         .unwrap();
         let rendered = photo
-            .render_export(&engine, &ExportProgress::default(), |v| {
-                (v * 255.0).round() as u8
-            })
+            .render_export(
+                photo.full_rect(),
+                &engine,
+                &ExportProgress::default(),
+                |v| (v * 255.0).round() as u8,
+            )
             .unwrap();
         let original = photo.preview(19, None);
         let whole_print = photo.preview(19, Some(&engine));
@@ -877,9 +969,11 @@ mod tests {
                 height: 7,
                 stride: 1,
             };
-            let source_tile = photo.preview_region(region, None, &cancelled).unwrap();
+            let source_tile = photo
+                .preview_region(None, region, None, &cancelled)
+                .unwrap();
             let print_tile = photo
-                .preview_region(region, Some(&engine), &cancelled)
+                .preview_region(None, region, Some(&engine), &cancelled)
                 .unwrap();
             for (dx, dy, pixel) in source_tile.enumerate_pixels() {
                 let sx = (x + i64::from(dx)).clamp(0, 18) as u32;
@@ -900,12 +994,12 @@ mod tests {
         };
         assert!(
             photo
-                .preview_region(region, Some(&engine), &cancelled)
+                .preview_region(None, region, Some(&engine), &cancelled)
                 .is_none()
         );
         assert!(
             photo
-                .preview_cancellable(19, Some(&engine), &cancelled)
+                .preview_cancellable(19, None, Some(&engine), &cancelled)
                 .is_none()
         );
     }
@@ -922,6 +1016,7 @@ mod tests {
         };
         let tile = photo
             .preview_region(
+                None,
                 PreviewRegion {
                     x: 1,
                     y: 0,
@@ -937,6 +1032,236 @@ mod tests {
         assert_eq!(tile[(0, 0)][0], encoded(3.0 / 8.0));
         assert_eq!(tile[(1, 1)][0], encoded(6.0 / 8.0));
         assert_eq!(tile[(1, 1)], tile[(2, 2)]);
+    }
+
+    #[test]
+    fn crop_validation_checks_dimensions_origin_and_overflow() {
+        let full = CropRect::full(12, 8);
+        assert_eq!(full.validate_for(12, 8), Ok(None));
+        let crop = CropRect {
+            x: 2,
+            y: 3,
+            width: 10,
+            height: 5,
+        };
+        assert_eq!(crop.validate_for(12, 8), Ok(Some(crop)));
+        for bad in [
+            CropRect { width: 0, ..crop },
+            CropRect { height: 0, ..crop },
+        ] {
+            assert_eq!(
+                bad.validate_for(12, 8),
+                Err("裁切区域宽高必须大于 0".into())
+            );
+        }
+        for bad in [
+            CropRect { x: 3, ..crop },
+            CropRect { y: 4, ..crop },
+            CropRect {
+                x: u32::MAX,
+                ..crop
+            },
+            CropRect {
+                y: u32::MAX,
+                ..crop
+            },
+        ] {
+            assert_eq!(bad.validate_for(12, 8), Err("裁切区域超出原图范围".into()));
+        }
+        assert_eq!(
+            CropRect::full(u32::MAX, u32::MAX).validate_for(u32::MAX, u32::MAX),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn cropped_native_tile_and_export_use_the_same_pixels() {
+        let photo = preview_photo();
+        let crop = CropRect {
+            x: 6,
+            y: 4,
+            width: 11,
+            height: 7,
+        };
+        let engine = Engine::new(Settings::default()).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let region = PreviewRegion {
+            x: 0,
+            y: 0,
+            width: crop.width,
+            height: crop.height,
+            stride: 1,
+        };
+        let tile = photo
+            .preview_region(Some(crop), region, Some(&engine), &cancelled)
+            .unwrap();
+        let overview = photo
+            .preview_cancellable(100, Some(crop), Some(&engine), &cancelled)
+            .unwrap();
+        assert_eq!(tile, overview);
+        let directory = tempfile::tempdir().unwrap();
+        for format in [ExportFormat::Tiff, ExportFormat::Jpeg] {
+            let path = directory
+                .path()
+                .join("print")
+                .with_extension(format.extension());
+            let progress = ExportProgress::default();
+            photo
+                .export(&path, &engine, format, Some(crop), false, &progress)
+                .unwrap();
+            let saved = image::open(path).unwrap();
+            assert_eq!((saved.width(), saved.height()), (crop.width, crop.height));
+            assert_eq!(progress.rows(), crop.height);
+            if format == ExportFormat::Tiff {
+                let rgb = saved.into_rgb16();
+                for (x, y, pixel) in rgb.enumerate_pixels() {
+                    let original = photo.linear[(crop.x + x, crop.y + y)].0.map(f64::from);
+                    let print = engine.pixel(original).map(|v| v.clamp(0.0, 1.0));
+                    assert_eq!(pixel.0, print.map(|v| (65535.0 * v).round() as u16));
+                    assert_eq!(
+                        &tile[(x, y)].0[..3],
+                        &pixel.0.map(|v| ((u32::from(v) + 128) / 257) as u8)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cropped_overview_and_strided_tile_do_not_sample_outside_the_crop() {
+        let mut photo = preview_photo();
+        let crop = CropRect {
+            x: 3,
+            y: 7,
+            width: 7,
+            height: 5,
+        };
+        let inside = Rgb([0.04, 0.18, 0.32]);
+        photo.linear = Rgb32FImage::from_fn(13, 14, |x, y| {
+            if (crop.x..crop.x + crop.width).contains(&x)
+                && (crop.y..crop.y + crop.height).contains(&y)
+            {
+                inside
+            } else {
+                Rgb([4.0, 3.0, 2.0])
+            }
+        });
+        let expected = inside
+            .0
+            .map(|v| (255.0 * encode_srgb(f64::from(v))).round() as u8);
+        let cancelled = AtomicBool::new(false);
+        for side in [3, 7] {
+            let overview = photo
+                .preview_cancellable(side, Some(crop), None, &cancelled)
+                .unwrap();
+            assert_eq!(
+                overview.dimensions(),
+                if side == 3 { (3, 2) } else { (7, 5) }
+            );
+            assert!(overview.pixels().all(|p| p.0[..3] == expected));
+        }
+        let tile = photo
+            .preview_region(
+                Some(crop),
+                PreviewRegion {
+                    x: -2,
+                    y: -2,
+                    width: 8,
+                    height: 6,
+                    stride: 3,
+                },
+                None,
+                &cancelled,
+            )
+            .unwrap();
+        assert!(tile.pixels().all(|p| p.0[..3] == expected));
+        let tile = photo
+            .preview_region(
+                Some(crop),
+                PreviewRegion {
+                    x: i64::MAX,
+                    y: i64::MAX,
+                    width: 2,
+                    height: 2,
+                    stride: 4,
+                },
+                None,
+                &cancelled,
+            )
+            .unwrap();
+        assert!(tile.pixels().all(|p| p.0[..3] == expected));
+    }
+
+    #[test]
+    fn cropped_density_cache_distinguishes_offsets_and_the_full_frame() {
+        let photo = preview_photo();
+        let engine = Engine::new(Settings::default()).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let first = Some(CropRect {
+            x: 1,
+            y: 1,
+            width: 15,
+            height: 11,
+        });
+        let second = first.map(|rect| CropRect { x: 18, ..rect });
+        let render = |crop| {
+            photo
+                .preview_cancellable(9, crop, Some(&engine), &cancelled)
+                .unwrap()
+        };
+        let first_render = render(first);
+        let first_densities = cached_negatives(&photo);
+        assert_eq!(render(first), first_render);
+        assert!(Arc::ptr_eq(&first_densities, &cached_negatives(&photo)));
+
+        let second_render = render(second);
+        assert_ne!(second_render, first_render);
+        assert!(!Arc::ptr_eq(&first_densities, &cached_negatives(&photo)));
+        let full = render(None);
+        assert_ne!(full, second_render);
+        assert_eq!(render(first), first_render);
+        assert_eq!(render(second), second_render);
+        assert_eq!(render(Some(photo.full_rect())), full);
+    }
+
+    #[test]
+    fn jpeg_size_limit_uses_crop_dimensions() {
+        let mut photo = preview_photo();
+        photo.linear = Rgb32FImage::from_pixel(65536, 1, Rgb([0.12, 0.26, 0.40]));
+        let engine = Engine::new(Settings::default()).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("wide.jpg");
+        assert_eq!(
+            photo.export(
+                &path,
+                &engine,
+                ExportFormat::Jpeg,
+                None,
+                false,
+                &ExportProgress::default()
+            ),
+            Err("JPEG 的宽和高不能超过 65535 像素".into()),
+        );
+        let crop = CropRect {
+            x: 65530,
+            y: 0,
+            width: 6,
+            height: 1,
+        };
+        let progress = ExportProgress::default();
+        photo
+            .export(
+                &path,
+                &engine,
+                ExportFormat::Jpeg,
+                Some(crop),
+                false,
+                &progress,
+            )
+            .unwrap();
+        let saved = image::open(path).unwrap();
+        assert_eq!((saved.width(), saved.height()), (6, 1));
+        assert_eq!(progress.rows(), 1);
     }
 
     #[test]
@@ -1081,7 +1406,7 @@ mod tests {
         let path = dir.path().join("print.tif");
         let progress = ExportProgress::default();
         photo
-            .export(&path, &engine, ExportFormat::Tiff, true, &progress)
+            .export(&path, &engine, ExportFormat::Tiff, None, true, &progress)
             .unwrap();
         assert_eq!(progress.rows(), 2);
         assert_eq!(image::open(&path).unwrap().color(), image::ColorType::Rgb16);
@@ -1106,6 +1431,7 @@ mod tests {
                 &jpeg,
                 &engine,
                 ExportFormat::Jpeg,
+                None,
                 true,
                 &ExportProgress::default(),
             )
@@ -1134,6 +1460,7 @@ mod tests {
                     &target,
                     &engine,
                     ExportFormat::Jpeg,
+                    None,
                     true,
                     &ExportProgress::default()
                 )
@@ -1142,7 +1469,7 @@ mod tests {
         let cancelled = ExportProgress::default();
         cancelled.cancel();
         assert_eq!(
-            photo.export(&target, &engine, ExportFormat::Tiff, true, &cancelled),
+            photo.export(&target, &engine, ExportFormat::Tiff, None, true, &cancelled),
             Err(CANCELLED.into())
         );
         assert!(
@@ -1151,6 +1478,7 @@ mod tests {
                     &target,
                     &engine,
                     ExportFormat::Tiff,
+                    None,
                     false,
                     &ExportProgress::default()
                 )

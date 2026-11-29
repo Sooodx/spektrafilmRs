@@ -1,9 +1,17 @@
-use super::{Darkroom, PREVIEW_MAX_SIDE, ViewMode, render_image};
-use crate::{engine::Engine, photo::PreviewRegion};
+use super::{
+    Darkroom, PREVIEW_MAX_SIDE, ViewMode,
+    crop::{CropDrag, CropHandle, hit_test},
+    layout::ACCENT,
+    render_image,
+};
+use crate::{
+    engine::Engine,
+    photo::{CropRect, PreviewRegion},
+};
 use gpui::{
-    App, Bounds, ContentMask, Context, Corners, DispatchPhase, MouseButton, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, RenderImage, ScrollDelta, ScrollWheelEvent, Window, canvas, point,
-    px, size,
+    App, BorderStyle, Bounds, ContentMask, Context, Corners, CursorStyle, DispatchPhase,
+    MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, ScrollDelta,
+    ScrollWheelEvent, Window, canvas, fill, outline, point, px, rgb, rgba, size,
 };
 use std::{
     collections::HashMap,
@@ -173,9 +181,33 @@ impl Geometry {
         tiles
     }
 
+    fn source_point(self, position: Point<Pixels>) -> [f64; 2] {
+        let device = self.viewport.device(position);
+        [0, 1].map(|axis| (device[axis] - self.origin[axis]) / self.scale)
+    }
+
+    fn device_point(self, source: [f64; 2]) -> [f64; 2] {
+        [0, 1].map(|axis| (self.origin[axis] + source[axis] * self.scale).round())
+    }
+
+    fn crop_bounds(self, rect: CropRect) -> ([f64; 2], [f64; 2]) {
+        let full_end = self.device_point(self.source.map(f64::from));
+        let end_limit = [0, 1].map(|axis| full_end[axis].max(self.origin[axis] + 1.0));
+        let start = self.device_point([rect.x, rect.y].map(f64::from));
+        let start = [0, 1].map(|axis| start[axis].min(end_limit[axis] - 1.0));
+        let end = self.device_point([rect.x + rect.width, rect.y + rect.height].map(f64::from));
+        (start, [0, 1].map(|axis| end[axis].max(start[axis] + 1.0)))
+    }
+
+    fn crop_hit(self, rect: CropRect, position: Point<Pixels>) -> Option<CropHandle> {
+        let (start, end) = self.crop_bounds(rect);
+        let radius = 11.0 * f64::from(self.viewport.dpi);
+        hit_test(start, end, self.viewport.device(position), radius)
+    }
+
     fn bounds(self, start: [f64; 2], end: [f64; 2]) -> Bounds<Pixels> {
-        let left = [0, 1].map(|axis| (self.origin[axis] + start[axis] * self.scale).round());
-        let right = [0, 1].map(|axis| (self.origin[axis] + end[axis] * self.scale).round());
+        let left = self.device_point(start);
+        let right = self.device_point(end);
         let extent = [0, 1].map(|axis| {
             let full_axis = start[axis] == 0.0 && end[axis] == f64::from(self.source[axis]);
             (right[axis] - left[axis]).max(if full_axis { 1.0 } else { 0.0 })
@@ -338,10 +370,10 @@ impl CanvasState {
 
 impl Darkroom {
     fn geometry(&self, viewport: Viewport) -> Option<Geometry> {
-        let photo = &self.photo.as_ref()?.photo;
+        let rect = self.active_rect()?;
         self.canvas
             .framing
-            .geometry(viewport, [photo.width(), photo.height()])
+            .geometry(viewport, [rect.width, rect.height])
     }
 
     fn current_geometry(&self) -> Option<Geometry> {
@@ -415,6 +447,10 @@ impl Darkroom {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.crop_editor.is_some() {
+            cx.stop_propagation();
+            return;
+        }
         let steps = match event.delta {
             ScrollDelta::Lines(delta) => f64::from(delta.y) / 3.0,
             ScrollDelta::Pixels(delta) => f64::from(delta.y) / 40.0,
@@ -430,13 +466,30 @@ impl Darkroom {
         }
     }
 
-    pub(super) fn begin_pan(
+    pub(super) fn canvas_mouse_down(
         &mut self,
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.current_geometry().is_some_and(Geometry::can_pan) {
+        let Some(frame) = self.current_geometry() else {
+            return;
+        };
+        if self.crop_editor.is_some() {
+            if !self.dialog_open
+                && let Some(editor) = &mut self.crop_editor
+                && let Some(handle) = frame.crop_hit(editor.draft, position)
+            {
+                editor.drag = Some(CropDrag::new(
+                    handle,
+                    editor.draft,
+                    frame.source_point(position),
+                ));
+                window.focus(&self.focus);
+                cx.stop_propagation();
+                cx.notify();
+            }
+        } else if frame.can_pan() {
             self.canvas.drag = Some(position);
             window.focus(&self.focus);
             cx.notify();
@@ -463,13 +516,77 @@ impl Darkroom {
         cx.stop_propagation();
     }
 
-    pub(super) fn canvas_cursor(&self) -> gpui::CursorStyle {
-        if self.canvas.drag.is_some() {
-            gpui::CursorStyle::ClosedHand
-        } else if self.current_geometry().is_some_and(Geometry::can_pan) {
-            gpui::CursorStyle::OpenHand
+    fn move_crop_pointer(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(frame) = self.current_geometry() else {
+            return;
+        };
+        let Some(editor) = &mut self.crop_editor else {
+            return;
+        };
+        if editor.drag.is_some() && event.dragging() {
+            if editor.drag_to(frame.source_point(event.position), frame.source) {
+                cx.notify();
+            }
+            cx.stop_propagation();
         } else {
-            gpui::CursorStyle::Arrow
+            let stopped = editor.stop_drag();
+            let hover = frame.crop_hit(editor.draft, event.position);
+            if stopped || editor.hovered != hover {
+                editor.hovered = hover;
+                cx.notify();
+            }
+        }
+    }
+
+    fn end_crop_drag(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) -> bool {
+        let Some(frame) = self.current_geometry() else {
+            return false;
+        };
+        let Some(editor) = &mut self.crop_editor else {
+            return false;
+        };
+        if editor.drag.is_none() {
+            return false;
+        }
+        editor.drag_to(frame.source_point(position), frame.source);
+        editor.stop_drag();
+        editor.hovered = frame.crop_hit(editor.draft, position);
+        cx.notify();
+        true
+    }
+
+    pub(super) fn stop_canvas_drag(&mut self) -> bool {
+        let stopped = self.canvas.stop_drag();
+        if let Some(editor) = &mut self.crop_editor {
+            let dragging = editor.stop_drag();
+            return editor.hovered.take().is_some() || dragging || stopped;
+        }
+        stopped
+    }
+
+    pub(super) fn canvas_cursor(&self) -> CursorStyle {
+        if let Some(editor) = &self.crop_editor {
+            let handle = editor.drag.map(|drag| drag.handle).or(editor.hovered);
+            return match handle {
+                Some(CropHandle::TopLeft | CropHandle::BottomRight) => {
+                    CursorStyle::ResizeUpLeftDownRight
+                }
+                Some(CropHandle::TopRight | CropHandle::BottomLeft) => {
+                    CursorStyle::ResizeUpRightDownLeft
+                }
+                Some(CropHandle::Top | CropHandle::Bottom) => CursorStyle::ResizeUpDown,
+                Some(CropHandle::Left | CropHandle::Right) => CursorStyle::ResizeLeftRight,
+                Some(CropHandle::Move) if editor.drag.is_some() => CursorStyle::ClosedHand,
+                Some(CropHandle::Move) => CursorStyle::OpenHand,
+                None => CursorStyle::Arrow,
+            };
+        }
+        if self.canvas.drag.is_some() {
+            CursorStyle::ClosedHand
+        } else if self.current_geometry().is_some_and(Geometry::can_pan) {
+            CursorStyle::OpenHand
+        } else {
+            CursorStyle::Arrow
         }
     }
 
@@ -512,7 +629,9 @@ impl Darkroom {
         });
         let photo = loaded.photo.clone();
         let settings = self.settings;
-        let region = tile.region([photo.width(), photo.height()]);
+        let crop = self.active_crop();
+        let rect = crop.unwrap_or_else(|| photo.full_rect());
+        let region = tile.region([rect.width, rect.height]);
         let job = cx.background_executor().spawn(async move {
             if cancelled.load(Ordering::Relaxed) {
                 return Ok(None);
@@ -524,7 +643,7 @@ impl Darkroom {
             };
             Ok::<_, String>(
                 photo
-                    .preview_region(region, engine.as_ref(), &cancelled)
+                    .preview_region(crop, region, engine.as_ref(), &cancelled)
                     .map(render_image),
             )
         });
@@ -590,20 +709,25 @@ impl Darkroom {
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture
                         && let Some(view) = moving_view.upgrade()
-                        && view.read(cx).canvas.drag.is_some()
                     {
-                        view.update(cx, |this, cx| this.pan_canvas(event, window, cx));
+                        if view.read(cx).crop_editor.is_some() {
+                            view.update(cx, |this, cx| this.move_crop_pointer(event, cx));
+                        } else if view.read(cx).canvas.drag.is_some() {
+                            view.update(cx, |this, cx| this.pan_canvas(event, window, cx));
+                        }
                     }
                 });
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
                     if phase == DispatchPhase::Capture
                         && event.button == MouseButton::Left
                         && let Some(view) = drawing_view.upgrade()
-                        && view.read(cx).canvas.drag.is_some()
                     {
                         view.update(cx, |this, cx| {
-                            this.canvas.stop_drag();
-                            cx.notify();
+                            if this.end_crop_drag(event.position, cx) {
+                                cx.stop_propagation();
+                            } else if this.canvas.stop_drag() {
+                                cx.notify();
+                            }
                         });
                     }
                 });
@@ -618,14 +742,21 @@ impl Darkroom {
         };
         let visible = self.visible_mode();
         // Use the same transform for the overview and both sets of detail tiles.
+        let original = if self.active_crop().is_some() {
+            self.cropped_original.as_ref()
+        } else {
+            Some(&loaded.original)
+        };
         let overview = match visible {
-            ViewMode::Original => &loaded.original,
-            ViewMode::Processed => self.processed.as_ref().unwrap_or(&loaded.original),
+            ViewMode::Original => original,
+            ViewMode::Processed => self.processed.as_ref().or(original),
         };
         let bounds = frame.bounds([0.0; 2], frame.source.map(f64::from));
         let clip = device_bounds(viewport.left, viewport.size, viewport.dpi);
         window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
-            let _ = window.paint_image(bounds, Corners::default(), overview.clone(), 0, false);
+            if let Some(overview) = overview {
+                let _ = window.paint_image(bounds, Corners::default(), overview.clone(), 0, false);
+            }
             let tiles = self.canvas.images(visible);
             for tile in frame.tiles() {
                 if let Some(image) = tiles.get(&tile) {
@@ -633,6 +764,56 @@ impl Darkroom {
                 }
             }
         });
+        if let Some(editor) = &self.crop_editor {
+            paint_crop(editor.draft, frame, window);
+        }
+    }
+}
+
+fn paint_crop(draft: CropRect, frame: Geometry, window: &mut Window) {
+    let (start, end) = frame.crop_bounds(draft);
+    let (image_start, image_end) =
+        frame.crop_bounds(CropRect::full(frame.source[0], frame.source[1]));
+    let [left, top] = start;
+    let [right, bottom] = end;
+    let image_left = image_start[0];
+    let image_right = image_end[0];
+    let dpi = frame.viewport.dpi;
+    let bounds = |start: [f64; 2], end: [f64; 2]| {
+        device_bounds(start, [0, 1].map(|axis| end[axis] - start[axis]), dpi)
+    };
+    let scrim = rgba(0x00000099);
+    for (min, max) in [
+        (image_start, [image_right, top]),
+        ([image_left, bottom], image_end),
+        ([image_left, top], [left, bottom]),
+        ([right, top], [image_right, bottom]),
+    ] {
+        if max[0] > min[0] && max[1] > min[1] {
+            window.paint_quad(fill(bounds(min, max), scrim));
+        }
+    }
+    let guide = rgba(0xf0f0e740);
+    if right - left >= 3.0 && bottom - top >= 3.0 {
+        for third in [1.0 / 3.0, 2.0 / 3.0] {
+            let x = (left + (right - left) * third).round();
+            let y = (top + (bottom - top) * third).round();
+            window.paint_quad(fill(bounds([x, top], [x + 1.0, bottom]), guide));
+            window.paint_quad(fill(bounds([left, y], [right, y + 1.0]), guide));
+        }
+    }
+    let accent = rgb(ACCENT);
+    window.paint_quad(outline(bounds(start, end), accent, BorderStyle::Solid));
+    let handle_radius = (3.5 * f64::from(dpi)).round();
+    for handle in CropHandle::CORNERS.into_iter().chain(CropHandle::EDGES) {
+        let point = handle.point(start, end).map(f64::round);
+        window.paint_quad(fill(
+            bounds(
+                point.map(|value| value - handle_radius),
+                point.map(|value| value + handle_radius),
+            ),
+            accent,
+        ));
     }
 }
 
