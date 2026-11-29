@@ -27,7 +27,7 @@ fn recipe_settings() -> Settings {
         print_exposure_compensation: false,
         yellow: f64::from_bits(1),
         magenta: -39.999_999_999_999_99,
-        spatial: SpatialSettings::default(),
+        ..Settings::default()
     }
 }
 
@@ -461,6 +461,20 @@ fn direct_scan_records_and_presets_preserve_materials_and_print_adjustments() {
             print_exposure_compensation: false,
             yellow: 8.0,
             magenta: -12.0,
+            preflash: PreflashSettings {
+                exposure: 0.02,
+                yellow: 12.0,
+                magenta: -8.0,
+            },
+            print_curve_morph: PrintCurveMorphSettings {
+                gamma_factor: 1.18,
+                gamma_factor_fast: 1.32,
+                gamma_factor_slow: 0.83,
+                gamma_factor_red: 0.91,
+                gamma_factor_green: 1.09,
+                gamma_factor_blue: 1.22,
+                developer_exhaustion: 0.45,
+            },
             ..recipe_settings()
         };
         let preset = EditPreset::from_parameters(record.parameters);
@@ -471,6 +485,11 @@ fn direct_scan_records_and_presets_preserve_materials_and_print_adjustments() {
             assert_eq!(stored["settings"]["film"], id);
             assert_eq!(stored["settings"]["paper"], "kodak-2383");
             assert_eq!(stored["settings"]["output_path"], "direct-scan");
+            assert_eq!(stored["settings"]["preflash"]["exposure"], 0.02);
+            assert_eq!(
+                stored["settings"]["print_curve_morph"]["developer_exhaustion"],
+                0.45
+            );
         }
         assert_eq!(
             EditRecord::read(&record_path).unwrap().parameters,
@@ -558,6 +577,186 @@ fn v1_recipes_default_to_print_and_reject_unknown_output_paths() {
     }
     assert!(EditRecord::read(&record_path).is_err());
     assert!(EditPreset::read(&preset_path).is_err());
+}
+
+#[test]
+fn v1_print_effects_are_optional_and_reject_unknown_fields() {
+    let directory = tempdir().unwrap();
+    let record_path = directory.path().join(RECORD_NAME);
+    let preset_path = directory.path().join(PRESET_NAME);
+    let mut record = record(directory.path().join("source.tif"));
+    for (preflash, morph) in [
+        (
+            PreflashSettings::default(),
+            PrintCurveMorphSettings::default(),
+        ),
+        (
+            PreflashSettings {
+                magenta: 12.5,
+                ..Default::default()
+            },
+            PrintCurveMorphSettings::default(),
+        ),
+        (
+            PreflashSettings::default(),
+            PrintCurveMorphSettings {
+                gamma_factor_blue: 1.75,
+                ..Default::default()
+            },
+        ),
+    ] {
+        record.parameters.settings.preflash = preflash;
+        record.parameters.settings.print_curve_morph = morph;
+        let preset = EditPreset::from_parameters(record.parameters);
+        record.write(&record_path, true).unwrap();
+        preset.write(&preset_path, None, true).unwrap();
+        for path in [&record_path, &preset_path] {
+            let stored: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            let settings = &stored["settings"];
+            assert_eq!(stored["version"], 1);
+            assert_eq!(settings.get("preflash").is_none(), preflash.is_default());
+            assert_eq!(
+                settings.get("print_curve_morph").is_none(),
+                morph.is_default()
+            );
+        }
+        assert_eq!(
+            EditRecord::read(&record_path).unwrap().parameters,
+            record.parameters
+        );
+        assert_eq!(EditPreset::read(&preset_path).unwrap(), preset);
+    }
+
+    for (group, partial) in [
+        ("preflash", json!({"magenta": 12.5})),
+        ("print_curve_morph", json!({"gamma_factor_blue": 1.75})),
+    ] {
+        for path in [&record_path, &preset_path] {
+            let mut stored: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            stored["settings"][group] = partial.clone();
+            fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
+        }
+    }
+    let expected = Settings {
+        preflash: PreflashSettings {
+            magenta: 12.5,
+            ..Default::default()
+        },
+        ..record.parameters.settings
+    };
+    assert_eq!(
+        EditRecord::read(&record_path).unwrap().parameters.settings,
+        expected
+    );
+    assert_eq!(EditPreset::read(&preset_path).unwrap().settings, expected);
+
+    let originals = [&record_path, &preset_path]
+        .map(|path| serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap());
+    for group in ["preflash", "print_curve_morph"] {
+        for (path, mut stored) in [&record_path, &preset_path]
+            .into_iter()
+            .zip(originals.clone())
+        {
+            stored["settings"][group]["typo"] = json!(1.0);
+            fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
+        }
+        assert!(EditRecord::read(&record_path).is_err());
+        assert!(EditPreset::read(&preset_path).is_err());
+    }
+}
+
+#[test]
+fn print_effect_bounds_are_shared_by_engine_records_and_presets() {
+    use crate::engine::Engine;
+
+    type Field = (&'static str, fn(&mut Settings) -> &mut f64);
+
+    let directory = tempdir().unwrap();
+    let record_path = directory.path().join(RECORD_NAME);
+    let preset_path = directory.path().join(PRESET_NAME);
+    let mut record = record(directory.path().join("source.tif"));
+    let preflash: [Field; 3] = [
+        ("exposure", |s| &mut s.preflash.exposure),
+        ("yellow", |s| &mut s.preflash.yellow),
+        ("magenta", |s| &mut s.preflash.magenta),
+    ];
+    let morph: [Field; 7] = [
+        ("gamma_factor", |s| &mut s.print_curve_morph.gamma_factor),
+        ("gamma_factor_fast", |s| {
+            &mut s.print_curve_morph.gamma_factor_fast
+        }),
+        ("gamma_factor_slow", |s| {
+            &mut s.print_curve_morph.gamma_factor_slow
+        }),
+        ("gamma_factor_red", |s| {
+            &mut s.print_curve_morph.gamma_factor_red
+        }),
+        ("gamma_factor_green", |s| {
+            &mut s.print_curve_morph.gamma_factor_green
+        }),
+        ("gamma_factor_blue", |s| {
+            &mut s.print_curve_morph.gamma_factor_blue
+        }),
+        ("developer_exhaustion", |s| {
+            &mut s.print_curve_morph.developer_exhaustion
+        }),
+    ];
+    for (group, fields) in [
+        ("preflash", preflash.as_slice()),
+        ("print_curve_morph", morph.as_slice()),
+    ] {
+        for &(name, field) in fields {
+            let (min, max) = match name {
+                "exposure" | "developer_exhaustion" => (0.0, 1.0),
+                "yellow" | "magenta" => (-50.0, 50.0),
+                _ => (0.5, 2.0),
+            };
+            for value in [min, max] {
+                let mut settings = recipe_settings();
+                *field(&mut settings) = value;
+                assert!(Engine::new(settings).is_ok(), "{name}: {value}");
+                record.parameters.settings = settings;
+                record.write(&record_path, true).unwrap();
+                EditPreset::from_parameters(record.parameters)
+                    .write(&preset_path, None, true)
+                    .unwrap();
+            }
+
+            for value in [min - 0.01, max + 0.01] {
+                for path in [&record_path, &preset_path] {
+                    let mut stored: Value =
+                        serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                    stored["settings"]["output_path"] = json!("direct-scan");
+                    stored["settings"][group] = json!({(name): value});
+                    fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
+                }
+                assert!(EditRecord::read(&record_path).is_err(), "{name}: {value}");
+                assert!(EditPreset::read(&preset_path).is_err(), "{name}: {value}");
+            }
+
+            for value in [
+                min - 0.01,
+                max + 0.01,
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            ] {
+                let mut settings = recipe_settings();
+                *field(&mut settings) = value;
+                let error = Engine::new(settings).err().expect("invalid print setting");
+                settings.output_path = OutputPath::DirectScan;
+                record.parameters.settings = settings;
+                assert_eq!(
+                    record.write(&record_path, true),
+                    Err(format!("编辑记录的{error}"))
+                );
+                assert_eq!(
+                    EditPreset::from_parameters(record.parameters).write(&preset_path, None, true),
+                    Err(format!("预设的{error}"))
+                );
+            }
+        }
+    }
 }
 
 #[test]

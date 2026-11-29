@@ -5,8 +5,9 @@ use std::{
 
 use super::{
     Channels, Engine, FILM_CALIBRATIONS, FILM_INFOS, FilmKind, OUTPUT_CALIBRATIONS,
-    OutputColorSpace, OutputPath, OutputStage, PAPER_CALIBRATIONS, PAPER_INFOS, Printer, Settings,
-    SpatialOrigin, SpatialSettings, encode_scan, encode_srgb,
+    OutputColorSpace, OutputPath, OutputStage, PAPER_CALIBRATIONS, PAPER_INFOS, PreflashSettings,
+    PrintCurveMorphSettings, Printer, Settings, SpatialOrigin, SpatialSettings, encode_scan,
+    encode_srgb,
     gamut::{ScanGamut, historical_baseline},
     inhibitor, interpolate, log_exposure, matrix_vector, scan_xyz,
 };
@@ -350,7 +351,7 @@ fn reference_errors(
                 print_exposure_compensation,
                 yellow: number(yellow),
                 magenta: number(magenta),
-                spatial: super::SpatialSettings::default(),
+                ..Settings::default()
             };
             active = Some((settings_key, Engine::new(settings).unwrap()));
         }
@@ -401,6 +402,134 @@ fn reference_stage(engine: &Engine, input: Channels, stage: &str) -> Channels {
             printer.paper_density(printer.print_log_exposure(negative))
         }
         _ => panic!("Unknown reference stage: {stage}"),
+    }
+}
+
+#[test]
+fn advanced_printing_matches_pinned_python() {
+    let mut active = None;
+    let mut counts = BTreeMap::new();
+    let mut max_error = 0.0_f64;
+    let mut worst = "";
+    for row in include_str!("reference_print_advanced.csv").lines().skip(1) {
+        let columns: Vec<_> = row.split(',').collect();
+        let [
+            case,
+            film,
+            paper,
+            camera_ev,
+            print_ev,
+            yellow,
+            magenta,
+            compensated,
+            preflash_exposure,
+            preflash_yellow,
+            preflash_magenta,
+            gamma,
+            fast,
+            slow,
+            red,
+            green,
+            blue,
+            exhaustion,
+            stage,
+            r,
+            g,
+            b,
+            a0,
+            a1,
+            a2,
+        ] = columns.as_slice()
+        else {
+            panic!("Invalid advanced print reference row: {row}");
+        };
+        let number = |value: &str| value.parse::<f64>().unwrap();
+        if active.as_ref().is_none_or(|(previous, _)| previous != case) {
+            let engine = Engine::new(Settings {
+                film: film.parse().unwrap(),
+                paper: paper.parse().unwrap(),
+                camera_ev: number(camera_ev),
+                print_ev: number(print_ev),
+                yellow: number(yellow),
+                magenta: number(magenta),
+                print_exposure_compensation: compensated.parse().unwrap(),
+                preflash: PreflashSettings {
+                    exposure: number(preflash_exposure),
+                    yellow: number(preflash_yellow),
+                    magenta: number(preflash_magenta),
+                },
+                print_curve_morph: PrintCurveMorphSettings {
+                    gamma_factor: number(gamma),
+                    gamma_factor_fast: number(fast),
+                    gamma_factor_slow: number(slow),
+                    gamma_factor_red: number(red),
+                    gamma_factor_green: number(green),
+                    gamma_factor_blue: number(blue),
+                    developer_exhaustion: number(exhaustion),
+                },
+                ..Settings::default()
+            })
+            .unwrap();
+            active = Some((*case, engine));
+        }
+        let engine = &active.as_ref().unwrap().1;
+        let actual = reference_stage(engine, [*r, *g, *b].map(number), stage);
+        let expected = [*a0, *a1, *a2].map(number);
+        for (actual, expected) in actual.into_iter().zip(expected) {
+            assert!(actual.is_finite() && expected.is_finite(), "{row}");
+            let error = (actual - expected).abs();
+            if error > max_error {
+                max_error = error;
+                worst = row;
+            }
+        }
+        *counts.entry((*case, *stage)).or_insert(0) += 1;
+    }
+    assert_eq!(counts.len(), 8 * 4);
+    assert!(counts.values().all(|&count| count == 12));
+    eprintln!("Advanced print Python reference maximum absolute error: {max_error:e}");
+    assert!(max_error <= 1e-7, "{max_error:e}: {worst}");
+}
+
+#[test]
+fn inactive_preflash_and_default_morph_preserve_print_stages_bit_for_bit() {
+    use super::{EXPOSURE_FLOOR, integrate};
+
+    for film in 0..FILM_INFOS.len() {
+        for paper in 0..PAPER_INFOS.len() {
+            let engine = Engine::new(Settings {
+                film,
+                paper,
+                print_ev: 0.5,
+                yellow: 12.5,
+                magenta: -21.0,
+                preflash: PreflashSettings {
+                    exposure: 0.0,
+                    yellow: 50.0,
+                    magenta: -50.0,
+                },
+                ..Settings::default()
+            })
+            .unwrap();
+            let printer = printer(&engine);
+            assert_eq!(printer.raw_preflash.map(f64::to_bits), [0; 3]);
+            assert!(std::ptr::eq(
+                printer.paper_curve.as_ref(),
+                printer.paper.curve.as_slice()
+            ));
+            for negative in [[-0.05; 3], [0.0; 3], [0.45, 0.20, 0.11], [1.0; 3]] {
+                let previous_log = integrate(&printer.enlarger, negative).map(|raw| {
+                    let normalized = (raw * printer.print_normalization).max(0.0) + EXPOSURE_FLOOR;
+                    log_exposure(normalized * printer.print_scale)
+                });
+                let actual_log = printer.print_log_exposure(negative);
+                assert_eq!(actual_log.map(f64::to_bits), previous_log.map(f64::to_bits));
+                assert_eq!(
+                    printer.paper_density(actual_log).map(f64::to_bits),
+                    interpolate(printer.paper.curve, previous_log).map(f64::to_bits)
+                );
+            }
+        }
     }
 }
 
@@ -818,6 +947,16 @@ fn direct_scan_validates_only_film_and_camera_settings() {
         print_exposure_compensation: false,
         yellow: f64::INFINITY,
         magenta: f64::NEG_INFINITY,
+        preflash: PreflashSettings {
+            exposure: f64::NAN,
+            yellow: 51.0,
+            magenta: -51.0,
+        },
+        print_curve_morph: PrintCurveMorphSettings {
+            gamma_factor: f64::INFINITY,
+            developer_exhaustion: -0.01,
+            ..PrintCurveMorphSettings::default()
+        },
         ..scan
     };
     let input = [0.45, 0.20, 0.11];

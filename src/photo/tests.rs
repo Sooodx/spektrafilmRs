@@ -1,5 +1,7 @@
 use super::*;
-use crate::engine::{OutputPath, Settings, SpatialSettings};
+use crate::engine::{
+    OutputPath, PreflashSettings, PrintCurveMorphSettings, Settings, SpatialSettings,
+};
 use image::{
     ExtendedColorType,
     codecs::{png::PngEncoder, tiff::TiffEncoder},
@@ -476,6 +478,22 @@ fn whole_preview_reuses_exact_densities_for_each_print_adjustment() {
         },
         Settings {
             print_exposure_compensation: false,
+            ..base
+        },
+        Settings {
+            preflash: PreflashSettings {
+                exposure: 0.02,
+                yellow: 12.0,
+                magenta: -8.0,
+            },
+            ..base
+        },
+        Settings {
+            print_curve_morph: PrintCurveMorphSettings {
+                gamma_factor: 1.18,
+                developer_exhaustion: 0.45,
+                ..Default::default()
+            },
             ..base
         },
     ] {

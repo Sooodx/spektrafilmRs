@@ -3,6 +3,7 @@
 mod calibration;
 mod gamut;
 mod grain;
+mod morph;
 mod rng;
 mod spatial;
 #[cfg(test)]
@@ -10,6 +11,7 @@ mod tests;
 
 use rayon::prelude::*;
 use std::array;
+use std::borrow::Cow;
 use std::f64::consts::LN_10;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -457,6 +459,64 @@ impl SpatialSettings {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PreflashSettings {
+    pub exposure: f64,
+    pub yellow: f64,
+    pub magenta: f64,
+}
+
+impl Default for PreflashSettings {
+    fn default() -> Self {
+        Self {
+            exposure: 0.0,
+            yellow: 0.0,
+            magenta: 0.0,
+        }
+    }
+}
+
+impl PreflashSettings {
+    pub fn is_default(self) -> bool {
+        self == Self::default()
+    }
+
+    pub fn is_active(self) -> bool {
+        self.exposure > 0.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PrintCurveMorphSettings {
+    pub gamma_factor: f64,
+    pub gamma_factor_fast: f64,
+    pub gamma_factor_slow: f64,
+    pub gamma_factor_red: f64,
+    pub gamma_factor_green: f64,
+    pub gamma_factor_blue: f64,
+    pub developer_exhaustion: f64,
+}
+
+impl Default for PrintCurveMorphSettings {
+    fn default() -> Self {
+        Self {
+            gamma_factor: 1.0,
+            gamma_factor_fast: 1.0,
+            gamma_factor_slow: 1.0,
+            gamma_factor_red: 1.0,
+            gamma_factor_green: 1.0,
+            gamma_factor_blue: 1.0,
+            developer_exhaustion: 0.0,
+        }
+    }
+}
+
+impl PrintCurveMorphSettings {
+    pub fn is_default(self) -> bool {
+        self == Self::default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     pub film: usize,
     pub paper: usize,
@@ -469,6 +529,8 @@ pub struct Settings {
     pub yellow: f64,
     /// Magenta filter shift from the selected pair's neutral point, in Kodak CC.
     pub magenta: f64,
+    pub preflash: PreflashSettings,
+    pub print_curve_morph: PrintCurveMorphSettings,
     pub spatial: SpatialSettings,
 }
 
@@ -483,12 +545,36 @@ impl Default for Settings {
             print_exposure_compensation: true,
             yellow: 0.0,
             magenta: 0.0,
+            preflash: Default::default(),
+            print_curve_morph: Default::default(),
             spatial: SpatialSettings::default(),
         }
     }
 }
 
 impl Settings {
+    pub(crate) fn validate_print_effects(self) -> Result<(), String> {
+        let preflash = self.preflash;
+        let morph = self.print_curve_morph;
+        for (name, value, min, max) in [
+            ("预闪曝光", preflash.exposure, 0.0, 1.0),
+            ("预闪黄色滤色", preflash.yellow, -50.0, 50.0),
+            ("预闪品红滤色", preflash.magenta, -50.0, 50.0),
+            ("印相整体伽马", morph.gamma_factor, 0.5, 2.0),
+            ("印相快层伽马", morph.gamma_factor_fast, 0.5, 2.0),
+            ("印相慢层伽马", morph.gamma_factor_slow, 0.5, 2.0),
+            ("印相红色伽马", morph.gamma_factor_red, 0.5, 2.0),
+            ("印相绿色伽马", morph.gamma_factor_green, 0.5, 2.0),
+            ("印相蓝色伽马", morph.gamma_factor_blue, 0.5, 2.0),
+            ("印相显影剂耗竭", morph.developer_exhaustion, 0.0, 1.0),
+        ] {
+            if !(min..=max).contains(&value) {
+                return Err(format!("{name}必须在 {min}–{max} 范围内"));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn select_film(&mut self, index: usize) {
         let old_kind = FILM_INFOS[self.film].kind;
         let new_kind = FILM_INFOS[index].kind;
@@ -579,6 +665,7 @@ struct FilmCalibration {
     curve: &'static Curve,
     density_curves_layers: &'static [u8; LAYER_CURVE_BYTES],
     dyes: &'static [(usize, [f64; 4])],
+    base_density: &'static [(usize, f64)],
     couplers: Matrix,
     halation_first_sigma_um: Channels,
     halation_strength: Channels,
@@ -591,8 +678,15 @@ struct PaperCalibration {
     illuminant_xyz: Channels,
     viewing_illuminant: ViewingIlluminant,
     curve: &'static Curve,
+    curve_model: PaperCurveModel,
     sensitivity: &'static [Channels; 81],
     scan_bands: &'static [([f64; 4], Channels)],
+}
+
+struct PaperCurveModel {
+    centers: Matrix,
+    amplitudes: Matrix,
+    sigmas: Matrix,
 }
 
 struct SpectralBand {
@@ -670,9 +764,11 @@ enum OutputStage {
 
 struct Printer {
     paper: &'static PaperCalibration,
+    paper_curve: Cow<'static, [[f64; 4]]>,
     print_scale: f64,
     print_normalization: f64,
     enlarger: Vec<SpectralBand>,
+    raw_preflash: Channels,
 }
 
 impl Engine {
@@ -1271,6 +1367,7 @@ impl PaperCalibration {
 
 impl Printer {
     fn new(settings: Settings, film: &FilmCalibration, camera_scale: f64) -> Result<Self, String> {
+        settings.validate_print_effects()?;
         let paper = PAPER_CALIBRATIONS
             .get(settings.paper)
             .ok_or_else(|| format!("Unknown paper index {}", settings.paper))?;
@@ -1281,9 +1378,8 @@ impl Printer {
         if !settings.magenta.is_finite() || !settings.yellow.is_finite() {
             return Err("Enlarger filter shifts must be finite".into());
         }
-        let [cyan, magenta, yellow] = NEUTRAL_FILTERS[settings.film][settings.paper];
-        let filter_transmission = [cyan, magenta + settings.magenta, yellow + settings.yellow]
-            .map(|cc| (-cc * LN_10 / 100.0).exp());
+        let neutral = NEUTRAL_FILTERS[settings.film][settings.paper];
+        let filter_transmission = filter_transmission(neutral, settings.magenta, settings.yellow);
         if !filter_transmission
             .into_iter()
             .all(|value| value.is_finite())
@@ -1294,12 +1390,8 @@ impl Printer {
             .dyes
             .iter()
             .map(|&(index, dyes)| {
-                let [lamp, cyan, magenta, yellow] = ENLARGER[index];
-                let filter = [cyan, magenta, yellow];
-                let transmission = (0..3)
-                    .map(|c| 1.0 - (1.0 - filter[c]) * (1.0 - filter_transmission[c]))
-                    .product::<f64>();
-                SpectralBand::new(dyes, paper.sensitivity[index], lamp * transmission)
+                let light = filtered_enlarger_light(index, filter_transmission);
+                SpectralBand::new(dyes, paper.sensitivity[index], light)
             })
             .collect::<Vec<_>>();
 
@@ -1322,24 +1414,66 @@ impl Printer {
             return Err("Enlarger exposure is outside the supported range".into());
         }
 
+        let paper_curve = if settings.print_curve_morph.is_default() {
+            Cow::Borrowed(paper.curve.as_slice())
+        } else {
+            Cow::Owned(morph::paper_curve(paper, settings.print_curve_morph))
+        };
         Ok(Self {
             paper,
+            paper_curve,
             print_scale,
             print_normalization,
             enlarger,
+            raw_preflash: raw_preflash(settings.preflash, film, paper, neutral),
         })
     }
 
     fn print_log_exposure(&self, negative: Channels) -> Channels {
-        integrate(&self.enlarger, negative).map(|raw| {
-            let normalized = (raw * self.print_normalization).max(0.0) + EXPOSURE_FLOOR;
+        let raw = integrate(&self.enlarger, negative);
+        array::from_fn(|c| {
+            let preflashed = raw[c] * self.print_normalization + self.raw_preflash[c];
+            let normalized = preflashed.max(0.0) + EXPOSURE_FLOOR;
             log_exposure(normalized * self.print_scale)
         })
     }
 
     fn paper_density(&self, print_log: Channels) -> Channels {
-        interpolate(self.paper.curve, print_log)
+        interpolate(&self.paper_curve, print_log)
     }
+}
+
+fn filter_transmission([cyan, magenta, yellow]: Channels, m_shift: f64, y_shift: f64) -> Channels {
+    [cyan, magenta + m_shift, yellow + y_shift].map(|cc| (-cc * LN_10 / 100.0).exp())
+}
+
+fn filtered_enlarger_light(index: usize, filter_transmission: Channels) -> f64 {
+    let [lamp, cyan, magenta, yellow] = ENLARGER[index];
+    let filter = [cyan, magenta, yellow];
+    let transmission = (0..3)
+        .map(|c| 1.0 - (1.0 - filter[c]) * (1.0 - filter_transmission[c]))
+        .product::<f64>();
+    lamp * transmission
+}
+
+fn raw_preflash(
+    settings: PreflashSettings,
+    film: &FilmCalibration,
+    paper: &PaperCalibration,
+    neutral: Channels,
+) -> Channels {
+    let mut raw = [0.0; 3];
+    if settings.is_active() {
+        let transmission = filter_transmission(neutral, settings.magenta, settings.yellow);
+        for &(band, base_density) in film.base_density {
+            let light = 10.0_f64.powf(-base_density) * filtered_enlarger_light(band, transmission);
+            for (total, sensitivity) in raw.iter_mut().zip(paper.sensitivity[band]) {
+                *total += light * sensitivity;
+            }
+        }
+        raw = raw.map(|value| value * settings.exposure);
+    }
+    raw
 }
 
 fn build_scanner(bands: &[([f64; 4], Channels)]) -> Vec<SpectralBand> {
@@ -1457,7 +1591,7 @@ fn inhibitor(couplers: &Matrix, density: Channels, receiver: usize) -> f64 {
         + density[2] * couplers[2][receiver]
 }
 
-fn interpolate(curve: &Curve, exposure: Channels) -> Channels {
+fn interpolate(curve: &[[f64; 4]], exposure: Channels) -> Channels {
     array::from_fn(|c| interpolate_at(curve, exposure[c], 0, c + 1))
 }
 

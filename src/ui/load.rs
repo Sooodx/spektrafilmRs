@@ -13,17 +13,17 @@ use std::{
 
 const WHITE_BALANCE_DELAY: Duration = Duration::from_millis(100);
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum LoadInput {
     File(InputEncoding),
     WhiteBalance(RawWhiteBalance),
     InputEncoding(InputEncoding),
     EditRecord,
-    RelocatedSource(EditParameters),
+    RelocatedSource(Box<EditParameters>),
 }
 
 impl LoadInput {
-    pub(super) fn is_photo_edit(self) -> bool {
+    pub(super) fn is_photo_edit(&self) -> bool {
         matches!(self, Self::WhiteBalance(_) | Self::InputEncoding(_))
     }
 }
@@ -38,9 +38,9 @@ pub(super) struct LoadRequest {
 
 impl LoadRequest {
     pub(super) fn selectable_encoding(&self) -> Option<InputEncoding> {
-        match self.input {
-            LoadInput::File(encoding) if !is_raw_path(&self.path) => Some(encoding),
-            LoadInput::InputEncoding(encoding) => Some(encoding),
+        match &self.input {
+            LoadInput::File(encoding) if !is_raw_path(&self.path) => Some(*encoding),
+            LoadInput::InputEncoding(encoding) => Some(*encoding),
             _ => None,
         }
     }
@@ -95,7 +95,7 @@ impl LoadRequest {
             }
             LoadInput::RelocatedSource(parameters) => {
                 let (photo, parameters) =
-                    open_record_source(&path, parameters).map_err(|error| {
+                    open_record_source(&path, *parameters).map_err(|error| {
                         format!("无法重新定位原片「{}」：{error}", file_name(&path))
                     })?;
                 (photo, path, parameters.input, Some(parameters))
@@ -189,7 +189,7 @@ impl LoadQueue {
     }
 
     pub(super) fn relocate(&mut self, path: PathBuf, parameters: EditParameters, now: Instant) {
-        self.replace(path, LoadInput::RelocatedSource(parameters), now);
+        self.replace(path, LoadInput::RelocatedSource(Box::new(parameters)), now);
     }
 
     pub(super) fn accepts_photo_edit(&self) -> bool {
@@ -198,8 +198,8 @@ impl LoadQueue {
     }
 
     pub(super) fn white_balance(&self, applied: RawWhiteBalance) -> RawWhiteBalance {
-        match self.pending().map(|request| request.input) {
-            Some(LoadInput::WhiteBalance(balance)) => balance,
+        match self.pending().map(|request| &request.input) {
+            Some(LoadInput::WhiteBalance(balance)) => *balance,
             _ => applied,
         }
     }
@@ -227,8 +227,8 @@ impl LoadQueue {
     }
 
     pub(super) fn input_encoding(&self, applied: InputEncoding) -> InputEncoding {
-        match self.pending().map(|request| request.input) {
-            Some(LoadInput::InputEncoding(encoding)) => encoding,
+        match self.pending().map(|request| &request.input) {
+            Some(LoadInput::InputEncoding(encoding)) => *encoding,
             _ => applied,
         }
     }
@@ -376,7 +376,10 @@ mod tests {
             .unwrap();
             for (input, path) in [
                 (LoadInput::EditRecord, path.clone()),
-                (LoadInput::RelocatedSource(parameters), source.clone()),
+                (
+                    LoadInput::RelocatedSource(Box::new(parameters)),
+                    source.clone(),
+                ),
             ] {
                 let result = LoadRequest {
                     revision: 1,

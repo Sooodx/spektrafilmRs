@@ -1,7 +1,10 @@
 //! Versioned recipes for reapplying darkroom adjustments to a source photo.
 
 use crate::{
-    engine::{FILM_INFOS, OutputPath, PAPER_INFOS, Settings, SpatialSettings},
+    engine::{
+        FILM_INFOS, OutputPath, PAPER_INFOS, PreflashSettings, PrintCurveMorphSettings, Settings,
+        SpatialSettings,
+    },
     photo::{CropRect, InputEncoding, RawWhiteBalance, Rotation},
 };
 use serde::{Deserialize, Serialize};
@@ -313,6 +316,9 @@ fn validate_adjustments(
         ));
     }
     settings
+        .validate_print_effects()
+        .map_err(|error| format!("{label}的{error}"))?;
+    settings
         .spatial
         .validate()
         .map_err(|error| format!("{label}的{error}"))?;
@@ -446,7 +452,91 @@ struct StoredSettings {
     yellow_cc: f64,
     magenta_cc: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    preflash: Option<StoredPreflashSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    print_curve_morph: Option<StoredPrintCurveMorphSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     spatial: Option<StoredSpatialSettings>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct StoredPreflashSettings {
+    exposure: f64,
+    yellow: f64,
+    magenta: f64,
+}
+
+impl Default for StoredPreflashSettings {
+    fn default() -> Self {
+        PreflashSettings::default().into()
+    }
+}
+
+impl From<PreflashSettings> for StoredPreflashSettings {
+    fn from(settings: PreflashSettings) -> Self {
+        Self {
+            exposure: settings.exposure,
+            yellow: settings.yellow,
+            magenta: settings.magenta,
+        }
+    }
+}
+
+impl From<StoredPreflashSettings> for PreflashSettings {
+    fn from(settings: StoredPreflashSettings) -> Self {
+        Self {
+            exposure: settings.exposure,
+            yellow: settings.yellow,
+            magenta: settings.magenta,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct StoredPrintCurveMorphSettings {
+    gamma_factor: f64,
+    gamma_factor_fast: f64,
+    gamma_factor_slow: f64,
+    gamma_factor_red: f64,
+    gamma_factor_green: f64,
+    gamma_factor_blue: f64,
+    developer_exhaustion: f64,
+}
+
+impl Default for StoredPrintCurveMorphSettings {
+    fn default() -> Self {
+        PrintCurveMorphSettings::default().into()
+    }
+}
+
+impl From<PrintCurveMorphSettings> for StoredPrintCurveMorphSettings {
+    fn from(settings: PrintCurveMorphSettings) -> Self {
+        Self {
+            gamma_factor: settings.gamma_factor,
+            gamma_factor_fast: settings.gamma_factor_fast,
+            gamma_factor_slow: settings.gamma_factor_slow,
+            gamma_factor_red: settings.gamma_factor_red,
+            gamma_factor_green: settings.gamma_factor_green,
+            gamma_factor_blue: settings.gamma_factor_blue,
+            developer_exhaustion: settings.developer_exhaustion,
+        }
+    }
+}
+
+impl From<StoredPrintCurveMorphSettings> for PrintCurveMorphSettings {
+    fn from(settings: StoredPrintCurveMorphSettings) -> Self {
+        Self {
+            gamma_factor: settings.gamma_factor,
+            gamma_factor_fast: settings.gamma_factor_fast,
+            gamma_factor_slow: settings.gamma_factor_slow,
+            gamma_factor_red: settings.gamma_factor_red,
+            gamma_factor_green: settings.gamma_factor_green,
+            gamma_factor_blue: settings.gamma_factor_blue,
+            developer_exhaustion: settings.developer_exhaustion,
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -554,6 +644,9 @@ impl StoredSettings {
             print_exposure_compensation: settings.print_exposure_compensation,
             yellow_cc: settings.yellow,
             magenta_cc: settings.magenta,
+            preflash: (!settings.preflash.is_default()).then(|| settings.preflash.into()),
+            print_curve_morph: (!settings.print_curve_morph.is_default())
+                .then(|| settings.print_curve_morph.into()),
             spatial: (!settings.spatial.is_default()).then(|| settings.spatial.into()),
         })
     }
@@ -577,6 +670,8 @@ impl StoredSettings {
             print_exposure_compensation: self.print_exposure_compensation,
             yellow: self.yellow_cc,
             magenta: self.magenta_cc,
+            preflash: self.preflash.map(Into::into).unwrap_or_default(),
+            print_curve_morph: self.print_curve_morph.map(Into::into).unwrap_or_default(),
             spatial: self.spatial.map(Into::into).unwrap_or_default(),
         })
     }

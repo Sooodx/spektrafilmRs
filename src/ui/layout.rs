@@ -1,8 +1,10 @@
 mod materials;
+mod print_advanced;
 mod slider;
 mod spatial;
 
 pub(super) use materials::{FilmCategory, PaperCategory, sync_film_category, sync_paper_category};
+pub(super) use print_advanced::print_advanced_controls_disabled_transition;
 pub(super) use spatial::{next_effect_seed, spatial_controls_disabled_transition};
 
 use super::{
@@ -27,6 +29,7 @@ use gpui::{
     prelude::*, px, rgb,
 };
 use materials::{film_indices, paper_indices};
+use print_advanced::{print_advanced_status_summary, print_rgb_gamma_status};
 use slider::Adjustment;
 use spatial::{
     FilmFormatPreset, custom_film_format_label, film_halation_prior_note, format_effect_seed,
@@ -925,6 +928,7 @@ impl Darkroom {
                 )
             })
             .collect();
+        let print_advanced = self.print_advanced_controls(scroll, window, cx);
         let spatial = self.spatial_controls(active_film, scroll, window, cx);
 
         div()
@@ -989,6 +993,8 @@ impl Darkroom {
                     .child(yellow)
                     .child(magenta),
             )
+            .child(rule())
+            .child(print_advanced)
             .child(rule())
             .child(spatial)
             .child(rule())
@@ -1109,6 +1115,199 @@ impl Darkroom {
             PresetState::Applied { name, .. } => name.clone(),
             PresetState::Idle | PresetState::Failed(_) => "导入 / 保存".into(),
         }
+    }
+
+    fn print_advanced_controls(
+        &self,
+        scroll: &ScrollHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let preflash = self.settings.preflash;
+        let morph = self.settings.print_curve_morph;
+        let output_path = self.settings.output_path;
+        let summary = print_advanced_status_summary(preflash, morph, output_path);
+        let header = collapsible_group(
+            "toggle-print-advanced-group",
+            "印相进阶",
+            self.print_advanced_expanded,
+            summary,
+            cx.listener(|this, _, window, cx| this.toggle_print_advanced_expanded(window, cx)),
+        );
+        if !self.print_advanced_expanded {
+            return header;
+        }
+        let printing = output_path == OutputPath::Print;
+        let preflash_filter_enabled = printing && preflash.is_active();
+        let preflash_block = div()
+            .mt_1()
+            .pt_2()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_xs()
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(if printing { TEXT } else { MUTED }))
+                            .child("预闪"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_right()
+                            .text_color(rgb(MUTED))
+                            .child(if !printing {
+                                "直扫已停用"
+                            } else if preflash.is_active() {
+                                "滤色已启用"
+                            } else {
+                                "曝光为 0 时关闭"
+                            }),
+                    ),
+            )
+            .child(self.adjustment(Adjustment::PreflashExposure, printing, scroll, window, cx))
+            .child(self.adjustment(
+                Adjustment::PreflashYellow,
+                preflash_filter_enabled,
+                scroll,
+                window,
+                cx,
+            ))
+            .child(self.adjustment(
+                Adjustment::PreflashMagenta,
+                preflash_filter_enabled,
+                scroll,
+                window,
+                cx,
+            ));
+
+        let rgb_status = print_rgb_gamma_status(morph);
+        let rgb_toggle_row = div()
+            .mt_1()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(rgb(if printing { SECONDARY } else { MUTED }))
+                            .child("三色通道反差"),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgb(if printing && rgb_status == "已调" {
+                                ACCENT
+                            } else {
+                                MUTED
+                            }))
+                            .child(rgb_status),
+                    ),
+            )
+            .child(
+                button(
+                    "toggle-print-rgb-gamma",
+                    if self.print_rgb_gamma_expanded {
+                        "收起"
+                    } else {
+                        "展开"
+                    },
+                    if self.print_rgb_gamma_expanded {
+                        ButtonStyle::Selected
+                    } else {
+                        ButtonStyle::Normal
+                    },
+                    printing,
+                    cx.listener(|this, _, window, cx| {
+                        this.toggle_print_rgb_gamma_expanded(window, cx);
+                    }),
+                )
+                .h(px(26.))
+                .px_2(),
+            );
+
+        let mut morph_block = div()
+            .mt_2()
+            .pt_2()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_xs()
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(if printing { TEXT } else { MUTED }))
+                            .child("相纸曲线形变"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_right()
+                            .text_color(rgb(MUTED))
+                            .child(if !printing {
+                                "直扫已停用"
+                            } else if morph.is_default() {
+                                "默认曲线"
+                            } else {
+                                "已调整"
+                            }),
+                    ),
+            )
+            .child(self.adjustment(Adjustment::PrintGamma, printing, scroll, window, cx))
+            .child(self.adjustment(Adjustment::PrintGammaFast, printing, scroll, window, cx))
+            .child(self.adjustment(Adjustment::PrintGammaSlow, printing, scroll, window, cx))
+            .child(self.adjustment(
+                Adjustment::PrintDeveloperExhaustion,
+                printing,
+                scroll,
+                window,
+                cx,
+            ))
+            .child(rgb_toggle_row);
+        if self.print_rgb_gamma_expanded {
+            morph_block = morph_block
+                .child(self.adjustment(Adjustment::PrintGammaRed, printing, scroll, window, cx))
+                .child(self.adjustment(Adjustment::PrintGammaGreen, printing, scroll, window, cx))
+                .child(self.adjustment(Adjustment::PrintGammaBlue, printing, scroll, window, cx));
+        }
+
+        header
+            .when(!printing, |group| {
+                group.child(inspector_note("直扫模式已停用 · 切回印相后恢复"))
+            })
+            .child(preflash_block)
+            .child(morph_block)
     }
 
     fn spatial_controls(
@@ -1704,10 +1903,10 @@ impl Darkroom {
         let (status, color) = if let Some(error) = &self.load_error {
             (error.clone(), ERROR)
         } else if let Some(request) = self.loads.pending() {
-            let status = match request.input {
+            let status = match &request.input {
                 LoadInput::File(_) => format!("正在读取 {}", file_name(&request.path)),
                 LoadInput::WhiteBalance(balance) => {
-                    format!("正在更新 RAW 白平衡 · {}", white_balance_label(balance))
+                    format!("正在更新 RAW 白平衡 · {}", white_balance_label(*balance))
                 }
                 LoadInput::InputEncoding(encoding) => {
                     format!("正在更新输入色彩 · {}", encoding.label())

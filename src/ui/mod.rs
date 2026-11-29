@@ -20,7 +20,8 @@ use gpui::{Context, FocusHandle, PathPromptOptions, Point, RenderImage, ScrollHa
 use image::{Frame, RgbaImage};
 use layout::{
     FilmCategory, PaperCategory, is_icc_profile_path, next_effect_seed,
-    spatial_controls_disabled_transition, sync_film_category, sync_paper_category,
+    print_advanced_controls_disabled_transition, spatial_controls_disabled_transition,
+    sync_film_category, sync_paper_category,
 };
 use load::{LoadInput, LoadOutcome, LoadQueue, LoadRequest, LoadedPhoto};
 use std::{
@@ -59,6 +60,8 @@ pub(crate) struct Darkroom {
     cropped_original: Option<Arc<RenderImage>>,
     crop_editor: Option<CropEditor>,
     presets_expanded: bool,
+    print_advanced_expanded: bool,
+    print_rgb_gamma_expanded: bool,
     spatial_expanded: bool,
     metering_method: MeteringMethod,
     metering_picker_open: bool,
@@ -89,10 +92,9 @@ pub(crate) struct Darkroom {
     preset: PresetState,
 }
 
-#[derive(Clone, Copy)]
 enum OpenSelection {
     File,
-    Relocate(EditParameters),
+    Relocate(Box<EditParameters>),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -165,6 +167,8 @@ impl Darkroom {
             cropped_original: None,
             crop_editor: None,
             presets_expanded: false,
+            print_advanced_expanded: false,
+            print_rgb_gamma_expanded: false,
             spatial_expanded: false,
             metering_method: MeteringMethod::CenterWeighted,
             metering_picker_open: false,
@@ -207,7 +211,11 @@ impl Darkroom {
 
     fn choose_relocation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(record) = self.missing_edit.as_ref().filter(|_| self.can_relocate()) {
-            self.choose_input_file(OpenSelection::Relocate(record.parameters), window, cx);
+            self.choose_input_file(
+                OpenSelection::Relocate(Box::new(record.parameters)),
+                window,
+                cx,
+            );
         }
     }
 
@@ -260,7 +268,7 @@ impl Darkroom {
                             (OpenSelection::File, Ok(Some(path))) => this.load(path, window, cx),
                             (OpenSelection::Relocate(parameters), Ok(Some(path))) => {
                                 this.commit_edit_gesture(cx);
-                                this.loads.relocate(path, parameters, Instant::now());
+                                this.loads.relocate(path, *parameters, Instant::now());
                                 this.start_load(window, cx);
                             }
                             (_, Ok(None)) => {}
@@ -518,6 +526,27 @@ impl Darkroom {
 
     fn toggle_presets_expanded(&mut self, cx: &mut Context<Self>) {
         self.presets_expanded = !self.presets_expanded;
+        cx.notify();
+    }
+
+    fn toggle_print_advanced_expanded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit_gesture(cx);
+        self.print_advanced_expanded = !self.print_advanced_expanded;
+        if !self.print_advanced_expanded {
+            window.focus(&self.focus);
+        }
+        cx.notify();
+    }
+
+    fn toggle_print_rgb_gamma_expanded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.output_path == OutputPath::DirectScan {
+            return;
+        }
+        self.commit_edit_gesture(cx);
+        self.print_rgb_gamma_expanded = !self.print_rgb_gamma_expanded;
+        if !self.print_rgb_gamma_expanded {
+            window.focus(&self.focus);
+        }
         cx.notify();
     }
 
@@ -1012,6 +1041,12 @@ impl Darkroom {
                 self.settings.output_path,
                 settings.output_path,
             )
+            || print_advanced_controls_disabled_transition(
+                self.settings.preflash,
+                settings.preflash,
+                self.settings.output_path,
+                settings.output_path,
+            )
         {
             window.focus(&self.focus);
         }
@@ -1040,15 +1075,7 @@ impl Darkroom {
 
     fn reset_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_edit_gesture(cx);
-        let mut settings = self.settings;
-        let defaults = Settings::default();
-        settings.camera_ev = defaults.camera_ev;
-        if settings.output_path == OutputPath::Print {
-            settings.print_ev = defaults.print_ev;
-            settings.print_exposure_compensation = defaults.print_exposure_compensation;
-            settings.reset_filters();
-        }
-        settings.spatial = defaults.spatial;
+        let settings = reset_settings_for_path(self.settings);
         if self.settings != settings {
             self.set_settings(settings, window);
             self.record_history();
@@ -1843,6 +1870,20 @@ fn save_preset(preset: &EditPreset, source: &Path, mut path: PathBuf) -> Result<
     Ok(path)
 }
 
+fn reset_settings_for_path(mut settings: Settings) -> Settings {
+    let defaults = Settings::default();
+    settings.camera_ev = defaults.camera_ev;
+    if settings.output_path == OutputPath::Print {
+        settings.print_ev = defaults.print_ev;
+        settings.print_exposure_compensation = defaults.print_exposure_compensation;
+        settings.reset_filters();
+        settings.preflash = defaults.preflash;
+        settings.print_curve_morph = defaults.print_curve_morph;
+    }
+    settings.spatial = defaults.spatial;
+    settings
+}
+
 fn file_name(path: &Path) -> String {
     path.file_name()
         .unwrap_or(path.as_os_str())
@@ -1923,5 +1964,73 @@ mod tests {
             confirmed
         );
         assert_eq!(EditPreset::read(&confirmed).unwrap(), preset);
+    }
+
+    #[test]
+    fn reset_settings_resets_print_advanced_in_print_mode_and_preserves_it_in_direct_scan() {
+        use crate::engine::{PreflashSettings, PrintCurveMorphSettings, SpatialSettings};
+
+        let custom_preflash = PreflashSettings {
+            exposure: 0.045,
+            yellow: 12.0,
+            magenta: -8.0,
+        };
+        let custom_morph = PrintCurveMorphSettings {
+            gamma_factor: 1.25,
+            gamma_factor_fast: 1.1,
+            gamma_factor_slow: 0.9,
+            gamma_factor_red: 1.04,
+            gamma_factor_green: 0.96,
+            gamma_factor_blue: 1.08,
+            developer_exhaustion: 0.2,
+        };
+        let custom_spatial = SpatialSettings {
+            halation_enabled: true,
+            ..SpatialSettings::default()
+        };
+
+        let print_edited = Settings {
+            film: 2,
+            paper: 3,
+            output_path: OutputPath::Print,
+            camera_ev: 1.5,
+            print_ev: -0.75,
+            print_exposure_compensation: false,
+            yellow: 10.0,
+            magenta: -5.0,
+            preflash: custom_preflash,
+            print_curve_morph: custom_morph,
+            spatial: custom_spatial,
+        };
+        let print_reset = reset_settings_for_path(print_edited);
+        assert_eq!(print_reset.film, 2);
+        assert_eq!(print_reset.paper, 3);
+        assert_eq!(print_reset.output_path, OutputPath::Print);
+        assert_eq!(print_reset.camera_ev, 0.0);
+        assert_eq!(print_reset.print_ev, 0.0);
+        assert!(print_reset.print_exposure_compensation);
+        assert_eq!(print_reset.yellow, 0.0);
+        assert_eq!(print_reset.magenta, 0.0);
+        assert_eq!(print_reset.preflash, PreflashSettings::default());
+        assert_eq!(
+            print_reset.print_curve_morph,
+            PrintCurveMorphSettings::default()
+        );
+        assert_eq!(print_reset.spatial, SpatialSettings::default());
+
+        let scan_edited = Settings {
+            output_path: OutputPath::DirectScan,
+            ..print_edited
+        };
+        let scan_reset = reset_settings_for_path(scan_edited);
+        assert_eq!(scan_reset.output_path, OutputPath::DirectScan);
+        assert_eq!(scan_reset.camera_ev, 0.0);
+        assert_eq!(scan_reset.print_ev, -0.75);
+        assert!(!scan_reset.print_exposure_compensation);
+        assert_eq!(scan_reset.yellow, 10.0);
+        assert_eq!(scan_reset.magenta, -5.0);
+        assert_eq!(scan_reset.preflash, custom_preflash);
+        assert_eq!(scan_reset.print_curve_morph, custom_morph);
+        assert_eq!(scan_reset.spatial, SpatialSettings::default());
     }
 }

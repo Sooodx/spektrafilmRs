@@ -13,6 +13,16 @@ pub(super) enum Adjustment {
     Print,
     Yellow,
     Magenta,
+    PreflashExposure,
+    PreflashYellow,
+    PreflashMagenta,
+    PrintGamma,
+    PrintGammaFast,
+    PrintGammaSlow,
+    PrintDeveloperExhaustion,
+    PrintGammaRed,
+    PrintGammaGreen,
+    PrintGammaBlue,
     Kelvin,
     Tint,
     HalationAmount,
@@ -33,6 +43,16 @@ impl Adjustment {
             Self::Print => "印相曝光",
             Self::Yellow => "黄滤色补偿",
             Self::Magenta => "品红滤色补偿",
+            Self::PreflashExposure => "预闪曝光",
+            Self::PreflashYellow => "预闪黄滤色",
+            Self::PreflashMagenta => "预闪品红滤色",
+            Self::PrintGamma => "整体反差",
+            Self::PrintGammaFast => "高光反差",
+            Self::PrintGammaSlow => "暗部反差",
+            Self::PrintDeveloperExhaustion => "显影液耗竭",
+            Self::PrintGammaRed => "红通道反差",
+            Self::PrintGammaGreen => "绿通道反差",
+            Self::PrintGammaBlue => "蓝通道反差",
             Self::Kelvin => "色温",
             Self::Tint => "色调",
             Self::HalationAmount => "晕光强度",
@@ -53,6 +73,16 @@ impl Adjustment {
             Self::Print => &mut settings.print_ev,
             Self::Yellow => &mut settings.yellow,
             Self::Magenta => &mut settings.magenta,
+            Self::PreflashExposure => &mut settings.preflash.exposure,
+            Self::PreflashYellow => &mut settings.preflash.yellow,
+            Self::PreflashMagenta => &mut settings.preflash.magenta,
+            Self::PrintGamma => &mut settings.print_curve_morph.gamma_factor,
+            Self::PrintGammaFast => &mut settings.print_curve_morph.gamma_factor_fast,
+            Self::PrintGammaSlow => &mut settings.print_curve_morph.gamma_factor_slow,
+            Self::PrintDeveloperExhaustion => &mut settings.print_curve_morph.developer_exhaustion,
+            Self::PrintGammaRed => &mut settings.print_curve_morph.gamma_factor_red,
+            Self::PrintGammaGreen => &mut settings.print_curve_morph.gamma_factor_green,
+            Self::PrintGammaBlue => &mut settings.print_curve_morph.gamma_factor_blue,
             Self::Kelvin | Self::Tint => return None,
             Self::HalationAmount => &mut settings.spatial.halation_amount,
             Self::HalationScale => &mut settings.spatial.halation_scale,
@@ -78,6 +108,12 @@ impl Adjustment {
     fn step(self) -> f64 {
         match self {
             Self::Camera | Self::Print => 0.25,
+            Self::PreflashExposure => 0.005,
+            Self::PrintGamma | Self::PrintGammaFast | Self::PrintGammaSlow => 0.05,
+            Self::PrintDeveloperExhaustion
+            | Self::PrintGammaRed
+            | Self::PrintGammaGreen
+            | Self::PrintGammaBlue => 0.02,
             Self::Kelvin => 50.,
             Self::HalationAmount => 0.1,
             Self::HalationScale
@@ -96,6 +132,15 @@ impl Adjustment {
         match self {
             Self::Camera | Self::Print => (-8., 8.),
             Self::Yellow | Self::Magenta => (-40., 40.),
+            Self::PreflashExposure => (0.0, 0.20),
+            Self::PreflashYellow | Self::PreflashMagenta => (-50.0, 50.0),
+            Self::PrintGamma
+            | Self::PrintGammaFast
+            | Self::PrintGammaSlow
+            | Self::PrintGammaRed
+            | Self::PrintGammaGreen
+            | Self::PrintGammaBlue => (0.5, 2.0),
+            Self::PrintDeveloperExhaustion => (0.0, 1.0),
             Self::Kelvin => (2500., 10000.),
             Self::Tint => (-100., 100.),
             Self::HalationAmount => (0.0, 5.0),
@@ -109,7 +154,13 @@ impl Adjustment {
     fn reference(self) -> f64 {
         match self {
             Self::Kelvin => f64::from(super::super::DEFAULT_CUSTOM_WHITE_BALANCE.0),
-            Self::HalationAmount
+            Self::PrintGamma
+            | Self::PrintGammaFast
+            | Self::PrintGammaSlow
+            | Self::PrintGammaRed
+            | Self::PrintGammaGreen
+            | Self::PrintGammaBlue
+            | Self::HalationAmount
             | Self::HalationScale
             | Self::ScatterAmount
             | Self::ScatterScale
@@ -124,8 +175,16 @@ impl Adjustment {
 
     fn clean(self, value: f64) -> f64 {
         let rounded = match self {
+            Self::PreflashExposure => (value * 1000.0).round() / 1000.0,
             Self::HalationAmount => (value * 10.0).round() / 10.0,
-            Self::HalationScale
+            Self::PrintGamma
+            | Self::PrintGammaFast
+            | Self::PrintGammaSlow
+            | Self::PrintDeveloperExhaustion
+            | Self::PrintGammaRed
+            | Self::PrintGammaGreen
+            | Self::PrintGammaBlue
+            | Self::HalationScale
             | Self::ScatterAmount
             | Self::ScatterScale
             | Self::DirDiffusionScale
@@ -141,7 +200,17 @@ impl Adjustment {
     fn format(self, value: f64) -> String {
         match self {
             Self::Camera | Self::Print => format!("{value:+.2} EV"),
-            Self::Yellow | Self::Magenta => format!("{value:+.0} CC"),
+            Self::Yellow | Self::Magenta | Self::PreflashYellow | Self::PreflashMagenta => {
+                format!("{value:+.0} CC")
+            }
+            Self::PreflashExposure => format!("{value:.3}"),
+            Self::PrintGamma
+            | Self::PrintGammaFast
+            | Self::PrintGammaSlow
+            | Self::PrintGammaRed
+            | Self::PrintGammaGreen
+            | Self::PrintGammaBlue => format!("×{value:.2}"),
+            Self::PrintDeveloperExhaustion => format!("{:.0}%", value * 100.0),
             Self::Kelvin => format!("{value:.0} K"),
             Self::Tint => format!("{value:+.0}"),
             Self::HalationAmount => format!("{value:.1}×"),
@@ -236,6 +305,7 @@ impl Darkroom {
         let value_text = adjustment.format(value);
         let [minus, plus] = [(0usize, "−", -1., value > min), (1, "+", 1., value < max)].map(
             |(index, symbol, sign, can_step)| {
+                let focus = focus.clone();
                 button(
                     (label, index),
                     symbol,
@@ -246,6 +316,7 @@ impl Darkroom {
                         this.set_discrete_adjustment(
                             adjustment,
                             value + sign * adjustment.step(),
+                            &focus,
                             window,
                             cx,
                         );
@@ -269,18 +340,21 @@ impl Darkroom {
                     let track = Track::new(bounds);
                     track.paint(bounds, adjustment, value, enabled, window);
                     let Some(hitbox) = hitbox else { return };
-                    let set_from_pointer =
+                    let set_from_pointer = {
+                        let focus = focus.clone();
                         move |this: &mut Darkroom,
                               x,
                               window: &mut Window,
                               cx: &mut Context<Self>| {
                             let value = track.value_at(x, adjustment);
-                            this.set_adjustment(adjustment, value, window, cx);
-                        };
+                            this.set_adjustment(adjustment, value, &focus, window, cx);
+                        }
+                    };
                     window.on_mouse_event({
                         let focus = focus.clone();
                         let dragging = dragging.clone();
                         let view = view.clone();
+                        let set_from_pointer = set_from_pointer.clone();
                         move |event: &MouseDownEvent, phase, window, cx| {
                             if phase.capture() {
                                 if dragging.get() {
@@ -295,6 +369,7 @@ impl Darkroom {
                                         this.set_discrete_adjustment(
                                             adjustment,
                                             adjustment.reference(),
+                                            &focus,
                                             window,
                                             cx,
                                         );
@@ -313,6 +388,7 @@ impl Darkroom {
                         let focus = focus.clone();
                         let dragging = dragging.clone();
                         let view = view.clone();
+                        let set_from_pointer = set_from_pointer.clone();
                         move |event: &MouseMoveEvent, phase, window, cx| {
                             if phase.capture() && dragging.get() {
                                 let _ = view.update(cx, |this, cx| {
@@ -368,6 +444,7 @@ impl Darkroom {
                             .px_1()
                             .rounded_sm()
                             .when(enabled, |value| {
+                                let focus = focus.clone();
                                 value
                                     .cursor_pointer()
                                     .hover(|style| style.bg(rgb(HOVER)))
@@ -379,6 +456,7 @@ impl Darkroom {
                                                     this.set_discrete_adjustment(
                                                         adjustment,
                                                         adjustment.reference(),
+                                                        &focus,
                                                         window,
                                                         cx,
                                                     );
@@ -408,6 +486,7 @@ impl Darkroom {
                             .border_1()
                             .border_color(transparent_black())
                             .when(enabled, |track| {
+                                let key_focus = focus.clone();
                                 track
                                     .track_focus(&focus)
                                     .cursor_pointer()
@@ -428,7 +507,7 @@ impl Darkroom {
                                                 _ => return,
                                             };
                                             this.set_discrete_adjustment(
-                                                adjustment, next, window, cx,
+                                                adjustment, next, &key_focus, window, cx,
                                             );
                                             cx.stop_propagation();
                                         },
@@ -444,11 +523,12 @@ impl Darkroom {
         &mut self,
         adjustment: Adjustment,
         value: f64,
+        source_focus: &FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.commit_edit_gesture(cx);
-        self.set_adjustment(adjustment, value, window, cx);
+        self.set_adjustment(adjustment, value, source_focus, window, cx);
         self.record_history();
     }
 
@@ -456,14 +536,26 @@ impl Darkroom {
         &mut self,
         adjustment: Adjustment,
         value: f64,
+        source_focus: &FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let (min, max) = adjustment.range();
         let value = adjustment.clean(value.clamp(min, max));
+        let old_preflash = self.settings.preflash;
         if let Some(current) = adjustment.setting(&mut self.settings) {
             if *current != value {
                 *current = value;
+                if !source_focus.is_focused(window)
+                    && super::print_advanced_controls_disabled_transition(
+                        old_preflash,
+                        self.settings.preflash,
+                        self.settings.output_path,
+                        self.settings.output_path,
+                    )
+                {
+                    window.focus(&self.focus);
+                }
                 self.request_preview(window, cx);
             }
             return;
@@ -568,6 +660,16 @@ mod tests {
             (Adjustment::Print, -8., 8., 0.25),
             (Adjustment::Yellow, -40., 40., 1.),
             (Adjustment::Magenta, -40., 40., 1.),
+            (Adjustment::PreflashExposure, 0.0, 0.20, 0.005),
+            (Adjustment::PreflashYellow, -50.0, 50.0, 1.0),
+            (Adjustment::PreflashMagenta, -50.0, 50.0, 1.0),
+            (Adjustment::PrintGamma, 0.5, 2.0, 0.05),
+            (Adjustment::PrintGammaFast, 0.5, 2.0, 0.05),
+            (Adjustment::PrintGammaSlow, 0.5, 2.0, 0.05),
+            (Adjustment::PrintDeveloperExhaustion, 0.0, 1.0, 0.02),
+            (Adjustment::PrintGammaRed, 0.5, 2.0, 0.02),
+            (Adjustment::PrintGammaGreen, 0.5, 2.0, 0.02),
+            (Adjustment::PrintGammaBlue, 0.5, 2.0, 0.02),
             (Adjustment::Kelvin, 2500., 10000., 50.),
             (Adjustment::Tint, -100., 100., 1.),
             (Adjustment::HalationAmount, 0.0, 5.0, 0.1),
@@ -597,6 +699,36 @@ mod tests {
                 assert_eq!(track.value_at(off_tick, adjustment), value);
             }
         }
+
+        // Loaded preflash values above 0.20 clamp the thumb to max while displaying the exact value.
+        assert_eq!(
+            track.x_for(0.35, Adjustment::PreflashExposure),
+            track.x_for(0.20, Adjustment::PreflashExposure)
+        );
+        assert_eq!(Adjustment::PreflashExposure.format(0.0), "0.000");
+        assert_eq!(Adjustment::PreflashExposure.format(0.015), "0.015");
+        assert_eq!(Adjustment::PreflashExposure.format(0.35), "0.350");
+        assert_eq!(Adjustment::PreflashExposure.reference(), 0.0);
+        assert_eq!(Adjustment::PreflashYellow.format(0.0), "+0 CC");
+        assert_eq!(Adjustment::PreflashYellow.format(-25.0), "-25 CC");
+        assert_eq!(Adjustment::PreflashMagenta.format(12.0), "+12 CC");
+        assert_eq!(Adjustment::PrintGamma.reference(), 1.0);
+        assert_eq!(Adjustment::PrintGammaFast.reference(), 1.0);
+        assert_eq!(Adjustment::PrintGammaSlow.reference(), 1.0);
+        assert_eq!(Adjustment::PrintGammaRed.reference(), 1.0);
+        assert_eq!(Adjustment::PrintGammaGreen.reference(), 1.0);
+        assert_eq!(Adjustment::PrintGammaBlue.reference(), 1.0);
+        assert_eq!(Adjustment::PrintDeveloperExhaustion.reference(), 0.0);
+        assert_eq!(Adjustment::PrintGamma.format(1.0), "×1.00");
+        assert_eq!(Adjustment::PrintGammaFast.format(1.35), "×1.35");
+        assert_eq!(Adjustment::PrintGammaSlow.format(0.75), "×0.75");
+        assert_eq!(Adjustment::PrintDeveloperExhaustion.format(0.0), "0%");
+        assert_eq!(Adjustment::PrintDeveloperExhaustion.format(0.36), "36%");
+        assert_eq!(Adjustment::PrintDeveloperExhaustion.format(1.0), "100%");
+        assert_eq!(Adjustment::PrintGammaRed.format(1.06), "×1.06");
+        assert_eq!(Adjustment::PrintGammaGreen.format(0.94), "×0.94");
+        assert_eq!(Adjustment::PrintGammaBlue.format(1.12), "×1.12");
+
         assert_eq!(Adjustment::HalationAmount.format(1.0), "1.0×");
         assert_eq!(Adjustment::HalationScale.format(1.25), "1.25×");
         assert_eq!(Adjustment::ScatterAmount.format(0.35), "35%");
