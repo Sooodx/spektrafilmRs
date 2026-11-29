@@ -358,6 +358,10 @@ impl CanvasState {
         }
     }
 
+    pub(super) fn detail_progress(&self, mode: ViewMode) -> Option<(usize, usize)> {
+        tile_progress(&self.visible, self.images(mode))
+    }
+
     pub(super) fn stop_drag(&mut self) -> bool {
         self.drag.take().is_some()
     }
@@ -366,6 +370,22 @@ impl CanvasState {
         self.framing = Framing::Fit;
         self.stop_drag();
     }
+}
+
+fn tile_progress<T>(visible: &[Tile], cached: &HashMap<Tile, T>) -> Option<(usize, usize)> {
+    let total = visible.len();
+    if total == 0 {
+        return None;
+    }
+    let ready = visible
+        .iter()
+        .filter(|tile| cached.contains_key(tile))
+        .count();
+    (ready < total).then_some((ready, total))
+}
+
+pub(super) fn detail_progress_label((done, total): (usize, usize)) -> String {
+    format!("正在渲染 1∶1 细节 · {done}/{total}")
 }
 
 impl Darkroom {
@@ -398,8 +418,8 @@ impl Darkroom {
         format!("{mode}{:.1}%", scale * 100.0)
     }
 
-    pub(super) fn canvas_detail_pending(&self, mode: ViewMode) -> bool {
-        self.canvas.visible.len() != self.canvas.images(mode).len()
+    pub(super) fn canvas_detail_progress(&self, mode: ViewMode) -> Option<(usize, usize)> {
+        self.canvas.detail_progress(mode)
     }
 
     pub(super) fn fit_canvas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -630,8 +650,9 @@ impl Darkroom {
         let photo = loaded.photo.clone();
         let settings = self.settings;
         let effect_seed = self.effect_seed;
+        let rotation = self.active_rotation();
         let crop = self.active_crop();
-        let rect = crop.unwrap_or_else(|| photo.full_rect());
+        let rect = crop.unwrap_or_else(|| photo.rotated_full_rect(rotation));
         let region = tile.region([rect.width, rect.height]);
         let job = cx.background_executor().spawn(async move {
             if cancelled.load(Ordering::Relaxed) {
@@ -644,7 +665,7 @@ impl Darkroom {
             };
             Ok::<_, String>(
                 photo
-                    .preview_region(crop, region, engine.as_ref(), &cancelled)
+                    .preview_region(rotation, crop, region, engine.as_ref(), &cancelled)
                     .map(render_image),
             )
         });
@@ -743,7 +764,7 @@ impl Darkroom {
         };
         let visible = self.visible_mode();
         // Use the same transform for the overview and both sets of detail tiles.
-        let original = if self.active_crop().is_some() {
+        let original = if self.needs_transformed_original() {
             self.cropped_original.as_ref()
         } else {
             Some(&loaded.original)
@@ -957,5 +978,55 @@ mod tests {
         assert!(!job.is_current(&[tile], 4, 4));
         job.cancelled.store(true, Ordering::Relaxed);
         assert!(!job.is_current(&[tile], 3, 4));
+    }
+
+    #[test]
+    fn detail_tile_progress_counts_ready_visible_tiles_and_formats_label() {
+        let tiles = [
+            Tile {
+                x: 0,
+                y: 0,
+                stride: 1,
+            },
+            Tile {
+                x: 1,
+                y: 0,
+                stride: 1,
+            },
+            Tile {
+                x: 0,
+                y: 1,
+                stride: 1,
+            },
+            Tile {
+                x: 1,
+                y: 1,
+                stride: 1,
+            },
+        ];
+        let mut cached: HashMap<Tile, ()> = HashMap::new();
+        assert_eq!(tile_progress(&[], &cached), None);
+        assert_eq!(tile_progress(&tiles, &cached), Some((0, 4)));
+        assert_eq!(detail_progress_label((0, 4)), "正在渲染 1∶1 细节 · 0/4");
+
+        // Stale tiles outside the visible set do not inflate the ready count.
+        cached.insert(
+            Tile {
+                x: 9,
+                y: 9,
+                stride: 1,
+            },
+            (),
+        );
+        assert_eq!(tile_progress(&tiles, &cached), Some((0, 4)));
+
+        cached.insert(tiles[0], ());
+        cached.insert(tiles[2], ());
+        assert_eq!(tile_progress(&tiles, &cached), Some((2, 4)));
+        assert_eq!(detail_progress_label((2, 4)), "正在渲染 1∶1 细节 · 2/4");
+
+        cached.insert(tiles[1], ());
+        cached.insert(tiles[3], ());
+        assert_eq!(tile_progress(&tiles, &cached), None);
     }
 }

@@ -7,6 +7,7 @@ pub(super) use spatial::{next_effect_seed, spatial_controls_disabled_transition}
 
 use super::{
     Darkroom, EditSaveState, ExportFormat, ExportState, PresetState, ViewMode,
+    canvas::detail_progress_label,
     crop::{CropAspect, CropEditor},
     file_name,
     load::LoadInput,
@@ -15,7 +16,7 @@ use super::{
 use crate::{
     edit::EditInput,
     engine::{FILM_INFOS, FilmInfo, FilmKind, OutputPath, PAPER_INFOS},
-    photo::{InputEncoding, RawWhiteBalance},
+    photo::{CropRect, InputEncoding, RawWhiteBalance, Rotation},
 };
 use gpui::{
     ClickEvent, Context, Div, ElementId, ExternalPaths, FontWeight, IntoElement, KeyDownEvent,
@@ -107,6 +108,7 @@ impl Darkroom {
         if key == "tab" {
             self.commit_edit_gesture(cx);
         }
+        let can_zoom = self.photo.is_some() && self.crop_editor.is_none();
         if key == "tab" && !modifiers.control && !modifiers.alt && !modifiers.platform {
             if modifiers.shift {
                 window.focus_prev();
@@ -117,13 +119,34 @@ impl Darkroom {
         } else if key == "space" && !modifiers.modified() && self.photo.is_some() {
             self.set_compare_held(true, cx);
             cx.stop_propagation();
-        } else if !event.is_held && modifiers.secondary() && !modifiers.alt {
+        } else if !event.is_held
+            && !modifiers.modified()
+            && key.eq_ignore_ascii_case("c")
+            && self.can_edit_crop()
+        {
+            if self.crop_editor.is_some() {
+                self.cancel_crop_mode(window, cx);
+            } else {
+                self.enter_crop_mode(window, cx);
+            }
+            cx.stop_propagation();
+        } else if modifiers.secondary() && !modifiers.alt {
             match (key, modifiers.shift) {
-                (key, false) if key.eq_ignore_ascii_case("z") => self.undo(window, cx),
-                (key, true) if key.eq_ignore_ascii_case("z") => self.redo(window, cx),
-                (key, false) if key.eq_ignore_ascii_case("y") => self.redo(window, cx),
-                ("o", false) => self.choose_photo(window, cx),
-                ("s", false) => self.choose_export(window, cx),
+                (key, false) if !event.is_held && key.eq_ignore_ascii_case("z") => {
+                    self.undo(window, cx);
+                }
+                (key, true) if !event.is_held && key.eq_ignore_ascii_case("z") => {
+                    self.redo(window, cx);
+                }
+                (key, false) if !event.is_held && key.eq_ignore_ascii_case("y") => {
+                    self.redo(window, cx);
+                }
+                ("o", false) if !event.is_held => self.choose_photo(window, cx),
+                ("s", false) if !event.is_held => self.choose_export(window, cx),
+                ("0", false) if !event.is_held && can_zoom => self.fit_canvas(window, cx),
+                ("1", false) if !event.is_held && can_zoom => self.native_canvas(window, cx),
+                ("=" | "+", _) if can_zoom => self.zoom_canvas(1.25, None, window, cx),
+                ("-" | "_", _) if can_zoom => self.zoom_canvas(1.0 / 1.25, None, window, cx),
                 _ => return,
             }
             cx.stop_propagation();
@@ -216,20 +239,26 @@ impl Darkroom {
     fn workspace(&self, cx: &Context<Self>) -> Div {
         let (title, detail) = match &self.photo {
             Some(loaded) => {
-                let [width, height] = [loaded.photo.width(), loaded.photo.height()];
+                let [orig_width, orig_height] = [loaded.photo.width(), loaded.photo.height()];
+                let (width, height) = loaded.photo.rotated_dimensions(self.rotation);
                 let dimensions = self.crop.map_or_else(
                     || format!("{width} × {height} 像素"),
                     |rect| {
                         format!(
-                            "{} × {} 像素（原图 {width} × {height}）",
+                            "{} × {} 像素（原图 {orig_width} × {orig_height}）",
                             rect.width, rect.height
                         )
                     },
                 );
+                let rotation_note = if self.rotation != Rotation::None {
+                    format!(" · 旋转 {}°", self.rotation.degrees())
+                } else {
+                    String::new()
+                };
                 (
                     file_name(&loaded.path),
                     format!(
-                        "{dimensions} · {} 位/通道 · {}",
+                        "{dimensions}{rotation_note} · {} 位/通道 · {}",
                         loaded.photo.bits_per_channel,
                         loaded.photo.input_color.label(),
                     ),
@@ -347,37 +376,7 @@ impl Darkroom {
                     .gap_1()
                     .children(zoom)
                     .child(div().mx_1().w(px(1.)).h_5().bg(rgb(LINE)))
-                    .children(compare)
-                    .child(div().mx_1().w(px(1.)).h_5().bg(rgb(LINE)))
-                    .child(button(
-                        "toggle-crop",
-                        "裁切",
-                        if editing_crop || self.crop.is_some() {
-                            ButtonStyle::Selected
-                        } else {
-                            ButtonStyle::Normal
-                        },
-                        self.can_edit_crop(),
-                        cx.listener(|this, _, window, cx| {
-                            if this.crop_editor.is_some() {
-                                this.cancel_crop_mode(window, cx);
-                            } else {
-                                this.enter_crop_mode(window, cx);
-                            }
-                        }),
-                    ))
-                    .when(self.crop.is_some() && !editing_crop, |row| {
-                        row.child(
-                            button(
-                                "reset-crop",
-                                "重置裁切",
-                                ButtonStyle::Normal,
-                                self.can_edit_crop(),
-                                cx.listener(|this, _, window, cx| this.reset_crop(window, cx)),
-                            )
-                            .px_2(),
-                        )
-                    }),
+                    .children(compare),
             );
 
         let mut canvas = div()
@@ -402,25 +401,43 @@ impl Darkroom {
                 )
                 .on_scroll_wheel(cx.listener(Self::scroll_canvas))
                 .child(self.photo_canvas(cx).size_full());
-            let preview_label = if self.active_crop().is_some() && self.cropped_original.is_none() {
-                Some("正在生成裁切预览")
-            } else {
-                match (
-                    visible_mode,
-                    self.processed.is_some(),
-                    self.preview_error.is_some(),
-                    self.preview_pending || self.preview_running,
-                ) {
-                    (ViewMode::Processed, false, true, _) => Some("成片不可用 · 当前显示原图"),
-                    (ViewMode::Processed, false, false, _) => Some("正在生成成片 · 当前显示原图"),
-                    (ViewMode::Processed, true, true, _) => Some("更新失败 · 显示上一版成片"),
-                    (ViewMode::Processed, true, false, true) => Some("正在更新成片"),
-                    _ => None,
-                }
-            };
+            let preview_label: Option<String> =
+                if self.needs_transformed_original() && self.cropped_original.is_none() {
+                    Some(
+                        if self.active_crop().is_some() {
+                            "正在生成裁切预览"
+                        } else {
+                            "正在生成旋转预览"
+                        }
+                        .into(),
+                    )
+                } else {
+                    match (
+                        visible_mode,
+                        self.processed.is_some(),
+                        self.preview_error.is_some(),
+                        self.preview_pending || self.preview_running,
+                    ) {
+                        (ViewMode::Processed, false, true, _) => {
+                            Some("成片不可用 · 当前显示原图".into())
+                        }
+                        (ViewMode::Processed, false, false, _) => {
+                            Some("正在生成成片 · 当前显示原图".into())
+                        }
+                        (ViewMode::Processed, true, true, _) => {
+                            Some("更新失败 · 显示上一版成片".into())
+                        }
+                        (ViewMode::Processed, true, false, true) => Some("正在更新成片".into()),
+                        _ => None,
+                    }
+                };
             let preview_label = preview_label.or_else(|| {
-                (self.loads.pending().is_none() && self.canvas_detail_pending(visible_mode))
-                    .then_some("正在生成细节预览")
+                self.loads
+                    .pending()
+                    .is_none()
+                    .then(|| self.canvas_detail_progress(visible_mode))
+                    .flatten()
+                    .map(detail_progress_label)
             });
             if let Some(label) = preview_label {
                 canvas = canvas.child(
@@ -481,26 +498,125 @@ impl Darkroom {
                     .border_1()
                     .border_color(rgb(LINE))
                     .child(header)
-                    .children(
-                        self.crop_editor
-                            .as_ref()
-                            .map(|editor| self.crop_bar(editor, cx)),
-                    )
                     .child(canvas),
             )
     }
 
-    fn crop_bar(&self, editor: &CropEditor, cx: &Context<Self>) -> Div {
+    fn inspector(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let darkroom_scroll = window
+            .use_state(cx, |_, _| ScrollHandle::new())
+            .read(cx)
+            .clone();
+        let crop_scroll = window
+            .use_state(cx, |_, _| ScrollHandle::new())
+            .read(cx)
+            .clone();
+        let editing_crop = self.crop_editor.is_some();
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .flex_none()
+            .h(px(54.))
+            .px_4()
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(button(
+                        "inspector-tab-darkroom",
+                        "暗房",
+                        if !editing_crop {
+                            ButtonStyle::Selected
+                        } else {
+                            ButtonStyle::Normal
+                        },
+                        true,
+                        cx.listener(|this, _, window, cx| {
+                            if this.crop_editor.is_some() {
+                                this.apply_crop_mode(window, cx);
+                            }
+                        }),
+                    ))
+                    .child(button(
+                        "inspector-tab-crop",
+                        crop_tab_label(self.crop.is_some(), self.rotation),
+                        if editing_crop {
+                            ButtonStyle::Selected
+                        } else {
+                            ButtonStyle::Normal
+                        },
+                        self.can_edit_crop(),
+                        cx.listener(|this, _, window, cx| {
+                            if this.crop_editor.is_none() {
+                                this.enter_crop_mode(window, cx);
+                            }
+                        }),
+                    )),
+            )
+            .child(if editing_crop {
+                button(
+                    "crop-reset",
+                    "重置裁切",
+                    ButtonStyle::Normal,
+                    self.can_edit_crop(),
+                    cx.listener(|this, _, window, cx| this.reset_crop(window, cx)),
+                )
+            } else {
+                button(
+                    "reset-settings",
+                    "重置调整",
+                    ButtonStyle::Normal,
+                    true,
+                    cx.listener(|this, _, window, cx| this.reset_settings(window, cx)),
+                )
+            });
+
+        let (scroll_id, scroll, body) = if let Some(editor) = &self.crop_editor {
+            (
+                "inspector-crop-scroll",
+                &crop_scroll,
+                self.crop_inspector(editor, cx),
+            )
+        } else {
+            (
+                "inspector-scroll",
+                &darkroom_scroll,
+                self.darkroom_inspector(&darkroom_scroll, window, cx),
+            )
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(320.))
+            .min_h_0()
+            .border_l_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(PANEL))
+            .child(header)
+            .child(
+                div()
+                    .id(scroll_id)
+                    .min_h_0()
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .track_scroll(scroll)
+                    .child(body),
+            )
+    }
+
+    fn crop_inspector(&self, editor: &CropEditor, cx: &Context<Self>) -> Div {
         let enabled = self.can_edit_crop();
-        let aspect_buttons = [
-            ("crop-free", "自由", CropAspect::Free),
-            ("crop-original", "原比例", CropAspect::Original),
-            ("crop-3-2", "3∶2", CropAspect::Ratio(3, 2)),
-            ("crop-4-3", "4∶3", CropAspect::Ratio(4, 3)),
-            ("crop-1-1", "1∶1", CropAspect::Ratio(1, 1)),
-            ("crop-16-9", "16∶9", CropAspect::Ratio(16, 9)),
-        ]
-        .map(|(id, label, aspect)| {
+        let can_swap = self.photo.as_ref().is_some_and(|loaded| {
+            let (width, height) = loaded.photo.rotated_dimensions(editor.rotation);
+            editor.can_swap([width, height])
+        });
+        let aspect_button = |(id, label, aspect): (&'static str, &'static str, CropAspect)| {
             button(
                 id,
                 label,
@@ -512,105 +628,189 @@ impl Darkroom {
                 enabled,
                 cx.listener(move |this, _, _, cx| {
                     if let (Some(loaded), Some(editor)) = (&this.photo, &mut this.crop_editor) {
-                        editor.select_aspect(aspect, [loaded.photo.width(), loaded.photo.height()]);
+                        let (width, height) = loaded.photo.rotated_dimensions(editor.rotation);
+                        editor.select_aspect(aspect, [width, height]);
                         cx.notify();
                     }
                 }),
             )
-            .px_2()
-        });
-        let can_swap = self
-            .photo
-            .as_ref()
-            .is_some_and(|loaded| editor.can_swap([loaded.photo.width(), loaded.photo.height()]));
+            .flex_1()
+            .min_w_0()
+            .px_1()
+        };
+        let aspect_row_1 = [
+            ("crop-free", "自由", CropAspect::Free),
+            ("crop-original", "原比例", CropAspect::Original),
+            ("crop-3-2", "3∶2", CropAspect::Ratio(3, 2)),
+        ]
+        .map(&aspect_button);
+        let aspect_row_2 = [
+            ("crop-4-3", "4∶3", CropAspect::Ratio(4, 3)),
+            ("crop-1-1", "1∶1", CropAspect::Ratio(1, 1)),
+            ("crop-16-9", "16∶9", CropAspect::Ratio(16, 9)),
+        ]
+        .map(&aspect_button);
+
         div()
             .flex()
-            .flex_none()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .px_4()
-            .py_2()
-            .border_b_1()
-            .border_color(rgb(LINE))
-            .bg(rgb(PANEL))
+            .flex_col()
+            .p_4()
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .children(aspect_buttons)
+                group("当前构图")
                     .child(
-                        button(
-                            "crop-flip",
-                            "横竖翻转",
-                            ButtonStyle::Normal,
-                            enabled && can_swap,
-                            cx.listener(|this, _, _, cx| {
-                                if let (Some(loaded), Some(editor)) =
-                                    (&this.photo, &mut this.crop_editor)
-                                {
-                                    editor.swap_orientation([
-                                        loaded.photo.width(),
-                                        loaded.photo.height(),
-                                    ]);
-                                    cx.notify();
-                                }
-                            }),
-                        )
-                        .px_2(),
-                    ),
+                        div()
+                            .text_xs()
+                            .text_color(rgb(TEXT))
+                            .child(crop_composition_summary(editor.draft, editor.rotation)),
+                    )
+                    .children(self.photo.as_ref().map(|loaded| {
+                        div().text_xs().text_color(rgb(MUTED)).child(format!(
+                            "原图 {} × {} 像素",
+                            loaded.photo.width(),
+                            loaded.photo.height()
+                        ))
+                    })),
             )
+            .child(rule())
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
-                    .items_center()
+                    .flex_col()
                     .gap_1()
                     .child(
                         div()
-                            .w(px(136.))
-                            .text_xs()
-                            .text_color(rgb(SECONDARY))
-                            .child(format!(
-                                "{} × {} 像素",
-                                editor.draft.width, editor.draft.height
-                            )),
+                            .mb_1()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child("比例"))
+                            .child(
+                                button(
+                                    "crop-flip",
+                                    "横竖翻转",
+                                    ButtonStyle::Normal,
+                                    enabled && can_swap,
+                                    cx.listener(|this, _, _, cx| {
+                                        if let (Some(loaded), Some(editor)) =
+                                            (&this.photo, &mut this.crop_editor)
+                                        {
+                                            let (width, height) =
+                                                loaded.photo.rotated_dimensions(editor.rotation);
+                                            editor.swap_orientation([width, height]);
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                                .h(px(24.))
+                                .px_2(),
+                            ),
                     )
-                    .child(button(
-                        "crop-reset",
-                        "重置裁切",
-                        ButtonStyle::Normal,
-                        enabled,
-                        cx.listener(|this, _, window, cx| this.reset_crop(window, cx)),
+                    .child(div().flex().gap_1().children(aspect_row_1))
+                    .child(div().flex().gap_1().children(aspect_row_2)),
+            )
+            .child(rule())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .mb_1()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child("旋转"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child(format!("当前 {}°", editor.rotation.degrees())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                button(
+                                    "crop-rotate-ccw",
+                                    "左转 90°",
+                                    ButtonStyle::Normal,
+                                    enabled,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.rotate_crop_draft(false, window, cx)
+                                    }),
+                                )
+                                .flex_1(),
+                            )
+                            .child(
+                                button(
+                                    "crop-rotate-cw",
+                                    "右转 90°",
+                                    ButtonStyle::Normal,
+                                    enabled,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.rotate_crop_draft(true, window, cx)
+                                    }),
+                                )
+                                .flex_1(),
+                            ),
+                    ),
+            )
+            .child(rule())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(inspector_note(
+                        "拖拽画布框或手柄调整构图 · Enter 应用 · Esc 取消",
                     ))
-                    .child(button(
-                        "crop-cancel",
-                        "取消",
-                        ButtonStyle::Normal,
-                        !self.dialog_open,
-                        cx.listener(|this, _, window, cx| this.cancel_crop_mode(window, cx)),
-                    ))
-                    .child(button(
-                        "crop-apply",
-                        "应用裁切",
-                        ButtonStyle::Primary,
-                        enabled,
-                        cx.listener(|this, _, window, cx| this.apply_crop_mode(window, cx)),
-                    )),
+                    .child(
+                        div()
+                            .mt_2()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                button(
+                                    "crop-cancel",
+                                    "取消",
+                                    ButtonStyle::Normal,
+                                    !self.dialog_open,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.cancel_crop_mode(window, cx)
+                                    }),
+                                )
+                                .flex_1(),
+                            )
+                            .child(
+                                button(
+                                    "crop-apply",
+                                    "应用裁切",
+                                    ButtonStyle::Primary,
+                                    enabled,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.apply_crop_mode(window, cx)
+                                    }),
+                                )
+                                .flex_1(),
+                            ),
+                    ),
             )
     }
 
-    fn inspector(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let scroll = window
-            .use_state(cx, |_, _| ScrollHandle::new())
-            .read(cx)
-            .clone();
+    fn darkroom_inspector(
+        &self,
+        scroll: &ScrollHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let printing = self.settings.output_path == OutputPath::Print;
-        let camera = self.adjustment(Adjustment::Camera, true, &scroll, window, cx);
+        let camera = self.adjustment(Adjustment::Camera, true, scroll, window, cx);
         let [print, yellow, magenta] = [Adjustment::Print, Adjustment::Yellow, Adjustment::Magenta]
-            .map(|adjustment| self.adjustment(adjustment, printing, &scroll, window, cx));
+            .map(|adjustment| self.adjustment(adjustment, printing, scroll, window, cx));
         let paths = [
             ("output-print", "相纸印相", OutputPath::Print),
             ("output-direct-scan", "胶片直扫", OutputPath::DirectScan),
@@ -629,32 +829,41 @@ impl Darkroom {
             )
             .flex_1()
         });
-        let input = self.input_controls(&scroll, window, cx);
-        let presets = group("预设").child(
-            div()
-                .flex()
-                .gap_2()
-                .child(
-                    button(
-                        "apply-preset",
-                        "应用预设…",
-                        ButtonStyle::Normal,
-                        self.can_apply_preset(),
-                        cx.listener(|this, _, window, cx| this.choose_apply_preset(window, cx)),
+        let input = self.input_controls(scroll, window, cx);
+        let presets = collapsible_group(
+            "toggle-presets-group",
+            "预设",
+            self.presets_expanded,
+            self.preset_summary(),
+            cx.listener(|this, _, _, cx| this.toggle_presets_expanded(cx)),
+        )
+        .when(self.presets_expanded, |group| {
+            group.child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        button(
+                            "apply-preset",
+                            "应用预设…",
+                            ButtonStyle::Normal,
+                            self.can_apply_preset(),
+                            cx.listener(|this, _, window, cx| this.choose_apply_preset(window, cx)),
+                        )
+                        .flex_1(),
                     )
-                    .flex_1(),
-                )
-                .child(
-                    button(
-                        "save-preset",
-                        "保存预设…",
-                        ButtonStyle::Normal,
-                        self.can_save_preset(),
-                        cx.listener(|this, _, window, cx| this.choose_save_preset(window, cx)),
-                    )
-                    .flex_1(),
-                ),
-        );
+                    .child(
+                        button(
+                            "save-preset",
+                            "保存预设…",
+                            ButtonStyle::Normal,
+                            self.can_save_preset(),
+                            cx.listener(|this, _, window, cx| this.choose_save_preset(window, cx)),
+                        )
+                        .flex_1(),
+                    ),
+            )
+        });
 
         let active_film = &FILM_INFOS[self.settings.film];
         let film_tabs = FilmCategory::ALL.map(|category| {
@@ -733,118 +942,73 @@ impl Darkroom {
             )
             .flex_1()
         });
-        let spatial = self.spatial_controls(active_film, &scroll, window, cx);
+        let spatial = self.spatial_controls(active_film, scroll, window, cx);
 
         div()
             .flex()
             .flex_col()
-            .flex_none()
-            .w(px(320.))
-            .min_h_0()
-            .border_l_1()
-            .border_color(rgb(LINE))
-            .bg(rgb(PANEL))
+            .p_4()
+            .child(input)
+            .child(rule())
+            .child(presets)
+            .child(rule())
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .flex_none()
-                    .h(px(54.))
-                    .px_4()
-                    .border_b_1()
-                    .border_color(rgb(LINE))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("暗房参数"))
-                    .child(button(
-                        "reset-settings",
-                        "重置调整",
-                        ButtonStyle::Normal,
+                group("胶片")
+                    .child(active_material_summary(
+                        active_film.name,
+                        active_film.tag,
                         true,
-                        cx.listener(|this, _, window, cx| this.reset_settings(window, cx)),
-                    )),
+                    ))
+                    .child(div().mt_1().flex().gap_1().children(film_tabs))
+                    .child(material_option_list(
+                        "film-list",
+                        &self.film_list_scroll,
+                        films,
+                        FILM_LIST_SCROLL_THRESHOLD,
+                        FILM_LIST_MAX_HEIGHT,
+                    ))
+                    .child(camera),
             )
+            .child(rule())
             .child(
-                div()
-                    .id("inspector-scroll")
-                    .min_h_0()
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .track_scroll(&scroll)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .p_4()
-                            .child(input)
-                            .child(rule())
-                            .child(presets)
-                            .child(rule())
-                            .child(
-                                group("胶片")
-                                    .child(active_material_summary(
-                                        active_film.name,
-                                        active_film.tag,
-                                        true,
-                                    ))
-                                    .child(div().mt_1().flex().gap_1().children(film_tabs))
-                                    .child(material_option_list(
-                                        "film-list",
-                                        &self.film_list_scroll,
-                                        films,
-                                        FILM_LIST_SCROLL_THRESHOLD,
-                                        FILM_LIST_MAX_HEIGHT,
-                                    ))
-                                    .child(camera),
-                            )
-                            .child(rule())
-                            .child(
-                                group("输出路径")
-                                    .child(div().flex().gap_2().children(paths))
-                                    .when(
-                                        printing
-                                            && FILM_INFOS[self.settings.film].kind
-                                                == FilmKind::Positive,
-                                        |group| {
-                                            group.child(inspector_note(
-                                                "反转片印相会呈反相，常规观看请使用胶片直扫",
-                                            ))
-                                        },
-                                    ),
-                            )
-                            .child(rule())
-                            .child(
-                                group("相纸与放大机")
-                                    .when(!printing, |group| {
-                                        group.child(inspector_note(
-                                            "直扫模式已停用 · 切回印相后恢复",
-                                        ))
-                                    })
-                                    .child(active_material_summary(
-                                        active_paper.name,
-                                        active_paper.tag,
-                                        printing,
-                                    ))
-                                    .child(div().mt_1().flex().gap_1().children(paper_tabs))
-                                    .child(material_option_list(
-                                        "paper-list",
-                                        &self.paper_list_scroll,
-                                        papers,
-                                        PAPER_LIST_SCROLL_THRESHOLD,
-                                        PAPER_LIST_MAX_HEIGHT,
-                                    ))
-                                    .child(print)
-                                    .child(self.print_exposure_compensation(printing, cx))
-                                    .child(yellow)
-                                    .child(magenta),
-                            )
-                            .child(rule())
-                            .child(spatial)
-                            .child(rule())
-                            .child(
-                                group("全尺寸导出").child(div().flex().gap_2().children(formats)),
-                            ),
+                group("输出路径")
+                    .child(div().flex().gap_2().children(paths))
+                    .when(
+                        printing && FILM_INFOS[self.settings.film].kind == FilmKind::Positive,
+                        |group| {
+                            group
+                                .child(inspector_note("反转片印相会呈反相，常规观看请使用胶片直扫"))
+                        },
                     ),
             )
+            .child(rule())
+            .child(
+                group("相纸与放大机")
+                    .when(!printing, |group| {
+                        group.child(inspector_note("直扫模式已停用 · 切回印相后恢复"))
+                    })
+                    .child(active_material_summary(
+                        active_paper.name,
+                        active_paper.tag,
+                        printing,
+                    ))
+                    .child(div().mt_1().flex().gap_1().children(paper_tabs))
+                    .child(material_option_list(
+                        "paper-list",
+                        &self.paper_list_scroll,
+                        papers,
+                        PAPER_LIST_SCROLL_THRESHOLD,
+                        PAPER_LIST_MAX_HEIGHT,
+                    ))
+                    .child(print)
+                    .child(self.print_exposure_compensation(printing, cx))
+                    .child(yellow)
+                    .child(magenta),
+            )
+            .child(rule())
+            .child(spatial)
+            .child(rule())
+            .child(group("全尺寸导出").child(div().flex().gap_2().children(formats)))
     }
 
     fn input_controls(
@@ -937,6 +1101,16 @@ impl Darkroom {
         group("无 ICC 时的输入色彩").children(encodings)
     }
 
+    fn preset_summary(&self) -> String {
+        match &self.preset {
+            PresetState::Saving => "正在保存…".into(),
+            PresetState::Loading => "正在读取…".into(),
+            PresetState::Saved(_) => "已保存".into(),
+            PresetState::Applied { name, .. } => name.clone(),
+            PresetState::Idle | PresetState::Failed(_) => "导入 / 保存".into(),
+        }
+    }
+
     fn spatial_controls(
         &self,
         active_film: &FilmInfo,
@@ -946,6 +1120,17 @@ impl Darkroom {
     ) -> Div {
         let spatial = self.settings.spatial;
         let output_path = self.settings.output_path;
+        let summary = spatial_status_summary(spatial, output_path);
+        let header = collapsible_group(
+            "toggle-spatial-group",
+            "质感与空间效果",
+            self.spatial_expanded,
+            summary.clone(),
+            cx.listener(|this, _, window, cx| this.toggle_spatial_expanded(window, cx)),
+        );
+        if !self.spatial_expanded {
+            return header;
+        }
         let printing = output_path == OutputPath::Print;
         let enabled = !spatial.bypass;
         let selected_format = FilmFormatPreset::from_mm(spatial.film_format_mm);
@@ -1214,7 +1399,7 @@ impl Darkroom {
                 )
         });
 
-        group("质感与空间效果")
+        header
             .child(
                 div()
                     .flex()
@@ -1228,10 +1413,7 @@ impl Darkroom {
                             .truncate()
                             .text_xs()
                             .text_color(rgb(if enabled { TEXT } else { MUTED }))
-                            .child(format!(
-                                "当前 · {}",
-                                spatial_status_summary(spatial, output_path)
-                            )),
+                            .child(format!("当前 · {summary}")),
                     )
                     .child(button(
                         "spatial-bypass",
@@ -1661,6 +1843,114 @@ fn group(title: &'static str) -> Div {
         .child(div().mb_1().font_weight(FontWeight::SEMIBOLD).child(title))
 }
 
+fn collapsible_group(
+    id: impl Into<ElementId>,
+    title: &'static str,
+    expanded: bool,
+    collapsed_summary: String,
+    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> Div {
+    let chevron = if expanded { "▾" } else { "▸" };
+    div().flex().flex_col().gap_1().child(
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_1()
+            .py_1()
+            .mx(px(-4.))
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(HOVER)))
+            .on_click(on_toggle)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_none()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(div().w(px(12.)).text_color(rgb(MUTED)).child(chevron))
+                    .child(title),
+            )
+            .when(!expanded, |header| {
+                header.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_right()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(collapsed_summary),
+                )
+            }),
+    )
+}
+
 fn rule() -> Div {
     div().my_3().h(px(1.)).bg(rgb(LINE))
+}
+
+fn crop_tab_label(has_crop: bool, rotation: Rotation) -> &'static str {
+    if has_crop || rotation != Rotation::None {
+        "裁切 •"
+    } else {
+        "裁切"
+    }
+}
+
+fn crop_composition_summary(draft: CropRect, rotation: Rotation) -> String {
+    if rotation == Rotation::None {
+        format!("{} × {} 像素", draft.width, draft.height)
+    } else {
+        format!(
+            "{} × {} 像素 · 旋转 {}°",
+            draft.width,
+            draft.height,
+            rotation.degrees()
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crop_tab_label_marks_active_crop_or_rotation() {
+        assert_eq!(crop_tab_label(false, Rotation::None), "裁切");
+        assert_eq!(crop_tab_label(true, Rotation::None), "裁切 •");
+        assert_eq!(crop_tab_label(false, Rotation::Cw90), "裁切 •");
+        assert_eq!(crop_tab_label(true, Rotation::R180), "裁切 •");
+        assert_eq!(crop_tab_label(false, Rotation::Cw270), "裁切 •");
+    }
+
+    #[test]
+    fn crop_composition_summary_formats_dimensions_and_optional_rotation() {
+        let draft = CropRect {
+            x: 10,
+            y: 20,
+            width: 3000,
+            height: 2000,
+        };
+        assert_eq!(
+            crop_composition_summary(draft, Rotation::None),
+            "3000 × 2000 像素"
+        );
+        assert_eq!(
+            crop_composition_summary(draft, Rotation::Cw90),
+            "3000 × 2000 像素 · 旋转 90°"
+        );
+        assert_eq!(
+            crop_composition_summary(draft, Rotation::R180),
+            "3000 × 2000 像素 · 旋转 180°"
+        );
+        assert_eq!(
+            crop_composition_summary(draft, Rotation::Cw270),
+            "3000 × 2000 像素 · 旋转 270°"
+        );
+    }
 }

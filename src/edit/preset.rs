@@ -47,6 +47,7 @@ impl EditPreset {
             EditParameters {
                 settings: self.settings,
                 input,
+                rotation: current.rotation,
                 crop: current.crop,
                 effect_seed: current.effect_seed,
             },

@@ -37,8 +37,8 @@ const CAM16_BOUNDARY: &BoundaryTable = include_bytes!("srgb_cam16_boundary.f32le
 /// CAM16-UCS under the reference's fixed viewing conditions.
 /// Signed powers retain the scan's behavior on below-black values.
 pub(super) struct ScanGamut {
-    adaptation: Channels,
-    luminance_adaptation: f64,
+    cone_scale: Channels,
+    inverse_cone_scale: Channels,
     induction: f64,
     lightness_exponent: f64,
     chroma_factor: f64,
@@ -65,11 +65,12 @@ impl ScanGamut {
         let degree = 1.0 - ((-adapting_luminance - 42.0) / 92.0).exp() / 3.6;
         let adaptation =
             matrix_vector(&CAM16, SRGB_WHITE_XYZ).map(|cone| degree / cone + 1.0 - degree);
+        let cone_scale = adaptation.map(|factor| luminance_adaptation * factor);
         let induction = 0.725 / background.powf(0.2);
         let (sin, cos) = 2.0_f64.sin_cos();
         let mut view = Self {
-            adaptation,
-            luminance_adaptation,
+            cone_scale,
+            inverse_cone_scale: cone_scale.map(f64::recip),
             induction,
             lightness_exponent: 0.69 * (1.48 + background.sqrt()),
             chroma_factor: (1.64 - 0.29_f64.powf(background)).powf(0.73)
@@ -94,14 +95,10 @@ impl ScanGamut {
     }
 
     fn cone_responses(&self, xyz: Channels) -> Channels {
-        let [r, g, b] = matrix_vector(&CAM16, xyz);
-        [
-            r * self.adaptation[0],
-            g * self.adaptation[1],
-            b * self.adaptation[2],
-        ]
-        .map(|cone| {
-            let response = (self.luminance_adaptation * cone.abs()).powf(0.42);
+        let cones = matrix_vector(&CAM16, xyz);
+        std::array::from_fn(|c| {
+            let cone = cones[c] * self.cone_scale[c];
+            let response = cone.abs().powf(0.42);
             400.0 * response.copysign(cone) / (27.13 + response) + 0.1
         })
     }
@@ -172,8 +169,7 @@ impl ScanGamut {
         let cones = std::array::from_fn(|c| {
             let value = compressed[c] - 0.1;
             let inverse = 27.13 * value.abs() / (400.0 - value.abs());
-            signed_power(inverse, 1.0 / 0.42).copysign(value)
-                / (self.luminance_adaptation * self.adaptation[c])
+            signed_power(inverse, 1.0 / 0.42).copysign(value) * self.inverse_cone_scale[c]
         });
         matrix_vector(&CAM16_INVERSE, cones)
     }

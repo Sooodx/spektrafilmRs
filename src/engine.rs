@@ -12,6 +12,7 @@ use rayon::prelude::*;
 use std::array;
 use std::f64::consts::LN_10;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) use spatial::GlareField;
 
@@ -705,6 +706,7 @@ impl Engine {
     }
 
     /// Develop row-major linear sRGB pixels at the given physical pixel size.
+    #[cfg(test)]
     pub fn develop_negative_buffer(
         &self,
         linear_srgb: &[[f64; 3]],
@@ -722,6 +724,7 @@ impl Engine {
     }
 
     /// Develop row-major linear sRGB pixels on a named source sampling grid.
+    #[cfg(test)]
     pub fn develop_negative_buffer_at(
         &self,
         linear_srgb: &[[f64; 3]],
@@ -731,71 +734,87 @@ impl Engine {
         origin: SpatialOrigin,
     ) -> Vec<[f64; 3]> {
         let mut pixels = linear_srgb.to_vec();
-        self.develop_negative_in_place(&mut pixels, width, height, pixel_size_um, origin);
+        self.develop_negative_in_place_cancellable(
+            &mut pixels,
+            width,
+            height,
+            pixel_size_um,
+            origin,
+            &AtomicBool::new(false),
+        )
+        .expect("negative development without cancellation");
         pixels
     }
 
-    pub(crate) fn develop_negative_in_place(
+    pub(crate) fn develop_negative_in_place_cancellable(
         &self,
         pixels: &mut [Channels],
         width: usize,
         height: usize,
         pixel_size_um: f64,
         origin: SpatialOrigin,
-    ) {
+        cancelled: &AtomicBool,
+    ) -> Option<()> {
+        check_cancelled(cancelled).ok()?;
         assert_eq!(width.checked_mul(height), Some(pixels.len()));
         if pixels.is_empty() || !self.has_active_film_spatial_effects() {
-            pixels
-                .par_iter_mut()
-                .for_each(|pixel| *pixel = self.develop_negative(*pixel));
-            return;
+            return map_pixels(pixels, cancelled, |pixel| self.develop_negative(pixel));
         }
-        pixels
-            .par_iter_mut()
-            .for_each(|pixel| *pixel = self.film.raw(*pixel).map(|raw| raw * self.camera_scale));
+        map_pixels(pixels, cancelled, |pixel| {
+            self.film.raw(pixel).map(|raw| raw * self.camera_scale)
+        })?;
         assert!(pixel_size_um.is_finite() && pixel_size_um > 0.0);
-        spatial::apply(
+        spatial::apply_cancellable(
             pixels,
             width,
             height,
             self.spatial,
             self.film,
             pixel_size_um,
-        );
+            cancelled,
+        )?;
         if self.spatial.has_active_dir_diffusion() {
-            pixels
-                .par_iter_mut()
-                .for_each(|pixel| *pixel = pixel.map(log_exposure));
-            self.diffuse_negative_density(pixels, width, height, pixel_size_um);
+            map_pixels(pixels, cancelled, |pixel| pixel.map(log_exposure))?;
+            self.diffuse_negative_density_cancellable(
+                pixels,
+                width,
+                height,
+                pixel_size_um,
+                cancelled,
+            )?;
         } else {
-            pixels
-                .par_iter_mut()
-                .for_each(|pixel| *pixel = self.negative_density(pixel.map(log_exposure)));
+            map_pixels(pixels, cancelled, |pixel| {
+                self.negative_density(pixel.map(log_exposure))
+            })?;
         }
         if let Some(grain) = &self.grain {
-            grain.apply(
+            grain.apply_cancellable(
                 pixels,
                 width,
                 height,
                 pixel_size_um,
                 origin,
                 self.effect_seed(),
-            );
+                cancelled,
+            )?;
         }
+        check_cancelled(cancelled).ok()
     }
 
     /// Develop a padded spatial tile and progressively crop its halo after each
     /// spatial stage so downstream stages (especially grain) never compute work
     /// outside their own receptive field.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn develop_negative_tile(
+    pub(crate) fn develop_negative_tile_cancellable(
         &self,
         mut pixels: Vec<Channels>,
         padded: [u32; 4],   // [x, y, width, height] in sample-grid coords
         interior: [u32; 4], // [x, y, width, height] inside padded
         pixel_size_um: f64,
         grid_origin: SpatialOrigin, // origin of sample-grid (0, 0)
-    ) -> Vec<Channels> {
+        cancelled: &AtomicBool,
+    ) -> Option<Vec<Channels>> {
+        check_cancelled(cancelled).ok()?;
         let [mut rx, mut ry, mut rw, mut rh] = padded;
         let [ix, iy, iw, ih] = interior;
         assert_eq!((rw as usize).checked_mul(rh as usize), Some(pixels.len()));
@@ -807,11 +826,10 @@ impl Engine {
                 (iy - ry) as usize,
                 iw as usize,
                 ih as usize,
-            );
-            pixels
-                .par_iter_mut()
-                .for_each(|pixel| *pixel = self.develop_negative(*pixel));
-            return pixels;
+                cancelled,
+            )?;
+            map_pixels(&mut pixels, cancelled, |pixel| self.develop_negative(pixel))?;
+            return Some(pixels);
         }
         assert!(pixel_size_um.is_finite() && pixel_size_um > 0.0);
 
@@ -839,41 +857,47 @@ impl Engine {
                 (ny - *ry) as usize,
                 nw as usize,
                 nh as usize,
-            );
+                cancelled,
+            )?;
             *rx = nx;
             *ry = ny;
             *rw = nw;
             *rh = nh;
-            cropped
+            Some(cropped)
         };
 
         // Stage 1: linear film raw + scatter & halation.
-        pixels
-            .par_iter_mut()
-            .for_each(|pixel| *pixel = self.film.raw(*pixel).map(|raw| raw * self.camera_scale));
-        spatial::apply(
+        map_pixels(&mut pixels, cancelled, |pixel| {
+            self.film.raw(pixel).map(|raw| raw * self.camera_scale)
+        })?;
+        spatial::apply_cancellable(
             &mut pixels,
             rw as usize,
             rh as usize,
             self.spatial,
             self.film,
             pixel_size_um,
-        );
+            cancelled,
+        )?;
 
         // Stage 2: log exposure + DIR coupler development (point-wise or diffused).
         if self.spatial.has_active_dir_diffusion() {
-            pixels
-                .par_iter_mut()
-                .for_each(|pixel| *pixel = pixel.map(log_exposure));
-            self.diffuse_negative_density(&mut pixels, rw as usize, rh as usize, pixel_size_um);
+            map_pixels(&mut pixels, cancelled, |pixel| pixel.map(log_exposure))?;
+            self.diffuse_negative_density_cancellable(
+                &mut pixels,
+                rw as usize,
+                rh as usize,
+                pixel_size_um,
+                cancelled,
+            )?;
             // Shrink to the grain halo only before running stochastic grain.
-            pixels = shrink(pixels, &mut rx, &mut ry, &mut rw, &mut rh, grain_pad);
+            pixels = shrink(pixels, &mut rx, &mut ry, &mut rw, &mut rh, grain_pad)?;
         } else {
             // Shrink to the grain halo before point-wise development and grain.
-            pixels = shrink(pixels, &mut rx, &mut ry, &mut rw, &mut rh, grain_pad);
-            pixels
-                .par_iter_mut()
-                .for_each(|pixel| *pixel = self.negative_density(pixel.map(log_exposure)));
+            pixels = shrink(pixels, &mut rx, &mut ry, &mut rw, &mut rh, grain_pad)?;
+            map_pixels(&mut pixels, cancelled, |pixel| {
+                self.negative_density(pixel.map(log_exposure))
+            })?;
         }
 
         // Stage 3: film grain & dye clouds.
@@ -883,14 +907,15 @@ impl Engine {
                 y: grid_origin.y + ry * grid_origin.coord_step,
                 coord_step: grid_origin.coord_step,
             };
-            grain.apply(
+            grain.apply_cancellable(
                 &mut pixels,
                 rw as usize,
                 rh as usize,
                 pixel_size_um,
                 origin,
                 self.effect_seed(),
-            );
+                cancelled,
+            )?;
         }
 
         // Final crop to the requested interior rectangle.
@@ -905,15 +930,29 @@ impl Engine {
         self.print_negative_with_glare(film_density, None)
     }
 
-    pub(crate) fn print_glare_field(
+    pub(crate) fn print_glare_field_cancellable(
         &self,
         grid_origin: SpatialOrigin,
         grid_size: [u32; 2],
         x: Range<u32>,
         y: Range<u32>,
-    ) -> Option<GlareField> {
-        self.has_active_print_glare()
-            .then(|| GlareField::new(self.spatial, self.effect_seed, grid_origin, grid_size, x, y))
+        cancelled: &AtomicBool,
+    ) -> Option<Option<GlareField>> {
+        check_cancelled(cancelled).ok()?;
+        if self.has_active_print_glare() {
+            GlareField::new_cancellable(
+                self.spatial,
+                self.effect_seed,
+                grid_origin,
+                grid_size,
+                x,
+                y,
+                cancelled,
+            )
+            .map(Some)
+        } else {
+            Some(None)
+        }
     }
 
     pub(crate) fn print_negative_with_glare(
@@ -967,40 +1006,90 @@ impl Engine {
         }
     }
 
-    fn diffuse_negative_density(
+    fn diffuse_negative_density_cancellable(
         &self,
         log_raw: &mut [Channels],
         width: usize,
         height: usize,
         pixel_um: f64,
-    ) {
-        let silver: Vec<_> = log_raw
-            .par_iter()
-            .map(|&pixel| self.silver_density(pixel))
-            .collect();
-        let mut correction = Vec::with_capacity(log_raw.len());
+        cancelled: &AtomicBool,
+    ) -> Option<()> {
+        check_cancelled(cancelled).ok()?;
+        const CHUNK: usize = 256;
+        let mut silver = vec![[0.0; 3]; log_raw.len()];
+        silver
+            .par_chunks_mut(CHUNK)
+            .zip(log_raw.par_chunks(CHUNK))
+            .try_for_each(|(out, input)| {
+                check_cancelled(cancelled)?;
+                for (out, &pixel) in out.iter_mut().zip(input) {
+                    *out = self.silver_density(pixel);
+                }
+                Ok::<_, ()>(())
+            })
+            .ok()?;
+        let mut correction = vec![0.0; log_raw.len()];
         let scale = self.spatial.dir_diffusion_scale / pixel_um;
         for c in 0..3 {
-            correction.clear();
-            correction.extend(
-                silver
-                    .iter()
-                    .map(|&pixel| inhibitor(&self.film.couplers, pixel, c)),
-            );
-            let diffused = spatial::diffuse_dir_correction(&mut correction, width, height, scale);
+            correction
+                .par_chunks_mut(CHUNK)
+                .zip(silver.par_chunks(CHUNK))
+                .try_for_each(|(out, input)| {
+                    check_cancelled(cancelled)?;
+                    for (out, &pixel) in out.iter_mut().zip(input) {
+                        *out = inhibitor(&self.film.couplers, pixel, c);
+                    }
+                    Ok::<_, ()>(())
+                })
+                .ok()?;
+            let diffused = spatial::diffuse_dir_correction_cancellable(
+                &mut correction,
+                width,
+                height,
+                scale,
+                cancelled,
+            )?;
             log_raw
-                .par_iter_mut()
-                .zip(diffused.par_iter())
-                .for_each(|(pixel, &value)| {
-                    pixel[c] = interpolate_at(
-                        &self.film_curve_before_couplers,
-                        pixel[c] - value,
-                        0,
-                        c + 1,
-                    );
-                });
+                .par_chunks_mut(CHUNK)
+                .zip(diffused.par_chunks(CHUNK))
+                .try_for_each(|(pixels, values)| {
+                    check_cancelled(cancelled)?;
+                    for (pixel, &value) in pixels.iter_mut().zip(values) {
+                        pixel[c] = interpolate_at(
+                            &self.film_curve_before_couplers,
+                            pixel[c] - value,
+                            0,
+                            c + 1,
+                        );
+                    }
+                    Ok::<_, ()>(())
+                })
+                .ok()?;
         }
+        check_cancelled(cancelled).ok()
     }
+}
+
+pub(crate) fn check_cancelled(cancelled: &AtomicBool) -> Result<(), ()> {
+    (!cancelled.load(Ordering::Relaxed)).then_some(()).ok_or(())
+}
+
+fn map_pixels(
+    pixels: &mut [Channels],
+    cancelled: &AtomicBool,
+    map: impl Fn(Channels) -> Channels + Sync,
+) -> Option<()> {
+    pixels
+        .par_chunks_mut(256)
+        .try_for_each(|chunk| {
+            check_cancelled(cancelled)?;
+            for pixel in chunk {
+                *pixel = map(*pixel);
+            }
+            Ok::<_, ()>(())
+        })
+        .ok()?;
+    check_cancelled(cancelled).ok()
 }
 
 fn crop_channels(
@@ -1010,16 +1099,19 @@ fn crop_channels(
     offset_y: usize,
     new_width: usize,
     new_height: usize,
-) -> Vec<Channels> {
+    cancelled: &AtomicBool,
+) -> Option<Vec<Channels>> {
+    check_cancelled(cancelled).ok()?;
     if offset_x == 0 && offset_y == 0 && new_width == width && new_height * width == pixels.len() {
-        return pixels;
+        return Some(pixels);
     }
     let mut cropped = Vec::with_capacity(new_width * new_height);
     for row in offset_y..offset_y + new_height {
+        check_cancelled(cancelled).ok()?;
         let start = row * width + offset_x;
         cropped.extend_from_slice(&pixels[start..start + new_width]);
     }
-    cropped
+    Some(cropped)
 }
 
 impl PaperCalibration {
@@ -1239,7 +1331,7 @@ impl SpectralBand {
         // integration weights once when settings change.
         let incident = light * (-base * LN_10).exp();
         Self {
-            dyes: [cyan, magenta, yellow],
+            dyes: [cyan, magenta, yellow].map(|dye| -LN_10 * dye),
             weights: response.map(|weight| incident * weight),
         }
     }
@@ -1252,7 +1344,7 @@ impl SpectralBand {
 fn integrate(bands: &[SpectralBand], density: Channels) -> Channels {
     let mut sum = [0.0; 3];
     for band in bands {
-        let transmitted = (-LN_10 * dot(band.dyes, density)).exp();
+        let transmitted = dot(band.dyes, density).exp();
         for (total, weight) in sum.iter_mut().zip(band.weights) {
             *total += weight * transmitted;
         }

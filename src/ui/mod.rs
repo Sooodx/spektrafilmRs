@@ -11,6 +11,7 @@ use crate::{
     engine::{Engine, FILM_INFOS, OutputPath, PAPER_INFOS, Settings},
     photo::{
         CropRect, ExportFormat, ExportProgress, InputColor, InputEncoding, Photo, RawWhiteBalance,
+        Rotation,
     },
 };
 use canvas::CanvasState;
@@ -53,9 +54,12 @@ pub(crate) struct Darkroom {
     view_mode: ViewMode,
     compare_held: bool,
     canvas: CanvasState,
+    rotation: Rotation,
     crop: Option<CropRect>,
     cropped_original: Option<Arc<RenderImage>>,
     crop_editor: Option<CropEditor>,
+    presets_expanded: bool,
+    spatial_expanded: bool,
     export_format: ExportFormat,
     dialog_open: bool,
 
@@ -148,9 +152,12 @@ impl Darkroom {
             view_mode: ViewMode::Processed,
             compare_held: false,
             canvas: CanvasState::default(),
+            rotation: Rotation::None,
             crop: None,
             cropped_original: None,
             crop_editor: None,
+            presets_expanded: false,
+            spatial_expanded: false,
             export_format: ExportFormat::Tiff,
             dialog_open: false,
             loads: LoadQueue::default(),
@@ -370,6 +377,7 @@ impl Darkroom {
         Some(EditParameters {
             settings: self.settings,
             input,
+            rotation: self.rotation,
             crop: self.crop,
             effect_seed: self.effect_seed,
         })
@@ -435,15 +443,15 @@ impl Darkroom {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let old_active_rotation = self.active_rotation();
         let old_active_crop = self.active_crop();
         self.crop_editor = None;
-        let crop_changed = self.crop != parameters.crop;
-        if crop_changed {
-            self.crop = parameters.crop;
-            self.refresh_cropped_original(window, cx);
-        }
-        let reframe = crop_changed || old_active_crop != self.active_crop();
+        self.rotation = parameters.rotation;
+        self.crop = parameters.crop;
+        let reframe =
+            old_active_rotation != self.active_rotation() || old_active_crop != self.active_crop();
         if reframe {
+            self.refresh_cropped_original(window, cx);
             self.invalidate_crop_view(window);
         }
 
@@ -465,6 +473,12 @@ impl Darkroom {
         cx.notify();
     }
 
+    fn active_rotation(&self) -> Rotation {
+        self.crop_editor
+            .as_ref()
+            .map_or(self.rotation, |editor| editor.rotation)
+    }
+
     fn active_crop(&self) -> Option<CropRect> {
         self.crop.filter(|_| self.crop_editor.is_none())
     }
@@ -473,8 +487,26 @@ impl Darkroom {
         let loaded = self.photo.as_ref()?;
         Some(
             self.active_crop()
-                .unwrap_or_else(|| loaded.photo.full_rect()),
+                .unwrap_or_else(|| loaded.photo.rotated_full_rect(self.active_rotation())),
         )
+    }
+
+    fn needs_transformed_original(&self) -> bool {
+        self.active_crop().is_some() || self.active_rotation() != Rotation::None
+    }
+
+    fn toggle_presets_expanded(&mut self, cx: &mut Context<Self>) {
+        self.presets_expanded = !self.presets_expanded;
+        cx.notify();
+    }
+
+    fn toggle_spatial_expanded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit_gesture(cx);
+        self.spatial_expanded = !self.spatial_expanded;
+        if !self.spatial_expanded {
+            window.focus(&self.focus);
+        }
+        cx.notify();
     }
 
     fn can_edit_crop(&self) -> bool {
@@ -489,13 +521,33 @@ impl Darkroom {
         let Some(rect) = self.active_rect() else {
             return;
         };
-        self.crop_editor = Some(CropEditor::new(rect));
+        self.crop_editor = Some(CropEditor::new(rect, self.rotation));
         self.canvas.reset_framing();
         window.focus(&self.focus);
         if self.crop.is_some() {
+            self.refresh_cropped_original(window, cx);
             self.invalidate_crop_view(window);
             self.request_preview(window, cx);
         }
+        self.update_canvas(window, cx);
+    }
+
+    fn rotate_crop_draft(&mut self, clockwise: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_edit_crop() {
+            return;
+        }
+        let (Some(loaded), Some(editor)) = (&self.photo, &mut self.crop_editor) else {
+            return;
+        };
+        let (width, height) = loaded.photo.rotated_dimensions(editor.rotation);
+        if clockwise {
+            editor.rotate_cw([width, height]);
+        } else {
+            editor.rotate_ccw([width, height]);
+        }
+        self.refresh_cropped_original(window, cx);
+        self.invalidate_crop_view(window);
+        self.request_preview(window, cx);
         self.update_canvas(window, cx);
     }
 
@@ -506,11 +558,10 @@ impl Darkroom {
         let (Some(loaded), Some(editor)) = (&self.photo, &self.crop_editor) else {
             return;
         };
-        match editor
-            .draft
-            .validate_for(loaded.photo.width(), loaded.photo.height())
-        {
-            Ok(crop) => self.finish_crop(crop, window, cx),
+        let rotation = editor.rotation;
+        let (width, height) = loaded.photo.rotated_dimensions(rotation);
+        match editor.draft.validate_for(width, height) {
+            Ok(crop) => self.finish_crop(rotation, crop, window, cx),
             Err(error) => {
                 self.load_error = Some(error);
                 cx.notify();
@@ -520,7 +571,7 @@ impl Darkroom {
 
     fn cancel_crop_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.crop_editor.is_some() {
-            self.finish_crop(self.crop, window, cx);
+            self.finish_crop(self.rotation, self.crop, window, cx);
         }
     }
 
@@ -531,30 +582,42 @@ impl Darkroom {
         self.commit_edit_gesture(cx);
         if let Some(editor) = &mut self.crop_editor {
             if let Some(loaded) = &self.photo {
-                editor.reset(loaded.photo.full_rect());
-                cx.notify();
+                let rotation_changed = editor.rotation != Rotation::None;
+                editor.reset(loaded.photo.rotated_full_rect(Rotation::None));
+                if rotation_changed {
+                    self.refresh_cropped_original(window, cx);
+                    self.invalidate_crop_view(window);
+                    self.request_preview(window, cx);
+                    self.update_canvas(window, cx);
+                } else {
+                    cx.notify();
+                }
             }
-        } else if self.crop.is_some() {
-            self.finish_crop(None, window, cx);
+        } else if self.crop.is_some() || self.rotation != Rotation::None {
+            self.finish_crop(Rotation::None, None, window, cx);
         }
     }
 
     fn finish_crop(
         &mut self,
+        next_rotation: Rotation,
         next_crop: Option<CropRect>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let old_active_rotation = self.active_rotation();
         let old_active_crop = self.active_crop();
         self.crop_editor = None;
-        let crop_changed = self.crop != next_crop;
-        if crop_changed {
+        let changed = self.rotation != next_rotation || self.crop != next_crop;
+        if changed {
             self.commit_edit_gesture(cx);
+            self.rotation = next_rotation;
             self.crop = next_crop;
             self.record_history();
-            self.refresh_cropped_original(window, cx);
         }
-        if crop_changed || old_active_crop != next_crop {
+        let view_changed = old_active_rotation != next_rotation || old_active_crop != next_crop;
+        if view_changed {
+            self.refresh_cropped_original(window, cx);
             self.invalidate_crop_view(window);
             self.request_preview(window, cx);
         }
@@ -573,21 +636,33 @@ impl Darkroom {
         if let Some(old) = self.cropped_original.take() {
             let _ = window.drop_image(old);
         }
-        let (Some(crop), Some(loaded)) = (self.crop, &self.photo) else {
+        let rotation = self.active_rotation();
+        let crop = self.active_crop();
+        if crop.is_none() && rotation == Rotation::None {
+            return;
+        }
+        let Some(loaded) = &self.photo else {
             return;
         };
         let photo = loaded.photo.clone();
         let revision = loaded.revision;
         let job = cx.background_executor().spawn(async move {
             photo
-                .preview_cancellable(PREVIEW_MAX_SIDE, Some(crop), None, &AtomicBool::new(false))
+                .preview_cancellable(
+                    PREVIEW_MAX_SIDE,
+                    rotation,
+                    crop,
+                    None,
+                    &AtomicBool::new(false),
+                )
                 .map(render_image)
         });
         cx.spawn_in(window, async move |view, cx| {
             let overview = job.await;
             let _ = cx.update(|window, cx| {
                 view.update(cx, |this, cx| {
-                    if this.crop == Some(crop)
+                    if this.active_rotation() == rotation
+                        && this.active_crop() == crop
                         && this
                             .photo
                             .as_ref()
@@ -686,7 +761,8 @@ impl Darkroom {
                         if request.input.is_photo_edit()
                             && let LoadOutcome::Photo(next, _) = &outcome
                             && this.photo.as_ref().is_some_and(|current| {
-                                current.photo.full_rect() != next.photo.full_rect()
+                                current.photo.rotated_full_rect(Rotation::None)
+                                    != next.photo.rotated_full_rect(Rotation::None)
                             })
                         {
                             return Err("原片尺寸已改变，请重新打开照片".into());
@@ -734,16 +810,21 @@ impl Darkroom {
         if opened {
             self.photo_session += 1;
             self.commit_edit_gesture(cx);
+            let rotation = parameters.map_or(Rotation::None, |parameters| parameters.rotation);
             let crop = parameters.and_then(|parameters| parameters.crop);
             let different_file = self.photo.as_ref().is_none_or(|old| old.path != photo.path);
             if different_file {
                 self.view_mode = ViewMode::Processed;
             }
-            let next_rect = crop.unwrap_or_else(|| photo.photo.full_rect());
-            if different_file || self.active_rect() != Some(next_rect) || self.crop_editor.is_some()
+            let next_rect = crop.unwrap_or_else(|| photo.photo.rotated_full_rect(rotation));
+            if different_file
+                || self.active_rect() != Some(next_rect)
+                || self.active_rotation() != rotation
+                || self.crop_editor.is_some()
             {
                 self.canvas.reset_framing();
             }
+            self.rotation = rotation;
             self.crop = crop;
             self.effect_seed = parameters.map_or(0, |parameters| parameters.effect_seed);
             self.crop_editor = None;
@@ -763,6 +844,7 @@ impl Darkroom {
             self.history.reset(EditParameters {
                 settings: self.settings,
                 input: photo.input,
+                rotation: self.rotation,
                 crop: self.crop,
                 effect_seed: self.effect_seed,
             });
@@ -1019,11 +1101,12 @@ impl Darkroom {
     }
 
     fn start_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rotation = self.active_rotation();
         let crop = self.active_crop();
         if self.preview_running
             || !self.preview_pending
             || self.loads.pending().is_some()
-            || (crop.is_some() && self.cropped_original.is_none())
+            || (self.needs_transformed_original() && self.cropped_original.is_none())
         {
             return;
         }
@@ -1043,7 +1126,13 @@ impl Darkroom {
             let engine = Engine::new_with_seed(settings, effect_seed)?;
             Ok::<_, String>(
                 photo
-                    .preview_cancellable(PREVIEW_MAX_SIDE, crop, Some(&engine), &cancelled)
+                    .preview_cancellable(
+                        PREVIEW_MAX_SIDE,
+                        rotation,
+                        crop,
+                        Some(&engine),
+                        &cancelled,
+                    )
                     .map(render_image),
             )
         });
@@ -1118,6 +1207,7 @@ impl Darkroom {
             parameters: EditParameters {
                 settings: self.settings,
                 input: loaded.input,
+                rotation: self.rotation,
                 crop: self.crop,
                 effect_seed: self.effect_seed,
             },
@@ -1199,6 +1289,7 @@ impl Darkroom {
         let preset = EditPreset::from_parameters(EditParameters {
             settings: self.settings,
             input: loaded.input,
+            rotation: self.rotation,
             crop: self.crop,
             effect_seed: self.effect_seed,
         });
@@ -1377,6 +1468,7 @@ impl Darkroom {
         let settings = self.settings;
         let effect_seed = self.effect_seed;
         let format = self.export_format;
+        let rotation = self.rotation;
         let crop = self.crop;
         let stem = source.file_stem().unwrap_or_default().to_string_lossy();
         let suggestion = format!("{stem}-暗房.{}", format.extension());
@@ -1398,7 +1490,10 @@ impl Darkroom {
                     Ok(Some(path)) => {
                         this.export = ExportState::Running {
                             progress: progress.clone(),
-                            height: crop.map_or_else(|| photo.height(), |rect| rect.height),
+                            height: crop.map_or_else(
+                                || photo.rotated_dimensions(rotation).1,
+                                |rect| rect.height,
+                            ),
                         };
                         Some(path)
                     }
@@ -1447,6 +1542,7 @@ impl Darkroom {
                         &source,
                         path,
                         format,
+                        rotation,
                         crop,
                         &export_progress,
                     )
@@ -1487,6 +1583,7 @@ fn export_photo(
     source: &Path,
     mut path: PathBuf,
     format: ExportFormat,
+    rotation: Rotation,
     crop: Option<CropRect>,
     progress: &ExportProgress,
 ) -> Result<PathBuf, String> {
@@ -1509,7 +1606,15 @@ fn export_photo(
 
     let engine = Engine::new_with_seed(settings, effect_seed)?;
     // The save dialog could only confirm overwrite for the exact path it returned.
-    photo.export(&path, &engine, format, crop, !needs_extension, progress)?;
+    photo.export(
+        &path,
+        &engine,
+        format,
+        rotation,
+        crop,
+        !needs_extension,
+        progress,
+    )?;
     Ok(path)
 }
 
@@ -1563,6 +1668,7 @@ mod tests {
             parameters: EditParameters {
                 settings: Settings::default(),
                 input: EditInput::Raster(InputEncoding::Srgb),
+                rotation: Rotation::None,
                 crop: None,
                 effect_seed: 0,
             },
@@ -1590,6 +1696,7 @@ mod tests {
         let mut preset = EditPreset::from_parameters(EditParameters {
             settings: Settings::default(),
             input: EditInput::Raw(RawWhiteBalance::Daylight),
+            rotation: Rotation::None,
             crop: None,
             effect_seed: 0,
         });

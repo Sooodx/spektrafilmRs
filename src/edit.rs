@@ -2,7 +2,7 @@
 
 use crate::{
     engine::{FILM_INFOS, OutputPath, PAPER_INFOS, Settings, SpatialSettings},
-    photo::{CropRect, InputEncoding, RawWhiteBalance},
+    photo::{CropRect, InputEncoding, RawWhiteBalance, Rotation},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -36,6 +36,7 @@ pub(crate) enum EditInput {
 pub(crate) struct EditParameters {
     pub(crate) settings: Settings,
     pub(crate) input: EditInput,
+    pub(crate) rotation: Rotation,
     pub(crate) crop: Option<CropRect>,
     pub(crate) effect_seed: u64,
 }
@@ -77,6 +78,8 @@ impl EditRecord {
         let parameters = EditParameters {
             settings: stored.settings.into_settings("编辑记录")?,
             input: stored.input.into(),
+            rotation: Rotation::from_degrees(stored.rotation_degrees)
+                .ok_or("编辑记录的旋转角度无效（仅支持 0、90、180、270）")?,
             crop: stored.crop.map(Into::into),
             effect_seed: stored.effect_seed,
         };
@@ -108,6 +111,7 @@ impl EditRecord {
             source: StoredPath::from_path(stored_source)?,
             settings: StoredSettings::from_settings(self.parameters.settings, "编辑记录")?,
             input: self.parameters.input.into(),
+            rotation_degrees: self.parameters.rotation.degrees(),
             crop: self.parameters.crop.map(Into::into),
             effect_seed: self.parameters.effect_seed,
         };
@@ -329,10 +333,16 @@ struct StoredRecord {
     source: StoredPath,
     settings: StoredSettings,
     input: StoredInput,
+    #[serde(default, skip_serializing_if = "is_zero_rotation")]
+    rotation_degrees: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     crop: Option<StoredCrop>,
     #[serde(default, skip_serializing_if = "is_zero_seed")]
     effect_seed: u64,
+}
+
+fn is_zero_rotation(degrees: &u16) -> bool {
+    *degrees == 0
 }
 
 fn is_zero_seed(seed: &u64) -> bool {

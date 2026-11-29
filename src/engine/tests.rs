@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::atomic::AtomicBool,
+};
 
 use super::{
     Channels, Engine, FILM_CALIBRATIONS, FILM_INFOS, FilmKind, OutputPath, OutputStage,
@@ -57,12 +60,15 @@ fn dir_diffusion_matches_python_hdr_edges() {
             })
             .unwrap();
             densities.clone_from(&log_raw);
-            engine.diffuse_negative_density(
-                &mut densities,
-                WIDTH,
-                HEIGHT,
-                pixel_um.parse().unwrap(),
-            );
+            engine
+                .diffuse_negative_density_cancellable(
+                    &mut densities,
+                    WIDTH,
+                    HEIGHT,
+                    pixel_um.parse().unwrap(),
+                    &AtomicBool::new(false),
+                )
+                .unwrap();
             let edge = 76 - (HEIGHT / 2) / 4 + (HEIGHT / 2) * WIDTH;
             let local = engine.negative_density(log_raw[edge]);
             assert!(
@@ -112,7 +118,15 @@ fn dir_diffusion_uniform_patches_match_the_python_kernel_gain() {
             );
             for pixel_um in [25.0, 4.25] {
                 let mut patch = vec![log; SIDE * SIDE];
-                engine.diffuse_negative_density(&mut patch, SIDE, SIDE, pixel_um);
+                engine
+                    .diffuse_negative_density_cancellable(
+                        &mut patch,
+                        SIDE,
+                        SIDE,
+                        pixel_um,
+                        &AtomicBool::new(false),
+                    )
+                    .unwrap();
                 for pixel in patch {
                     for c in 0..3 {
                         max_error = max_error.max((pixel[c] - expected[c]).abs());
@@ -215,7 +229,14 @@ fn print_glare_matches_python_dark_patch_statistics() {
             );
             assert!(base[1] < 0.02, "{base:?}");
             let glare = engine
-                .print_glare_field(SpatialOrigin::default(), [side; 2], 0..side, 0..side)
+                .print_glare_field_cancellable(
+                    SpatialOrigin::default(),
+                    [side; 2],
+                    0..side,
+                    0..side,
+                    &AtomicBool::new(false),
+                )
+                .unwrap()
                 .unwrap();
             let amount = glare.amount(0, 0);
             let expected = matrix_vector(

@@ -1,10 +1,10 @@
 //! Spatial filters and effects, following Python spektrafilm 3bb2c2d.
 
 use rayon::prelude::*;
-use std::ops::Range;
+use std::{ops::Range, sync::atomic::AtomicBool};
 
 use super::{
-    Channels, FilmCalibration, SpatialOrigin, SpatialSettings,
+    Channels, FilmCalibration, SpatialOrigin, SpatialSettings, check_cancelled,
     rng::{GLARE_STREAM, Rng},
 };
 
@@ -78,32 +78,50 @@ pub(super) fn dir_diffusion_padding_px(settings: SpatialSettings, pixel_um: f64)
         .fold(core, u32::max)
 }
 
-pub(super) fn diffuse_dir_correction(
+pub(super) fn diffuse_dir_correction_cancellable(
     correction: &mut [f64],
     width: usize,
     height: usize,
     scale: f64,
-) -> Vec<f64> {
+    cancelled: &AtomicBool,
+) -> Option<Vec<f64>> {
+    check_cancelled(cancelled).ok()?;
     // Filter deviations around a constant so recursive round-off cannot
     // accumulate on the constant part of the inhibitor in flat patches.
     let baseline = correction[0];
-    for value in correction.iter_mut() {
-        *value -= baseline;
+    for chunk in correction.chunks_mut(4096) {
+        check_cancelled(cancelled).ok()?;
+        for value in chunk {
+            *value -= baseline;
+        }
     }
-    let mut core =
-        gaussian_filter_2d_channel(correction, width, height, DIR_DIFFUSION_SIZE_UM * scale);
-    let tail =
-        exponential_filter_2d_channel(correction, width, height, DIR_DIFFUSION_TAIL_UM * scale);
+    let mut core = gaussian_filter_2d_channel_cancellable(
+        correction,
+        width,
+        height,
+        DIR_DIFFUSION_SIZE_UM * scale,
+        cancelled,
+    )?;
+    let tail = exponential_filter_2d_channel(
+        correction,
+        width,
+        height,
+        DIR_DIFFUSION_TAIL_UM * scale,
+        cancelled,
+    )?;
     let tail_baseline = baseline
         * EXPONENTIAL_FIT
             .iter()
             .map(|(weight, _)| weight)
             .sum::<f64>();
-    for (core, tail) in core.iter_mut().zip(tail) {
-        *core = (1.0 - DIR_DIFFUSION_TAIL_WEIGHT) * (*core + baseline)
-            + DIR_DIFFUSION_TAIL_WEIGHT * (tail + tail_baseline);
+    for (core, tail) in core.chunks_mut(4096).zip(tail.chunks(4096)) {
+        check_cancelled(cancelled).ok()?;
+        for (core, &tail) in core.iter_mut().zip(tail) {
+            *core = (1.0 - DIR_DIFFUSION_TAIL_WEIGHT) * (*core + baseline)
+                + DIR_DIFFUSION_TAIL_WEIGHT * (tail + tail_baseline);
+        }
     }
-    core
+    Some(core)
 }
 
 pub(crate) struct GlareField {
@@ -114,14 +132,16 @@ pub(crate) struct GlareField {
 }
 
 impl GlareField {
-    pub(super) fn new(
+    pub(super) fn new_cancellable(
         settings: SpatialSettings,
         seed: u64,
         origin: SpatialOrigin,
         [grid_width, grid_height]: [u32; 2],
         x: Range<u32>,
         y: Range<u32>,
-    ) -> Self {
+        cancelled: &AtomicBool,
+    ) -> Option<Self> {
+        check_cancelled(cancelled).ok()?;
         let pad = filter_padding(GLARE_BLUR_PX);
         let left = x.start.saturating_sub(pad);
         let top = y.start.saturating_sub(pad);
@@ -131,32 +151,41 @@ impl GlareField {
         let padded_height = (bottom - top) as usize;
         let mean = settings.print_glare_percent;
         let std = settings.print_glare_roughness * mean;
-        let mut samples = Vec::with_capacity(padded_width * padded_height);
-        for sy in top..bottom {
-            let sample_y = origin.y + sy * origin.coord_step;
-            for sx in left..right {
-                let sample_x = origin.x + sx * origin.coord_step;
-                samples.push(
-                    Rng::new(seed, sample_x, sample_y, 0, 0, GLARE_STREAM)
-                        .sample_lognormal_from_mean_std(mean, std),
-                );
-            }
-        }
-        let filtered =
-            gaussian_filter_2d_channel(&samples, padded_width, padded_height, GLARE_BLUR_PX);
-        let width = x.len();
-        let amounts = (y.clone())
-            .flat_map(|row| {
-                let start = (row - top) as usize * padded_width + (x.start - left) as usize;
-                filtered[start..start + width].iter().map(|v| v / 100.0)
+        let mut samples = vec![0.0; padded_width * padded_height];
+        samples
+            .par_chunks_exact_mut(padded_width)
+            .zip((top..bottom).into_par_iter())
+            .try_for_each(|(row, sy)| {
+                check_cancelled(cancelled)?;
+                let sample_y = origin.y + sy * origin.coord_step;
+                for (sample, sx) in row.iter_mut().zip(left..right) {
+                    let sample_x = origin.x + sx * origin.coord_step;
+                    *sample = Rng::new(seed, sample_x, sample_y, 0, 0, GLARE_STREAM)
+                        .sample_lognormal_from_mean_std(mean, std);
+                }
+                Ok::<_, ()>(())
             })
-            .collect();
-        Self {
+            .ok()?;
+        let filtered = gaussian_filter_2d_channel_cancellable(
+            &samples,
+            padded_width,
+            padded_height,
+            GLARE_BLUR_PX,
+            cancelled,
+        )?;
+        let width = x.len();
+        let mut amounts = Vec::with_capacity(width * y.len());
+        for row in y.clone() {
+            check_cancelled(cancelled).ok()?;
+            let start = (row - top) as usize * padded_width + (x.start - left) as usize;
+            amounts.extend(filtered[start..start + width].iter().map(|v| v / 100.0));
+        }
+        Some(Self {
             x: x.start,
             y: y.start,
             width,
             amounts,
-        }
+        })
     }
 
     pub(crate) fn amount(&self, x: u32, y: u32) -> f64 {
@@ -164,36 +193,62 @@ impl GlareField {
     }
 }
 
-pub(super) fn apply(
+pub(super) fn apply_cancellable(
     raw: &mut [Channels],
     width: usize,
     height: usize,
     settings: SpatialSettings,
     film: &FilmCalibration,
     pixel_um: f64,
-) {
+    cancelled: &AtomicBool,
+) -> Option<()> {
+    check_cancelled(cancelled).ok()?;
     let scatter = settings.has_active_scatter();
     let halation = settings.has_active_halation();
     if !scatter && !halation {
-        return;
+        return Some(());
     }
     let mut channel = Vec::with_capacity(raw.len());
     for c in 0..3 {
+        check_cancelled(cancelled).ok()?;
         let strength = film.halation_strength[c] * settings.halation_amount;
         if !scatter && (!halation || strength <= 0.0) {
             continue;
         }
         channel.clear();
-        channel.extend(raw.iter().map(|pixel| pixel[c]));
+        for chunk in raw.chunks(4096) {
+            check_cancelled(cancelled).ok()?;
+            channel.extend(chunk.iter().map(|pixel| pixel[c]));
+        }
         if scatter {
             let core_um = SCATTER_CORE_UM[c] * settings.scatter_scale;
             let tail_um = SCATTER_TAIL_UM[c] * settings.scatter_scale;
             let tail_weight = SCATTER_TAIL_WEIGHT[c];
-            let tail = exponential_filter_2d_channel(&channel, width, height, tail_um / pixel_um);
-            let core = gaussian_filter_2d_channel(&channel, width, height, core_um / pixel_um);
-            for ((raw, core), tail) in channel.iter_mut().zip(core).zip(tail) {
-                let scattered = (1.0 - tail_weight) * core + tail_weight * tail;
-                *raw = (1.0 - settings.scatter_amount) * *raw + settings.scatter_amount * scattered;
+            let tail = exponential_filter_2d_channel(
+                &channel,
+                width,
+                height,
+                tail_um / pixel_um,
+                cancelled,
+            )?;
+            let core = gaussian_filter_2d_channel_cancellable(
+                &channel,
+                width,
+                height,
+                core_um / pixel_um,
+                cancelled,
+            )?;
+            for ((raw, core), tail) in channel
+                .chunks_mut(4096)
+                .zip(core.chunks(4096))
+                .zip(tail.chunks(4096))
+            {
+                check_cancelled(cancelled).ok()?;
+                for ((raw, &core), &tail) in raw.iter_mut().zip(core).zip(tail) {
+                    let scattered = (1.0 - tail_weight) * core + tail_weight * tail;
+                    *raw = (1.0 - settings.scatter_amount) * *raw
+                        + settings.scatter_amount * scattered;
+                }
             }
         }
         if halation && strength > 0.0 {
@@ -206,15 +261,23 @@ pub(super) fn apply(
                     .into_iter()
                     .enumerate()
                     .map(|(k, weight)| (weight, sigma * ((k + 1) as f64).sqrt())),
-            );
-            for (raw, halo) in channel.iter_mut().zip(halo) {
-                *raw = (*raw + strength * halo) / (1.0 + strength);
+                cancelled,
+            )?;
+            for (raw, halo) in channel.chunks_mut(4096).zip(halo.chunks(4096)) {
+                check_cancelled(cancelled).ok()?;
+                for (raw, &halo) in raw.iter_mut().zip(halo) {
+                    *raw = (*raw + strength * halo) / (1.0 + strength);
+                }
             }
         }
-        for (pixel, value) in raw.iter_mut().zip(&channel) {
-            pixel[c] = *value;
+        for (pixels, values) in raw.chunks_mut(4096).zip(channel.chunks(4096)) {
+            check_cancelled(cancelled).ok()?;
+            for (pixel, &value) in pixels.iter_mut().zip(values) {
+                pixel[c] = value;
+            }
         }
     }
+    check_cancelled(cancelled).ok()
 }
 
 fn exponential_filter_2d_channel(
@@ -222,12 +285,14 @@ fn exponential_filter_2d_channel(
     width: usize,
     height: usize,
     decay_constant: f64,
-) -> Vec<f64> {
+    cancelled: &AtomicBool,
+) -> Option<Vec<f64>> {
     gaussian_mixture(
         data,
         width,
         height,
         EXPONENTIAL_FIT.map(|(weight, ratio)| (weight, ratio * decay_constant)),
+        cancelled,
     )
 }
 
@@ -236,37 +301,47 @@ fn gaussian_mixture(
     width: usize,
     height: usize,
     components: impl IntoIterator<Item = (f64, f64)>,
-) -> Vec<f64> {
+    cancelled: &AtomicBool,
+) -> Option<Vec<f64>> {
     let mut components = components.into_iter();
     let (weight, sigma) = components
         .next()
         .expect("a Gaussian mixture has components");
-    let mut result = gaussian_filter_2d_channel(data, width, height, sigma);
-    for value in &mut result {
-        *value *= weight;
-    }
-    for (weight, sigma) in components {
-        let filtered = gaussian_filter_2d_channel(data, width, height, sigma);
-        for (sum, value) in result.iter_mut().zip(filtered) {
-            *sum += weight * value;
+    let mut result = gaussian_filter_2d_channel_cancellable(data, width, height, sigma, cancelled)?;
+    for chunk in result.chunks_mut(4096) {
+        check_cancelled(cancelled).ok()?;
+        for value in chunk {
+            *value *= weight;
         }
     }
-    result
+    for (weight, sigma) in components {
+        let filtered =
+            gaussian_filter_2d_channel_cancellable(data, width, height, sigma, cancelled)?;
+        for (sums, values) in result.chunks_mut(4096).zip(filtered.chunks(4096)) {
+            check_cancelled(cancelled).ok()?;
+            for (sum, &value) in sums.iter_mut().zip(values) {
+                *sum += weight * value;
+            }
+        }
+    }
+    Some(result)
 }
 
-pub(super) fn gaussian_filter_2d_channel(
+pub(super) fn gaussian_filter_2d_channel_cancellable(
     data: &[f64],
     width: usize,
     height: usize,
     sigma: f64,
-) -> Vec<f64> {
+    cancelled: &AtomicBool,
+) -> Option<Vec<f64>> {
+    check_cancelled(cancelled).ok()?;
     if data.is_empty() || sigma <= 0.0 {
-        return data.to_vec();
+        return Some(data.to_vec());
     }
     if sigma < FIR_SIGMA_LIMIT {
-        fir_filter(data, width, height, sigma)
+        fir_filter_cancellable(data, width, height, sigma, cancelled)
     } else {
-        yvv_filter(data, width, sigma)
+        yvv_filter_cancellable(data, width, sigma, cancelled)
     }
 }
 
@@ -280,10 +355,16 @@ fn reflect(i: isize, n: usize) -> usize {
     }
 }
 
-fn fir_filter(data: &[f64], width: usize, height: usize, sigma: f64) -> Vec<f64> {
+fn fir_filter_cancellable(
+    data: &[f64],
+    width: usize,
+    height: usize,
+    sigma: f64,
+    cancelled: &AtomicBool,
+) -> Option<Vec<f64>> {
     let radius = fir_radius(sigma);
     if radius == 0 {
-        return data.to_vec();
+        return Some(data.to_vec());
     }
     let mut kernel: Vec<_> = (0..=2 * radius)
         .map(|k| {
@@ -302,9 +383,10 @@ fn fir_filter(data: &[f64], width: usize, height: usize, sigma: f64) -> Vec<f64>
     output
         .par_chunks_exact_mut(width)
         .enumerate()
-        .for_each_init(
+        .try_for_each_init(
             || vec![0.0; width],
             |vertical, (y, out)| {
+                check_cancelled(cancelled)?;
                 vertical.fill(0.0);
                 for (k, &weight) in kernel.iter().enumerate() {
                     let row = reflect(y as isize + k as isize - radius as isize, height);
@@ -312,6 +394,7 @@ fn fir_filter(data: &[f64], width: usize, height: usize, sigma: f64) -> Vec<f64>
                         *sum += pixel * weight;
                     }
                 }
+                check_cancelled(cancelled)?;
                 for (x, pixel) in out.iter_mut().enumerate() {
                     *pixel = if x >= radius && x + radius < width {
                         vertical[x - radius..]
@@ -330,9 +413,12 @@ fn fir_filter(data: &[f64], width: usize, height: usize, sigma: f64) -> Vec<f64>
                             .sum()
                     };
                 }
+                Ok::<_, ()>(())
             },
-        );
-    output
+        )
+        .ok()?;
+    check_cancelled(cancelled).ok()?;
+    Some(output)
 }
 
 struct Yvv {
@@ -364,42 +450,126 @@ impl Yvv {
     }
 }
 
-fn yvv_filter(data: &[f64], width: usize, sigma: f64) -> Vec<f64> {
+fn yvv_filter_cancellable(
+    data: &[f64],
+    width: usize,
+    sigma: f64,
+    cancelled: &AtomicBool,
+) -> Option<Vec<f64>> {
+    check_cancelled(cancelled).ok()?;
     let coeffs = Yvv::new(sigma);
     let mut output = data.to_vec();
-    output.par_chunks_exact_mut(width).for_each(|row| {
-        let mut state = [row[0]; 3];
-        for sample in row.iter_mut() {
-            coeffs.step(sample, &mut state);
-        }
-        state = [row[width - 1]; 3];
-        for sample in row.iter_mut().rev() {
-            coeffs.step(sample, &mut state);
-        }
-    });
-
-    let mut states: Vec<_> = output[..width].iter().map(|&value| [value; 3]).collect();
-    for row in output.chunks_exact_mut(width) {
-        for (sample, state) in row.iter_mut().zip(&mut states) {
-            coeffs.step(sample, state);
-        }
-    }
-    let last_row = output.len() - width;
-    for (state, &value) in states.iter_mut().zip(&output[last_row..]) {
-        *state = [value; 3];
-    }
-    for row in output.chunks_exact_mut(width).rev() {
-        for (sample, state) in row.iter_mut().zip(&mut states) {
-            coeffs.step(sample, state);
-        }
-    }
     output
+        .par_chunks_exact_mut(width)
+        .try_for_each(|row| {
+            check_cancelled(cancelled)?;
+            let mut state = [row[0]; 3];
+            for sample in row.iter_mut() {
+                coeffs.step(sample, &mut state);
+            }
+            check_cancelled(cancelled)?;
+            state = [row[width - 1]; 3];
+            for sample in row.iter_mut().rev() {
+                coeffs.step(sample, &mut state);
+            }
+            Ok::<_, ()>(())
+        })
+        .ok()?;
+
+    // Borrow disjoint strips from each row. Each worker keeps its column
+    // states in cache and sweeps the original pixels in place.
+    const STRIP_WIDTH: usize = 64;
+    let height = output.len() / width;
+    let mut strips: Vec<_> = (0..width.div_ceil(STRIP_WIDTH))
+        .map(|_| Vec::with_capacity(height))
+        .collect();
+    for row in output.chunks_exact_mut(width) {
+        check_cancelled(cancelled).ok()?;
+        for (strip, subrow) in strips.iter_mut().zip(row.chunks_mut(STRIP_WIDTH)) {
+            strip.push(subrow);
+        }
+    }
+    strips
+        .into_par_iter()
+        .try_for_each(|mut strip| {
+            check_cancelled(cancelled)?;
+            let mut states = [[0.0; 3]; STRIP_WIDTH];
+            for (state, &sample) in states.iter_mut().zip(strip[0].iter()) {
+                *state = [sample; 3];
+            }
+            for row in &mut strip {
+                check_cancelled(cancelled)?;
+                for (sample, state) in row.iter_mut().zip(&mut states) {
+                    coeffs.step(sample, state);
+                }
+            }
+            for (state, &sample) in states.iter_mut().zip(strip[height - 1].iter()) {
+                *state = [sample; 3];
+            }
+            for row in strip.into_iter().rev() {
+                check_cancelled(cancelled)?;
+                for (sample, state) in row.iter_mut().zip(&mut states) {
+                    coeffs.step(sample, state);
+                }
+            }
+            Ok::<_, ()>(())
+        })
+        .ok()?;
+    check_cancelled(cancelled).ok()?;
+    Some(output)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::{FILM_CALIBRATIONS, FILM_INFOS};
+
+    #[test]
+    fn parallel_yvv_matches_sequential_sweeps_bit_for_bit() {
+        let cancelled = AtomicBool::new(false);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        for (width, height, sigma) in [(1, 73, 3.0), (209, 1, 9.0), (139, 73, 47.0)] {
+            let input: Vec<_> = (0..width * height)
+                .map(|i| ((13 * i % 101) as f64 - 1.5) / 29.0)
+                .collect();
+            let coeffs = Yvv::new(sigma);
+            let mut expected = input.clone();
+            for row in expected.chunks_exact_mut(width) {
+                let mut state = [row[0]; 3];
+                for sample in row.iter_mut() {
+                    coeffs.step(sample, &mut state);
+                }
+                state = [row[width - 1]; 3];
+                for sample in row.iter_mut().rev() {
+                    coeffs.step(sample, &mut state);
+                }
+            }
+            let mut states: Vec<_> = expected[..width].iter().map(|&v| [v; 3]).collect();
+            for row in expected.chunks_exact_mut(width) {
+                for (sample, state) in row.iter_mut().zip(&mut states) {
+                    coeffs.step(sample, state);
+                }
+            }
+            let last = expected.len() - width;
+            for (state, &value) in states.iter_mut().zip(&expected[last..]) {
+                *state = [value; 3];
+            }
+            for row in expected.chunks_exact_mut(width).rev() {
+                for (sample, state) in row.iter_mut().zip(&mut states) {
+                    coeffs.step(sample, state);
+                }
+            }
+            let actual = pool
+                .install(|| yvv_filter_cancellable(&input, width, sigma, &cancelled))
+                .unwrap();
+            for (actual, expected) in actual.iter().zip(expected) {
+                assert_eq!(actual.to_bits(), expected.to_bits());
+            }
+        }
+    }
 
     #[test]
     fn python_spatial_reference_matches_on_hdr_edge() {
@@ -435,14 +605,16 @@ mod tests {
                     ..SpatialSettings::default()
                 };
                 filtered.clone_from(&input);
-                apply(
+                apply_cancellable(
                     &mut filtered,
                     WIDTH,
                     HEIGHT,
                     settings,
                     &FILM_CALIBRATIONS[film],
                     pixel_size.parse().unwrap(),
-                );
+                    &AtomicBool::new(false),
+                )
+                .unwrap();
                 last_case = Some(case);
                 case_count += 1;
             }

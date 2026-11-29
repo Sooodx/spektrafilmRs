@@ -121,7 +121,7 @@ mod tests {
     use super::*;
     use crate::{
         engine::Settings,
-        photo::{InputEncoding, RawWhiteBalance},
+        photo::{InputEncoding, RawWhiteBalance, Rotation},
     };
 
     fn parameters(camera_ev: f64) -> EditParameters {
@@ -131,6 +131,7 @@ mod tests {
                 ..Settings::default()
             },
             input: EditInput::Raster(InputEncoding::Srgb),
+            rotation: Rotation::None,
             crop: None,
             effect_seed: 0,
         }

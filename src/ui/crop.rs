@@ -1,4 +1,4 @@
-use crate::photo::CropRect;
+use crate::photo::{CropRect, Rotation};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CropAspect {
@@ -108,6 +108,7 @@ pub(super) fn hit_test(
 
 pub(super) struct CropEditor {
     pub(super) draft: CropRect,
+    pub(super) rotation: Rotation,
     pub(super) aspect: CropAspect,
     pub(super) hovered: Option<CropHandle>,
     pub(super) drag: Option<CropDrag>,
@@ -115,9 +116,10 @@ pub(super) struct CropEditor {
 }
 
 impl CropEditor {
-    pub(super) fn new(draft: CropRect) -> Self {
+    pub(super) fn new(draft: CropRect, rotation: Rotation) -> Self {
         Self {
             draft,
+            rotation,
             aspect: CropAspect::Free,
             hovered: None,
             drag: None,
@@ -125,8 +127,30 @@ impl CropEditor {
         }
     }
 
+    pub(super) fn rotate_cw(&mut self, frame: [u32; 2]) {
+        self.rotation = self.rotation.rotate_cw();
+        self.draft = self.draft.rotate_cw(frame[0], frame[1]);
+        self.after_rotate();
+    }
+
+    pub(super) fn rotate_ccw(&mut self, frame: [u32; 2]) {
+        self.rotation = self.rotation.rotate_ccw();
+        self.draft = self.draft.rotate_ccw(frame[0], frame[1]);
+        self.after_rotate();
+    }
+
+    fn after_rotate(&mut self) {
+        self.hovered = None;
+        self.drag = None;
+        if let CropAspect::Ratio(width, height) = self.aspect
+            && width != height
+        {
+            self.swapped = !self.swapped;
+        }
+    }
+
     pub(super) fn reset(&mut self, full: CropRect) {
-        *self = Self::new(full);
+        *self = Self::new(full, Rotation::None);
     }
 
     pub(super) fn select_aspect(&mut self, aspect: CropAspect, image: [u32; 2]) {
@@ -328,7 +352,7 @@ mod tests {
     fn free_drags_clamp_each_edge_and_keep_the_opposite_anchor() {
         let image = [100, 80];
         let initial = rect([20, 15], [60, 50]);
-        let mut editor = CropEditor::new(initial);
+        let mut editor = CropEditor::new(initial, Rotation::None);
         for (handle, delta, expected) in [
             (
                 CropHandle::TopLeft,
@@ -379,7 +403,7 @@ mod tests {
             (CropAspect::Ratio(16, 9), [16, 9]),
         ] {
             let initial = rect([90, 70], [390, 264]);
-            let mut editor = CropEditor::new(initial);
+            let mut editor = CropEditor::new(initial, Rotation::None);
             editor.select_aspect(aspect, image);
             assert!(editor.draft.x >= initial.x && editor.draft.y >= initial.y);
             assert!(editor.draft.width == initial.width || editor.draft.height == initial.height);
@@ -425,7 +449,7 @@ mod tests {
         let initial = rect([15, 20], [90, 60]);
         let image = [240, 200];
         let make_editor = || {
-            let mut editor = CropEditor::new(initial);
+            let mut editor = CropEditor::new(initial, Rotation::None);
             editor.select_aspect(CropAspect::Ratio(3, 2), image);
             editor.drag = Some(CropDrag::new(
                 CropHandle::Right,
@@ -452,11 +476,130 @@ mod tests {
 
     #[test]
     fn ratio_selection_can_expand_from_a_tiny_crop_and_supports_tiny_images() {
-        let mut editor = CropEditor::new(rect([42, 29], [2, 3]));
+        let mut editor = CropEditor::new(rect([42, 29], [2, 3]), Rotation::None);
         editor.select_aspect(CropAspect::Ratio(4, 3), [640, 480]);
         assert_eq!(editor.draft, CropRect::full(640, 480));
         editor.reset(CropRect::full(1, 1));
         editor.select_aspect(CropAspect::Ratio(16, 9), [1, 1]);
         assert_eq!(editor.draft, CropRect::full(1, 1));
+    }
+
+    #[test]
+    fn rotation_transforms_draft_round_trips_and_clears_interaction_state() {
+        let base_frame = [300, 200];
+        let initial = rect([30, 20], [120, 80]);
+        let mut editor = CropEditor::new(initial, Rotation::None);
+        editor.hovered = Some(CropHandle::TopLeft);
+        editor.drag = Some(CropDrag::new(CropHandle::Move, initial, [50.0, 50.0]));
+
+        let frame_for = |rotation: Rotation| {
+            let (width, height) = rotation.dimensions(base_frame[0], base_frame[1]);
+            [width, height]
+        };
+
+        let expected_cw = [
+            (Rotation::Cw90, rect([100, 30], [80, 120])),
+            (Rotation::R180, rect([150, 100], [120, 80])),
+            (Rotation::Cw270, rect([20, 150], [80, 120])),
+            (Rotation::None, initial),
+        ];
+        for (expected_rotation, expected_draft) in expected_cw {
+            let current_frame = frame_for(editor.rotation);
+            editor.rotate_cw(current_frame);
+            assert_eq!(editor.rotation, expected_rotation);
+            assert_eq!(editor.draft, expected_draft);
+            assert!(editor.hovered.is_none());
+            assert!(editor.drag.is_none());
+            let next_frame = frame_for(editor.rotation);
+            assert!(
+                editor
+                    .draft
+                    .validate_for(next_frame[0], next_frame[1])
+                    .is_ok()
+            );
+        }
+
+        let expected_ccw = [
+            (Rotation::Cw270, rect([20, 150], [80, 120])),
+            (Rotation::R180, rect([150, 100], [120, 80])),
+            (Rotation::Cw90, rect([100, 30], [80, 120])),
+            (Rotation::None, initial),
+        ];
+        for (expected_rotation, expected_draft) in expected_ccw {
+            let current_frame = frame_for(editor.rotation);
+            editor.rotate_ccw(current_frame);
+            assert_eq!(editor.rotation, expected_rotation);
+            assert_eq!(editor.draft, expected_draft);
+        }
+
+        // CW followed by CCW returns to the exact starting state at every orientation.
+        for start in [
+            Rotation::None,
+            Rotation::Cw90,
+            Rotation::R180,
+            Rotation::Cw270,
+        ] {
+            let start_frame = frame_for(start);
+            let box_rect = rect([12, 18], [90, 60]);
+            let mut pair = CropEditor::new(box_rect, start);
+            pair.rotate_cw(start_frame);
+            pair.rotate_ccw(frame_for(pair.rotation));
+            assert_eq!(pair.rotation, start);
+            assert_eq!(pair.draft, box_rect);
+        }
+    }
+
+    #[test]
+    fn rotation_keeps_locked_aspect_ratios_consistent_and_reset_clears_rotation() {
+        let base_frame = [600, 400];
+        let frame_for = |rotation: Rotation| {
+            let (width, height) = rotation.dimensions(base_frame[0], base_frame[1]);
+            [width, height]
+        };
+
+        for (aspect, expected_ratio_90) in [
+            (CropAspect::Ratio(3, 2), [2u32, 3]),
+            (CropAspect::Ratio(16, 9), [9, 16]),
+            (CropAspect::Ratio(1, 1), [1, 1]),
+            (CropAspect::Original, [400, 600]),
+        ] {
+            let mut editor = CropEditor::new(CropRect::full(600, 400), Rotation::None);
+            editor.select_aspect(aspect, base_frame);
+            let before = editor.draft;
+
+            editor.rotate_cw(base_frame);
+            let rotated_frame = frame_for(editor.rotation);
+            assert_eq!(editor.rotation, Rotation::Cw90);
+            assert_eq!(editor.draft.width, before.height);
+            assert_eq!(editor.draft.height, before.width);
+
+            // Dragging after rotation preserves the rotated aspect ratio.
+            drag(
+                &mut editor,
+                CropHandle::BottomRight,
+                [-40.0, -40.0],
+                rotated_frame,
+            );
+            let draft = editor.draft;
+            assert!(
+                draft
+                    .validate_for(rotated_frame[0], rotated_frame[1])
+                    .is_ok()
+            );
+            let cross = u64::from(draft.width) * u64::from(expected_ratio_90[1]);
+            let inverse = u64::from(draft.height) * u64::from(expected_ratio_90[0]);
+            assert!(
+                cross.abs_diff(inverse)
+                    <= u64::from(expected_ratio_90[0].max(expected_ratio_90[1])) / 2,
+                "aspect {aspect:?}: draft={draft:?}, expected_ratio={expected_ratio_90:?}"
+            );
+
+            // Reset restores unrotated full frame and free aspect.
+            editor.reset(CropRect::full(base_frame[0], base_frame[1]));
+            assert_eq!(editor.rotation, Rotation::None);
+            assert_eq!(editor.aspect, CropAspect::Free);
+            assert!(!editor.swapped);
+            assert_eq!(editor.draft, CropRect::full(base_frame[0], base_frame[1]));
+        }
     }
 }

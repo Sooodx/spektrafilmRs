@@ -10,6 +10,7 @@ fn record(source: PathBuf) -> EditRecord {
         parameters: EditParameters {
             settings: recipe_settings(),
             input: EditInput::Raster(InputEncoding::LinearProPhoto),
+            rotation: Rotation::None,
             crop: None,
             effect_seed: 0,
         },
@@ -346,6 +347,7 @@ fn preset_parameters(input: EditInput) -> EditParameters {
     EditParameters {
         settings: recipe_settings(),
         input,
+        rotation: Rotation::None,
         crop: None,
         effect_seed: 0,
     }
@@ -662,6 +664,7 @@ fn applying_a_preset_changes_only_settings_and_compatible_white_balance() {
         let current = EditParameters {
             settings: Settings::default(),
             input: current_input,
+            rotation: Rotation::None,
             crop: Some(CropRect::full(20, 16)),
             effect_seed: 0,
         };
@@ -833,6 +836,7 @@ fn applying_a_preset_is_one_history_step_and_an_identical_preset_preserves_redo(
     let initial = EditParameters {
         settings: Settings::default(),
         input: EditInput::Raw(RawWhiteBalance::Camera),
+        rotation: Rotation::None,
         crop: None,
         effect_seed: 0,
     };
@@ -905,9 +909,53 @@ fn v1_records_round_trip_optional_crops_and_validate_the_nested_schema() {
 }
 
 #[test]
-fn presets_omit_crop_and_history_restores_whole_crop_in_one_step() {
+fn edit_records_round_trip_rotation_and_validate_v1_degrees() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join(RECORD_NAME);
+    let mut recipe = record(directory.path().join("photo.png"));
+    for (rotation, degrees) in [
+        (Rotation::None, 0),
+        (Rotation::Cw90, 90),
+        (Rotation::R180, 180),
+        (Rotation::Cw270, 270),
+    ] {
+        recipe.parameters.rotation = rotation;
+        recipe.write(&path, true).unwrap();
+        let stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored["version"], 1);
+        if degrees == 0 {
+            assert!(stored.get("rotation_degrees").is_none());
+        } else {
+            assert_eq!(stored["rotation_degrees"], degrees);
+        }
+        assert_eq!(
+            EditRecord::read(&path).unwrap().parameters,
+            recipe.parameters
+        );
+    }
+
+    let mut legacy: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("rotation_degrees");
+    fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert_eq!(
+        EditRecord::read(&path).unwrap().parameters.rotation,
+        Rotation::None
+    );
+    for degrees in [45, 360] {
+        legacy["rotation_degrees"] = json!(degrees);
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(
+            EditRecord::read(&path).err().unwrap(),
+            "编辑记录的旋转角度无效（仅支持 0、90、180、270）"
+        );
+    }
+}
+
+#[test]
+fn presets_omit_framing_and_history_restores_framing_in_one_step() {
     let initial = preset_parameters(EditInput::Raster(InputEncoding::Srgb));
     let cropped = EditParameters {
+        rotation: Rotation::Cw270,
         crop: Some(CropRect {
             x: 4,
             y: 12,
@@ -922,8 +970,10 @@ fn presets_omit_crop_and_history_restores_whole_crop_in_one_step() {
     preset.write(&path, None, false).unwrap();
     let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert!(saved.get("crop").is_none());
-    assert_eq!(preset.apply_to(cropped).0.crop, cropped.crop);
-    assert_eq!(preset.apply_to(initial).0.crop, None);
+    assert!(saved.get("rotation_degrees").is_none());
+    let preset = EditPreset::read(&path).unwrap();
+    assert_eq!(preset.apply_to(cropped).0, cropped);
+    assert_eq!(preset.apply_to(initial).0, initial);
 
     let mut history = EditHistory::default();
     history.reset(initial);

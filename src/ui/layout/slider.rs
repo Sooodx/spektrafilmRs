@@ -291,8 +291,17 @@ impl Darkroom {
                             {
                                 window.focus(&focus);
                                 let _ = view.update(cx, |this, cx| {
-                                    this.begin_edit_gesture(dragging.clone(), cx);
-                                    set_from_pointer(this, event.position.x, window, cx);
+                                    if event.click_count == 2 {
+                                        this.set_discrete_adjustment(
+                                            adjustment,
+                                            adjustment.reference(),
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        this.begin_edit_gesture(dragging.clone(), cx);
+                                        set_from_pointer(this, event.position.x, window, cx);
+                                    }
                                 });
                                 cx.stop_propagation();
                             }
@@ -354,7 +363,31 @@ impl Darkroom {
                     )
                     .child(
                         div()
+                            .id(("adjustment-value", adjustment as usize))
                             .text_xs()
+                            .px_1()
+                            .rounded_sm()
+                            .when(enabled, |value| {
+                                value
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(HOVER)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(
+                                            move |this, event: &MouseDownEvent, window, cx| {
+                                                if event.click_count == 2 {
+                                                    this.set_discrete_adjustment(
+                                                        adjustment,
+                                                        adjustment.reference(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                    cx.stop_propagation();
+                                                }
+                                            },
+                                        ),
+                                    )
+                            })
                             .when(!enabled, |value| value.text_color(rgb(MUTED)))
                             .child(value_text),
                     ),

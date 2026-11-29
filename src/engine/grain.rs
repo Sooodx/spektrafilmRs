@@ -1,12 +1,12 @@
 //! Development-stage grain and dye clouds, following Python spektrafilm 3bb2c2d.
 
 use rayon::prelude::*;
-use std::array;
+use std::{array, sync::atomic::AtomicBool};
 
 use super::{
-    Channels, Curve, FilmCalibration, SpatialOrigin, SpatialSettings, read_f32,
+    Channels, Curve, FilmCalibration, SpatialOrigin, SpatialSettings, check_cancelled, read_f32,
     rng::Rng,
-    spatial::{filter_padding, gaussian_filter_2d_channel},
+    spatial::{filter_padding, gaussian_filter_2d_channel_cancellable},
 };
 
 const BASE_PARTICLE_AREA_UM2: f64 = 0.2;
@@ -85,7 +85,8 @@ impl Grain {
             .saturating_add(final_padding)
     }
 
-    pub(super) fn apply(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_cancellable(
         &self,
         density: &mut [Channels],
         width: usize,
@@ -93,10 +94,12 @@ impl Grain {
         pixel_um: f64,
         origin: SpatialOrigin,
         seed: u64,
-    ) {
+        cancelled: &AtomicBool,
+    ) -> Option<()> {
         let area_ratio = pixel_um.powi(2) / self.particle_area_um2;
 
         for c in 0..3 {
+            check_cancelled(cancelled).ok()?;
             let mut channel = match &self.model {
                 GrainModel::Single(maxima) => {
                     let particles = ParticleModel::new(
@@ -108,7 +111,8 @@ impl Grain {
                     out.par_chunks_exact_mut(width)
                         .zip(density.par_chunks_exact(width))
                         .enumerate()
-                        .for_each(|(row_y, (out_row, in_row))| {
+                        .try_for_each(|(row_y, (out_row, in_row))| {
+                            check_cancelled(cancelled)?;
                             let y = origin.y + row_y as u32 * origin.coord_step;
                             for (col_x, (dst, pixel)) in out_row.iter_mut().zip(in_row).enumerate()
                             {
@@ -116,7 +120,9 @@ impl Grain {
                                 let mut rng = Rng::new(seed, x, y, c as u8, 0, PARTICLE_STREAM);
                                 *dst = particles.develop(pixel[c] + DENSITY_MIN[c], &mut rng);
                             }
-                        });
+                            Ok::<_, ()>(())
+                        })
+                        .ok()?;
                     out
                 }
                 GrainModel::Sublayers(curves) => {
@@ -131,7 +137,8 @@ impl Grain {
                         .zip(third.par_chunks_exact_mut(width))
                         .zip(density.par_chunks_exact(width))
                         .enumerate()
-                        .for_each(|(row_y, (((r0, r1), r2), in_row))| {
+                        .try_for_each(|(row_y, (((r0, r1), r2), in_row))| {
+                            check_cancelled(cancelled)?;
                             let y = origin.y + row_y as u32 * origin.coord_step;
                             for col_x in 0..width {
                                 let x = origin.x + col_x as u32 * origin.coord_step;
@@ -143,57 +150,84 @@ impl Grain {
                                 let mut rng2 = Rng::new(seed, x, y, c as u8, 2, PARTICLE_STREAM);
                                 r2[col_x] = models[2].0.develop(split[2] + models[2].1, &mut rng2);
                             }
-                        });
-                    let mut channel = gaussian_filter_2d_channel(
+                            Ok::<_, ()>(())
+                        })
+                        .ok()?;
+                    let mut channel = gaussian_filter_2d_channel_cancellable(
                         &first,
                         width,
                         height,
                         models[0].0.cloud_sigma(),
-                    );
+                        cancelled,
+                    )?;
                     drop(first);
                     for (layer, (particle, _)) in [second, third].into_iter().zip(&models[1..]) {
-                        let filtered = gaussian_filter_2d_channel(
+                        let filtered = gaussian_filter_2d_channel_cancellable(
                             &layer,
                             width,
                             height,
                             particle.cloud_sigma(),
-                        );
-                        for (sum, value) in channel.iter_mut().zip(filtered) {
-                            *sum += value;
+                            cancelled,
+                        )?;
+                        for (sums, values) in channel.chunks_mut(4096).zip(filtered.chunks(4096)) {
+                            check_cancelled(cancelled).ok()?;
+                            for (sum, &value) in sums.iter_mut().zip(values) {
+                                *sum += value;
+                            }
                         }
                     }
                     if let Some((sigma, blur)) = micro_structure(pixel_um) {
                         let mut clumping = vec![0.0; density.len()];
-                        clumping.par_chunks_exact_mut(width).enumerate().for_each(
-                            |(row_y, out_row)| {
+                        clumping
+                            .par_chunks_exact_mut(width)
+                            .enumerate()
+                            .try_for_each(|(row_y, out_row)| {
+                                check_cancelled(cancelled)?;
                                 let y = origin.y + row_y as u32 * origin.coord_step;
                                 for (col_x, dst) in out_row.iter_mut().enumerate() {
                                     let x = origin.x + col_x as u32 * origin.coord_step;
                                     *dst = Rng::new(seed, x, y, c as u8, 0, MICRO_STRUCTURE_STREAM)
                                         .sample_lognormal_from_mean_std(1.0, sigma);
                                 }
-                            },
-                        );
+                                Ok::<_, ()>(())
+                            })
+                            .ok()?;
                         if blur > 0.0 {
-                            clumping = gaussian_filter_2d_channel(&clumping, width, height, blur);
+                            clumping = gaussian_filter_2d_channel_cancellable(
+                                &clumping, width, height, blur, cancelled,
+                            )?;
                         }
-                        for (sample, factor) in channel.iter_mut().zip(clumping) {
-                            *sample *= factor;
+                        for (samples, factors) in
+                            channel.chunks_mut(4096).zip(clumping.chunks(4096))
+                        {
+                            check_cancelled(cancelled).ok()?;
+                            for (sample, &factor) in samples.iter_mut().zip(factors) {
+                                *sample *= factor;
+                            }
                         }
                     }
                     channel
                 }
             };
-            for value in &mut channel {
-                *value -= DENSITY_MIN[c];
+            for chunk in channel.chunks_mut(4096) {
+                check_cancelled(cancelled).ok()?;
+                for value in chunk {
+                    *value -= DENSITY_MIN[c];
+                }
             }
             if self.blur > 0.0 {
-                channel = gaussian_filter_2d_channel(&channel, width, height, self.blur);
+                channel = gaussian_filter_2d_channel_cancellable(
+                    &channel, width, height, self.blur, cancelled,
+                )?;
             }
-            for (pixel, value) in density.iter_mut().zip(channel) {
-                pixel[c] = value;
+            for (pixels, values) in density.chunks_mut(4096).zip(channel.chunks(4096)) {
+                check_cancelled(cancelled).ok()?;
+                for (pixel, &value) in pixels.iter_mut().zip(values) {
+                    pixel[c] = value;
+                }
             }
         }
+        check_cancelled(cancelled).ok()
     }
 }
 
@@ -335,14 +369,20 @@ mod tests {
                 )
                 .unwrap();
                 data = vec![[level.parse::<f64>().unwrap(); 3]; SIDE * SIDE];
-                engine.grain.as_ref().unwrap().apply(
-                    &mut data,
-                    SIDE,
-                    SIDE,
-                    pixel_um.parse().unwrap(),
-                    SpatialOrigin::default(),
-                    engine.effect_seed(),
-                );
+                engine
+                    .grain
+                    .as_ref()
+                    .unwrap()
+                    .apply_cancellable(
+                        &mut data,
+                        SIDE,
+                        SIDE,
+                        pixel_um.parse().unwrap(),
+                        SpatialOrigin::default(),
+                        engine.effect_seed(),
+                        &AtomicBool::new(false),
+                    )
+                    .unwrap();
                 last_case = Some(case);
                 case_count += 1;
             }

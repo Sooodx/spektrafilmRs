@@ -149,7 +149,8 @@ fn open_record_source(
         EditInput::Raw(_) => Err("此编辑记录需要 RAW 原片（DNG、CR2 或 RW2）".into()),
     }?;
     if let Some(crop) = parameters.crop {
-        parameters.crop = crop.validate_for(photo.width(), photo.height())?;
+        let (width, height) = photo.rotated_dimensions(parameters.rotation);
+        parameters.crop = crop.validate_for(width, height)?;
     }
     Ok((photo, parameters))
 }
@@ -274,7 +275,10 @@ impl LoadQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{engine::Settings, photo::InputColor};
+    use crate::{
+        engine::Settings,
+        photo::{InputColor, Rotation},
+    };
     use RawWhiteBalance::{Camera, Custom, Daylight, Tungsten};
 
     fn raster_parameters() -> EditParameters {
@@ -284,8 +288,54 @@ mod tests {
                 ..Settings::default()
             },
             input: EditInput::Raster(InputEncoding::LinearSrgb),
+            rotation: Rotation::None,
             crop: None,
             effect_seed: 0,
+        }
+    }
+
+    #[test]
+    fn relocation_validates_crop_against_rotated_photo_dimensions() {
+        use crate::photo::CropRect;
+
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.png");
+        image::RgbImage::new(8, 6).save(&source).unwrap();
+
+        let full_rotated = CropRect::full(6, 8);
+        let valid_rotated = CropRect {
+            x: 1,
+            y: 2,
+            width: 5,
+            height: 6,
+        };
+        let invalid_rotated = CropRect {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 6,
+        };
+        for (crop, expected) in [
+            (full_rotated, Ok(None)),
+            (valid_rotated, Ok(Some(valid_rotated))),
+            (invalid_rotated, Err(())),
+        ] {
+            let parameters = EditParameters {
+                rotation: Rotation::Cw90,
+                crop: Some(crop),
+                ..raster_parameters()
+            };
+            let result = open_record_source(&source, parameters);
+            match (result, expected) {
+                (Ok((_, validated)), Ok(expected_crop)) => {
+                    assert_eq!(validated.rotation, Rotation::Cw90);
+                    assert_eq!(validated.crop, expected_crop);
+                }
+                (Err(error), Err(())) => {
+                    assert!(error.contains("裁切区域超出原图范围"), "{error}");
+                }
+                _ => panic!("unexpected rotated validation result for crop {crop:?}"),
+            }
         }
     }
 
