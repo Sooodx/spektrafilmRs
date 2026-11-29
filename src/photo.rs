@@ -123,7 +123,7 @@ pub struct Photo {
     pub bits_per_channel: u8,
 }
 
-// Retain at most 15,360,000 bytes of density samples per decoded photo.
+// Above the overview size, the per-pixel path avoids allocating a density buffer.
 const MAX_CACHED_PREVIEW_PIXELS: u64 = 800 * 800;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -179,6 +179,49 @@ pub struct PreviewRegion {
     pub width: u32,
     pub height: u32,
     pub stride: u32,
+}
+
+#[derive(Clone, Copy)]
+struct SampleGrid {
+    crop: CropRect,
+    stride: u32,
+}
+
+impl SampleGrid {
+    fn dimensions(self) -> (u32, u32) {
+        (
+            self.crop.width.div_ceil(self.stride),
+            self.crop.height.div_ceil(self.stride),
+        )
+    }
+
+    fn sample(self, input: &Rgb32FImage, x: u32, y: u32) -> [f64; 3] {
+        let left = self.crop.x + x * self.stride;
+        let top = self.crop.y + y * self.stride;
+        if self.stride == 1 {
+            return input[(left, top)].0.map(f64::from);
+        }
+        let right = left
+            .saturating_add(self.stride)
+            .min(self.crop.x + self.crop.width);
+        let bottom = top
+            .saturating_add(self.stride)
+            .min(self.crop.y + self.crop.height);
+        average_linear(input, left, top, right, bottom)
+    }
+}
+
+struct SpatialTile {
+    rect: CropRect,
+    densities: Vec<[f64; 3]>,
+}
+
+impl SpatialTile {
+    fn density(&self, x: u32, y: u32) -> [f64; 3] {
+        let index =
+            (y - self.rect.y) as usize * self.rect.width as usize + (x - self.rect.x) as usize;
+        self.densities[index]
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -485,6 +528,47 @@ impl Photo {
         image
     }
 
+    fn full_pixel_size_um(&self, engine: &Engine) -> f64 {
+        engine.film_format_mm() * 1000.0 / f64::from(self.width().max(self.height()))
+    }
+
+    fn spatial_preview_densities(
+        &self,
+        max_side: u32,
+        crop: Option<CropRect>,
+        rect: CropRect,
+        engine: &Engine,
+        cancelled: &AtomicBool,
+    ) -> Option<Vec<[f64; 3]>> {
+        let longest_side = rect.width.max(rect.height);
+        let (width, height, linear) = if longest_side <= max_side {
+            let grid = SampleGrid {
+                crop: rect,
+                stride: 1,
+            };
+            (
+                rect.width,
+                rect.height,
+                self.sample_grid(grid, CropRect::full(rect.width, rect.height)),
+            )
+        } else {
+            let image = self.downsample(max_side, crop, rect);
+            (
+                image.width(),
+                image.height(),
+                image.pixels().map(|pixel| pixel.0.map(f64::from)).collect(),
+            )
+        };
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
+        let pixel_um = self.full_pixel_size_um(engine)
+            * (f64::from(longest_side) / f64::from(width.max(height)));
+        let densities =
+            engine.develop_negative_buffer(&linear, width as usize, height as usize, pixel_um);
+        (!cancelled.load(Ordering::Relaxed)).then_some(densities)
+    }
+
     fn preview_densities(
         &self,
         max_side: u32,
@@ -494,8 +578,9 @@ impl Photo {
         cancelled: &AtomicBool,
     ) -> Option<Arc<Vec<[f64; 3]>>> {
         // Photo owns immutable linear pixels for a single input interpretation.
+        let cache_side = max_side.min(rect.width.max(rect.height));
         let key = PreviewNegativeKey {
-            max_side,
+            max_side: cache_side,
             crop,
             negative: engine.negative_key(),
         };
@@ -510,25 +595,30 @@ impl Photo {
             return Some(cached);
         }
 
-        let thumbnail = self.downsample(max_side, crop, rect);
-        if cancelled.load(Ordering::Relaxed) {
-            return None;
-        }
-        let mut densities = vec![[0.0; 3]; thumbnail.as_raw().len() / 3];
-        const CHUNK_PIXELS: usize = 256;
-        densities
-            .par_chunks_mut(CHUNK_PIXELS)
-            .zip(thumbnail.as_raw().par_chunks(3 * CHUNK_PIXELS))
-            .try_for_each(|(output, input)| {
-                if cancelled.load(Ordering::Relaxed) {
-                    return Err(());
-                }
-                for (density, rgb) in output.iter_mut().zip(input.chunks_exact(3)) {
-                    *density = engine.develop_negative([rgb[0], rgb[1], rgb[2]].map(f64::from));
-                }
-                Ok(())
-            })
-            .ok()?;
+        let densities = if engine.has_spatial_effects() {
+            self.spatial_preview_densities(max_side, crop, rect, engine, cancelled)?
+        } else {
+            let thumbnail = self.downsample(max_side, crop, rect);
+            if cancelled.load(Ordering::Relaxed) {
+                return None;
+            }
+            let mut densities = vec![[0.0; 3]; thumbnail.as_raw().len() / 3];
+            const CHUNK_PIXELS: usize = 256;
+            densities
+                .par_chunks_mut(CHUNK_PIXELS)
+                .zip(thumbnail.as_raw().par_chunks(3 * CHUNK_PIXELS))
+                .try_for_each(|(output, input)| {
+                    if cancelled.load(Ordering::Relaxed) {
+                        return Err(());
+                    }
+                    for (density, rgb) in output.iter_mut().zip(input.chunks_exact(3)) {
+                        *density = engine.develop_negative([rgb[0], rgb[1], rgb[2]].map(f64::from));
+                    }
+                    Ok(())
+                })
+                .ok()?;
+            densities
+        };
         let densities = Arc::new(densities);
         // A completed negative can be reused even if a later print is cancelled.
         self.preview_negatives
@@ -556,20 +646,29 @@ impl Photo {
         let crop = self.resolve_crop(crop).ok()?;
         let rect = crop.unwrap_or_else(|| self.full_rect());
         let max_side = max_side.max(1);
-        if rect.width.max(rect.height) <= max_side {
+        let spatial = engine.is_some_and(Engine::has_spatial_effects);
+        let longest_side = rect.width.max(rect.height);
+        if !spatial && longest_side <= max_side {
             return render_linear_display(rect.width, rect.height, engine, cancelled, |x, y| {
                 self.linear[(rect.x + x, rect.y + y)].0.map(f64::from)
             });
         }
 
-        let (width, height) = rect.thumbnail_dimensions(max_side);
-        if let Some(engine) = engine
-            && u64::from(width) * u64::from(height) <= MAX_CACHED_PREVIEW_PIXELS
-        {
-            let densities = self.preview_densities(max_side, crop, rect, engine, cancelled)?;
-            return render_display(width, height, cancelled, |x, y| {
-                engine.print_negative(densities[y as usize * width as usize + x as usize])
-            });
+        let (width, height) = rect.thumbnail_dimensions(max_side.min(longest_side));
+        if let Some(engine) = engine {
+            if u64::from(width) * u64::from(height) <= MAX_CACHED_PREVIEW_PIXELS {
+                let densities = self.preview_densities(max_side, crop, rect, engine, cancelled)?;
+                return render_display(width, height, cancelled, |x, y| {
+                    engine.print_negative(densities[y as usize * width as usize + x as usize])
+                });
+            }
+            if spatial {
+                let densities =
+                    self.spatial_preview_densities(max_side, crop, rect, engine, cancelled)?;
+                return render_display(width, height, cancelled, |x, y| {
+                    engine.print_negative(densities[y as usize * width as usize + x as usize])
+                });
+            }
         }
         let thumbnail = self.downsample(max_side, crop, rect);
         render_linear_display(width, height, engine, cancelled, |x, y| {
@@ -588,21 +687,82 @@ impl Photo {
             .resolve_crop(crop)
             .ok()?
             .unwrap_or_else(|| self.full_rect());
-        let stride = region.stride;
-        let last_x = i64::from((rect.width - 1) / stride);
-        let last_y = i64::from((rect.height - 1) / stride);
+        if region.stride == 0 || cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
+        if region.width == 0 || region.height == 0 {
+            return Some(RgbaImage::new(region.width, region.height));
+        }
+        let grid = SampleGrid {
+            crop: rect,
+            stride: region.stride,
+        };
+        let (width, height) = grid.dimensions();
+        let sample_coordinate = |origin: i64, offset, size| {
+            origin
+                .saturating_add(i64::from(offset))
+                .clamp(0, i64::from(size) - 1) as u32
+        };
+        let sample_x = |x| sample_coordinate(region.x, x, width);
+        let sample_y = |y| sample_coordinate(region.y, y, height);
+        if let Some(engine) = engine.filter(|engine| engine.has_spatial_effects()) {
+            let pixel_um = self.full_pixel_size_um(engine) * f64::from(region.stride);
+            let x = sample_x(0);
+            let y = sample_y(0);
+            let interior = CropRect {
+                x,
+                y,
+                width: sample_x(region.width - 1) - x + 1,
+                height: sample_y(region.height - 1) - y + 1,
+            };
+            let pad = engine.spatial_padding_px(pixel_um);
+            let tile = self.develop_spatial_tile(grid, interior, pad, pixel_um, engine);
+            return render_display(region.width, region.height, cancelled, |x, y| {
+                engine.print_negative(tile.density(sample_x(x), sample_y(y)))
+            });
+        }
         render_linear_display(region.width, region.height, engine, cancelled, |x, y| {
-            let sample_x = region.x.saturating_add(i64::from(x)).clamp(0, last_x) as u32;
-            let sample_y = region.y.saturating_add(i64::from(y)).clamp(0, last_y) as u32;
-            let left = rect.x + sample_x * stride;
-            let top = rect.y + sample_y * stride;
-            if stride == 1 {
-                return self.linear[(left, top)].0.map(f64::from);
-            }
-            let right = left.saturating_add(stride).min(rect.x + rect.width);
-            let bottom = top.saturating_add(stride).min(rect.y + rect.height);
-            average_linear(&self.linear, left, top, right, bottom)
+            grid.sample(&self.linear, sample_x(x), sample_y(y))
         })
+    }
+
+    fn sample_grid(&self, grid: SampleGrid, rect: CropRect) -> Vec<[f64; 3]> {
+        let mut samples = Vec::with_capacity(rect.width as usize * rect.height as usize);
+        for y in rect.y..rect.y + rect.height {
+            samples.extend((rect.x..rect.x + rect.width).map(|x| grid.sample(&self.linear, x, y)));
+        }
+        samples
+    }
+
+    fn develop_spatial_tile(
+        &self,
+        grid: SampleGrid,
+        interior: CropRect,
+        pad: u32,
+        pixel_um: f64,
+        engine: &Engine,
+    ) -> SpatialTile {
+        let (width, height) = grid.dimensions();
+        let x = interior.x.saturating_sub(pad);
+        let y = interior.y.saturating_sub(pad);
+        let right = (interior.x + interior.width).saturating_add(pad).min(width);
+        let bottom = (interior.y + interior.height)
+            .saturating_add(pad)
+            .min(height);
+        let rect = CropRect {
+            x,
+            y,
+            width: right - x,
+            height: bottom - y,
+        };
+        let mut densities = self.sample_grid(grid, rect);
+        engine.develop_negative_in_place(
+            &mut densities,
+            rect.width as usize,
+            rect.height as usize,
+            pixel_um,
+        );
+        SpatialTile { rect, densities }
     }
 
     pub fn export(
@@ -678,6 +838,10 @@ impl Photo {
         let start = rect.y as usize * stride + rect.x as usize * 3;
         let source = self.linear.as_raw();
         let output_samples: &mut [T] = output.as_mut();
+        if engine.has_spatial_effects() {
+            self.render_spatial_export(rect, engine, progress, &quantize, output_samples)?;
+            return Ok(output);
+        }
         output_samples
             .par_chunks_exact_mut(row_samples)
             .enumerate()
@@ -695,6 +859,94 @@ impl Photo {
             })?;
         progress.check_cancelled()?;
         Ok(output)
+    }
+
+    fn render_spatial_export<T: Copy + Send>(
+        &self,
+        crop: CropRect,
+        engine: &Engine,
+        progress: &ExportProgress,
+        quantize: &(impl Fn(f64) -> T + Sync),
+        output: &mut [T],
+    ) -> Result<(), String> {
+        const TILE_SIDE: u32 = 512;
+        const SCRATCH_BUDGET_BYTES: u64 = 128 * 1024 * 1024;
+
+        let grid = SampleGrid { crop, stride: 1 };
+        let pixel_um = self.full_pixel_size_um(engine);
+        let pad = engine.spatial_padding_px(pixel_um);
+        let tile_side = |size: u32| {
+            if pad >= size.saturating_sub(TILE_SIDE) {
+                // When padding reaches almost across an axis, render that axis
+                // in one pass to avoid nearly identical padded buffers.
+                size
+            } else {
+                TILE_SIDE
+            }
+        };
+        let tile_width = tile_side(crop.width);
+        let tile_height = tile_side(crop.height);
+        let row_samples = crop.width as usize * 3;
+        let tile_row_samples = tile_width as usize * 3;
+
+        // Split output rows into disjoint tile slices so each Rayon task can
+        // write directly into the encoder's image buffer.
+        let mut tiles = Vec::new();
+        let mut tiles_left_in_band = Vec::new();
+        for (band, rows) in output
+            .chunks_mut(row_samples * tile_height as usize)
+            .enumerate()
+        {
+            let y = band as u32 * tile_height;
+            let height = tile_height.min(crop.height - y);
+            let first_tile = tiles.len();
+            for x in (0..crop.width).step_by(tile_width as usize) {
+                let interior = CropRect {
+                    x,
+                    y,
+                    width: tile_width.min(crop.width - x),
+                    height,
+                };
+                tiles.push((interior, Vec::with_capacity(height as usize)));
+            }
+            tiles_left_in_band.push(AtomicU32::new((tiles.len() - first_tile) as u32));
+            for row in rows.chunks_exact_mut(row_samples) {
+                for ((_, tile_rows), fragment) in tiles[first_tile..]
+                    .iter_mut()
+                    .zip(row.chunks_mut(tile_row_samples))
+                {
+                    tile_rows.push(fragment);
+                }
+            }
+        }
+
+        // One padded RGB buffer plus channel and convolution scratch. Limit
+        // concurrent tiles according to their padded footprint.
+        let padded_side = |tile: u32, size| tile.saturating_add(pad.saturating_mul(2)).min(size);
+        let padded_pixels = u64::from(padded_side(tile_width, crop.width))
+            * u64::from(padded_side(tile_height, crop.height));
+        let workers = (SCRATCH_BUDGET_BYTES / padded_pixels.saturating_mul(64)).max(1) as usize;
+        for batch in tiles.chunks_mut(workers) {
+            batch.par_iter_mut().try_for_each(|(interior, rows)| {
+                progress.check_cancelled()?;
+                let tile = self.develop_spatial_tile(grid, *interior, pad, pixel_um, engine);
+                for (y, row) in (interior.y..interior.y + interior.height).zip(rows) {
+                    progress.check_cancelled()?;
+                    for (x, dst) in
+                        (interior.x..interior.x + interior.width).zip(row.chunks_exact_mut(3))
+                    {
+                        let samples = engine.print_negative(tile.density(x, y));
+                        dst.copy_from_slice(&samples.map(|value| quantize(value.clamp(0., 1.))));
+                    }
+                }
+                let band = interior.y as usize / tile_height as usize;
+                if tiles_left_in_band[band].fetch_sub(1, Ordering::Relaxed) == 1 {
+                    progress.rows.fetch_add(interior.height, Ordering::Relaxed);
+                }
+                Ok::<_, String>(())
+            })?;
+        }
+        progress.check_cancelled()
     }
 }
 
@@ -758,7 +1010,7 @@ fn render_display(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{OutputPath, Settings};
+    use crate::engine::{OutputPath, Settings, SpatialSettings};
     use image::{ExtendedColorType, codecs::png::PngEncoder};
 
     fn preview_photo() -> Photo {
@@ -1152,6 +1404,357 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn spatial_hdr_tiles_match_cropped_full_frame_and_tiff_export() {
+        let mut photo = preview_photo();
+        let crop = CropRect {
+            x: 11,
+            y: 3,
+            width: 1040,
+            height: 25,
+        };
+        photo.linear = Rgb32FImage::from_fn(1080, 35, |x, y| {
+            if !(crop.x..crop.x + crop.width).contains(&x)
+                || !(crop.y..crop.y + crop.height).contains(&y)
+            {
+                return Rgb([50.0, 0.0, 20.0]);
+            }
+            let seam = if y % 11 < 5 { 256 } else { 512 };
+            if x - crop.x < seam + y % 5 - 2 {
+                Rgb([4.0, 3.0, 2.0])
+            } else {
+                Rgb([0.02, 0.027, 0.013])
+            }
+        });
+        let grid = SampleGrid { crop, stride: 1 };
+        let grid_rect = CropRect::full(crop.width, crop.height);
+        let source = photo.sample_grid(grid, grid_rect);
+        let cancelled = AtomicBool::new(false);
+        let directory = tempfile::tempdir().unwrap();
+        for (film_format_mm, halation_scale) in [(120.0, 2.0), (20.0, 1.3)] {
+            let engine = Engine::new(Settings {
+                film: 10,
+                camera_ev: 0.4,
+                spatial: SpatialSettings {
+                    film_format_mm,
+                    halation_enabled: true,
+                    halation_amount: 4.0,
+                    halation_scale,
+                    scatter_enabled: true,
+                    scatter_amount: 0.8,
+                    scatter_scale: 3.0,
+                    ..SpatialSettings::default()
+                },
+                ..Settings::default()
+            })
+            .unwrap();
+            let pixel_um = photo.full_pixel_size_um(&engine);
+            let pad = engine.spatial_padding_px(pixel_um);
+            assert!((1..crop.width - 512).contains(&pad), "{pad}");
+            let densities = engine.develop_negative_buffer(
+                &source,
+                crop.width as usize,
+                crop.height as usize,
+                pixel_um,
+            );
+            let mut unquantized = vec![0.0; source.len() * 3];
+            let progress = ExportProgress::default();
+            photo
+                .render_spatial_export(crop, &engine, &progress, &|value| value, &mut unquantized)
+                .unwrap();
+            assert_eq!(progress.rows(), crop.height);
+            let full_frame_error = densities
+                .iter()
+                .flat_map(|&density| engine.print_negative(density))
+                .zip(unquantized)
+                .map(|(full, tiled)| (full.clamp(0.0, 1.0) - tiled).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(full_frame_error <= 1e-6, "{full_frame_error:e}");
+
+            let path = directory.path().join("edge.tif");
+            let progress = ExportProgress::default();
+            photo
+                .export(
+                    &path,
+                    &engine,
+                    ExportFormat::Tiff,
+                    Some(crop),
+                    true,
+                    &progress,
+                )
+                .unwrap();
+            assert_eq!(progress.rows(), crop.height);
+            let tiff = image::open(path).unwrap().into_rgb16();
+            let overview = photo
+                .preview_cancellable(crop.width, Some(crop), Some(&engine), &cancelled)
+                .unwrap();
+            let mut compared = 0;
+            let mut max_8bit_error = 0;
+            for x in (0..crop.width).step_by(256) {
+                let width = 256.min(crop.width - x);
+                let region = PreviewRegion {
+                    x: i64::from(x) - 1,
+                    y: -1,
+                    width: width + 2,
+                    height: crop.height + 2,
+                    stride: 1,
+                };
+                let tile = photo
+                    .preview_region(Some(crop), region, Some(&engine), &cancelled)
+                    .unwrap();
+                for (tx, ty, pixel) in tile.enumerate_pixels() {
+                    let px = (x + tx).saturating_sub(1).min(crop.width - 1);
+                    let py = ty.saturating_sub(1).min(crop.height - 1);
+                    let exported = tiff[(px, py)].0.map(|v| ((u32::from(v) + 128) / 257) as u8);
+                    assert_eq!(pixel, overview.get_pixel(px, py));
+                    for (tile, output) in pixel.0.into_iter().zip(exported) {
+                        max_8bit_error = max_8bit_error.max(tile.abs_diff(output));
+                        compared += 1;
+                    }
+                }
+            }
+            assert_eq!(max_8bit_error, 0);
+            println!(
+                "HDR tiles, {film_format_mm} mm, padding {pad} px, {compared} RGB samples: TIFF 8-bit max error {max_8bit_error}, untiled max error {full_frame_error:.16e}"
+            );
+        }
+    }
+
+    #[test]
+    fn spatial_overview_and_strided_region_use_their_physical_pixel_scales() {
+        let photo = preview_photo();
+        let crop = CropRect {
+            x: 3,
+            y: 8,
+            width: 29,
+            height: 21,
+        };
+        let engine = Engine::new(Settings {
+            film: 10,
+            spatial: SpatialSettings {
+                film_format_mm: 8.0,
+                halation_enabled: true,
+                halation_amount: 5.0,
+                halation_scale: 3.0,
+                scatter_enabled: true,
+                scatter_scale: 3.0,
+                ..SpatialSettings::default()
+            },
+            ..Settings::default()
+        })
+        .unwrap();
+        let cancelled = AtomicBool::new(false);
+        let full_um = 8000.0 / 43.0;
+        let original_thumbnail = photo.downsample(19, Some(crop), crop);
+        let (width, height) = original_thumbnail.dimensions();
+        let linear: Vec<_> = original_thumbnail
+            .pixels()
+            .map(|pixel| pixel.0.map(f64::from))
+            .collect();
+        let expected = engine.develop_negative_buffer(
+            &linear,
+            width as usize,
+            height as usize,
+            full_um * (29.0 / 19.0),
+        );
+        photo
+            .preview_cancellable(19, Some(crop), Some(&engine), &cancelled)
+            .unwrap();
+        assert_eq!(cached_negatives(&photo).as_ref(), &expected);
+
+        let grid = SampleGrid { crop, stride: 2 };
+        let (width, height) = grid.dimensions();
+        let source = photo.sample_grid(grid, CropRect::full(width, height));
+        let densities =
+            engine.develop_negative_buffer(&source, width as usize, height as usize, full_um * 2.0);
+        let region = PreviewRegion {
+            x: -1,
+            y: 3,
+            width: width + 2,
+            height,
+            stride: 2,
+        };
+        let expected = render_display(region.width, region.height, &cancelled, |x, y| {
+            let x = x.saturating_sub(1).min(width - 1);
+            let y = (y + 3).min(height - 1);
+            engine.print_negative(densities[(y * width + x) as usize])
+        })
+        .unwrap();
+        assert_eq!(
+            photo
+                .preview_region(Some(crop), region, Some(&engine), &cancelled)
+                .unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn spatial_preview_cache_reuses_print_edits_and_rebuilds_film_edits() {
+        let photo = preview_photo();
+        let spatial = SpatialSettings {
+            halation_enabled: true,
+            scatter_enabled: true,
+            ..SpatialSettings::default()
+        };
+        let base = Settings {
+            spatial,
+            ..Settings::default()
+        };
+        let original = Engine::new(base).unwrap();
+        for max_side in [23, 43] {
+            photo.preview(max_side, Some(&original));
+            let densities = cached_negatives(&photo);
+            for settings in [
+                Settings {
+                    print_ev: 0.75,
+                    ..base
+                },
+                Settings { paper: 1, ..base },
+                Settings {
+                    yellow: -12.5,
+                    ..base
+                },
+            ] {
+                photo.preview(max_side, Some(&Engine::new(settings).unwrap()));
+                assert!(Arc::ptr_eq(&densities, &cached_negatives(&photo)));
+            }
+            for spatial in [
+                SpatialSettings {
+                    halation_amount: 1.7,
+                    ..spatial
+                },
+                SpatialSettings {
+                    halation_scale: 0.8,
+                    ..spatial
+                },
+                SpatialSettings {
+                    scatter_amount: 0.5,
+                    ..spatial
+                },
+                SpatialSettings {
+                    scatter_scale: 1.8,
+                    ..spatial
+                },
+                SpatialSettings {
+                    film_format_mm: 56.0,
+                    ..spatial
+                },
+                SpatialSettings {
+                    bypass: true,
+                    ..spatial
+                },
+            ] {
+                let edited = Engine::new(Settings { spatial, ..base }).unwrap();
+                photo.preview(max_side, Some(&edited));
+                if edited.has_spatial_effects() || max_side == 23 {
+                    assert!(!Arc::ptr_eq(&densities, &cached_negatives(&photo)));
+                } else {
+                    // An inactive native-size render goes through the uncached pixel path.
+                    assert!(edited.negative_key() != original.negative_key());
+                }
+            }
+        }
+
+        let halation_only = Engine::new(Settings {
+            spatial: SpatialSettings {
+                scatter_enabled: false,
+                ..spatial
+            },
+            ..base
+        })
+        .unwrap();
+        let zero_scatter = Engine::new(Settings {
+            spatial: SpatialSettings {
+                scatter_amount: 0.0,
+                scatter_scale: 2.0,
+                ..spatial
+            },
+            ..base
+        })
+        .unwrap();
+        photo.preview(23, Some(&halation_only));
+        let densities = cached_negatives(&photo);
+        photo.preview(23, Some(&zero_scatter));
+        assert!(Arc::ptr_eq(&densities, &cached_negatives(&photo)));
+    }
+
+    #[test]
+    fn bypass_and_inactive_spatial_settings_keep_baseline_pixels() {
+        let photo = preview_photo();
+        let crop = CropRect {
+            x: 2,
+            y: 3,
+            width: 30,
+            height: 15,
+        };
+        let region = PreviewRegion {
+            x: -1,
+            y: 2,
+            width: 31,
+            height: 18,
+            stride: 1,
+        };
+        let cancelled = AtomicBool::new(false);
+        let baseline = Engine::new(Settings::default()).unwrap();
+        let baseline_tile = photo
+            .preview_region(Some(crop), region, Some(&baseline), &cancelled)
+            .unwrap();
+        let baseline_export = photo
+            .render_export(crop, &baseline, &ExportProgress::default(), |v| {
+                (65535.0 * v).round() as u16
+            })
+            .unwrap();
+        for spatial in [
+            SpatialSettings::default(),
+            SpatialSettings {
+                film_format_mm: 120.0,
+                halation_amount: 5.0,
+                scatter_scale: 3.0,
+                ..SpatialSettings::default()
+            },
+            SpatialSettings {
+                bypass: true,
+                halation_enabled: true,
+                scatter_enabled: true,
+                ..SpatialSettings::default()
+            },
+        ] {
+            let engine = Engine::new(Settings {
+                spatial,
+                ..Settings::default()
+            })
+            .unwrap();
+            assert!(!engine.has_spatial_effects());
+            assert_eq!(engine.spatial_padding_px(10.0), 0);
+            assert!(engine.negative_key() == baseline.negative_key());
+            for max_side in [23, 40] {
+                let expected = photo
+                    .preview_cancellable(max_side, Some(crop), Some(&baseline), &cancelled)
+                    .unwrap();
+                assert_eq!(
+                    photo
+                        .preview_cancellable(max_side, Some(crop), Some(&engine), &cancelled)
+                        .unwrap(),
+                    expected
+                );
+            }
+            assert_eq!(
+                photo
+                    .preview_region(Some(crop), region, Some(&engine), &cancelled)
+                    .unwrap(),
+                baseline_tile
+            );
+            assert_eq!(
+                photo
+                    .render_export(crop, &engine, &ExportProgress::default(), |v| (65535.0 * v)
+                        .round()
+                        as u16)
+                    .unwrap(),
+                baseline_export,
+            );
         }
     }
 

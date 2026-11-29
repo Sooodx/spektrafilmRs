@@ -1,7 +1,7 @@
 //! Versioned recipes for reapplying darkroom adjustments to a source photo.
 
 use crate::{
-    engine::{FILM_INFOS, OutputPath, PAPER_INFOS, Settings},
+    engine::{FILM_INFOS, OutputPath, PAPER_INFOS, Settings, SpatialSettings},
     photo::{CropRect, InputEncoding, RawWhiteBalance},
 };
 use serde::{Deserialize, Serialize};
@@ -305,6 +305,10 @@ fn validate_adjustments(
             "{label}的自定义白平衡需要 2500–10000 K 和 ±100 色调"
         ));
     }
+    settings
+        .spatial
+        .validate()
+        .map_err(|error| format!("{label}的{error}"))?;
     Ok(())
 }
 
@@ -422,6 +426,57 @@ struct StoredSettings {
     print_exposure_compensation: bool,
     yellow_cc: f64,
     magenta_cc: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spatial: Option<StoredSpatialSettings>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct StoredSpatialSettings {
+    bypass: bool,
+    film_format_mm: f64,
+    halation_enabled: bool,
+    halation_amount: f64,
+    halation_scale: f64,
+    scatter_enabled: bool,
+    scatter_amount: f64,
+    scatter_scale: f64,
+}
+
+impl Default for StoredSpatialSettings {
+    fn default() -> Self {
+        SpatialSettings::default().into()
+    }
+}
+
+impl From<SpatialSettings> for StoredSpatialSettings {
+    fn from(spatial: SpatialSettings) -> Self {
+        Self {
+            bypass: spatial.bypass,
+            film_format_mm: spatial.film_format_mm,
+            halation_enabled: spatial.halation_enabled,
+            halation_amount: spatial.halation_amount,
+            halation_scale: spatial.halation_scale,
+            scatter_enabled: spatial.scatter_enabled,
+            scatter_amount: spatial.scatter_amount,
+            scatter_scale: spatial.scatter_scale,
+        }
+    }
+}
+
+impl From<StoredSpatialSettings> for SpatialSettings {
+    fn from(spatial: StoredSpatialSettings) -> Self {
+        Self {
+            bypass: spatial.bypass,
+            film_format_mm: spatial.film_format_mm,
+            halation_enabled: spatial.halation_enabled,
+            halation_amount: spatial.halation_amount,
+            halation_scale: spatial.halation_scale,
+            scatter_enabled: spatial.scatter_enabled,
+            scatter_amount: spatial.scatter_amount,
+            scatter_scale: spatial.scatter_scale,
+        }
+    }
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -453,6 +508,7 @@ impl StoredSettings {
             print_exposure_compensation: settings.print_exposure_compensation,
             yellow_cc: settings.yellow,
             magenta_cc: settings.magenta,
+            spatial: (!settings.spatial.is_default()).then(|| settings.spatial.into()),
         })
     }
 
@@ -475,6 +531,7 @@ impl StoredSettings {
             print_exposure_compensation: self.print_exposure_compensation,
             yellow: self.yellow_cc,
             magenta: self.magenta_cc,
+            spatial: self.spatial.map(Into::into).unwrap_or_default(),
         })
     }
 }

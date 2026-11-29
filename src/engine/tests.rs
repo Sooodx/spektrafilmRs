@@ -83,6 +83,7 @@ fn reference_errors(
                 print_exposure_compensation,
                 yellow: number(yellow),
                 magenta: number(magenta),
+                spatial: super::SpatialSettings::default(),
             };
             active = Some((settings_key, Engine::new(settings).unwrap()));
         }
@@ -500,4 +501,46 @@ fn direct_scan_validates_only_film_and_camera_settings() {
         })
         .is_err()
     );
+}
+
+#[test]
+fn catalog_halation_priors_match_film_metadata() {
+    use super::{AntihalationLevel, MaterialUse};
+
+    let weak: Vec<_> = FILM_INFOS
+        .iter()
+        .filter(|info| info.antihalation == AntihalationLevel::Weak)
+        .map(|info| info.id)
+        .collect();
+    assert_eq!(
+        weak,
+        [
+            "kodak-gold-200",
+            "kodak-ultramax-400",
+            "fujifilm-c200",
+            "fujifilm-xtra-400",
+            "kodak-kodachrome-64"
+        ]
+    );
+
+    for (info, film) in FILM_INFOS.iter().zip(&FILM_CALIBRATIONS) {
+        assert_eq!(
+            film.halation_first_sigma_um,
+            match info.use_kind {
+                MaterialUse::Still => [65.0; 3],
+                MaterialUse::Cine => [50.0; 3],
+            },
+            "{}",
+            info.id
+        );
+        assert_eq!(
+            film.halation_strength,
+            match info.antihalation {
+                AntihalationLevel::Strong => [0.015, 0.005, 0.0],
+                AntihalationLevel::Weak => [0.08, 0.02, 0.0],
+            },
+            "{}",
+            info.id
+        );
+    }
 }

@@ -15,6 +15,10 @@ pub(super) enum Adjustment {
     Magenta,
     Kelvin,
     Tint,
+    HalationAmount,
+    HalationScale,
+    ScatterAmount,
+    ScatterScale,
 }
 
 impl Adjustment {
@@ -26,6 +30,10 @@ impl Adjustment {
             Self::Magenta => "品红滤色补偿",
             Self::Kelvin => "色温",
             Self::Tint => "色调",
+            Self::HalationAmount => "晕光强度",
+            Self::HalationScale => "晕光尺度",
+            Self::ScatterAmount => "散射强度",
+            Self::ScatterScale => "散射尺度",
         }
     }
 
@@ -36,6 +44,10 @@ impl Adjustment {
             Self::Yellow => &mut settings.yellow,
             Self::Magenta => &mut settings.magenta,
             Self::Kelvin | Self::Tint => return None,
+            Self::HalationAmount => &mut settings.spatial.halation_amount,
+            Self::HalationScale => &mut settings.spatial.halation_scale,
+            Self::ScatterAmount => &mut settings.spatial.scatter_amount,
+            Self::ScatterScale => &mut settings.spatial.scatter_scale,
         })
     }
 
@@ -52,6 +64,8 @@ impl Adjustment {
         match self {
             Self::Camera | Self::Print => 0.25,
             Self::Kelvin => 50.,
+            Self::HalationAmount => 0.1,
+            Self::HalationScale | Self::ScatterAmount | Self::ScatterScale => 0.05,
             _ => 1.,
         }
     }
@@ -62,14 +76,32 @@ impl Adjustment {
             Self::Yellow | Self::Magenta => (-40., 40.),
             Self::Kelvin => (2500., 10000.),
             Self::Tint => (-100., 100.),
+            Self::HalationAmount => (0.0, 5.0),
+            Self::HalationScale | Self::ScatterScale => (0.25, 3.0),
+            Self::ScatterAmount => (0.0, 1.0),
         }
     }
 
     fn reference(self) -> f64 {
         match self {
             Self::Kelvin => f64::from(super::super::DEFAULT_CUSTOM_WHITE_BALANCE.0),
+            Self::HalationAmount
+            | Self::HalationScale
+            | Self::ScatterAmount
+            | Self::ScatterScale => 1.0,
             _ => 0.,
         }
+    }
+
+    fn clean(self, value: f64) -> f64 {
+        let rounded = match self {
+            Self::HalationAmount => (value * 10.0).round() / 10.0,
+            Self::HalationScale | Self::ScatterAmount | Self::ScatterScale => {
+                (value * 100.0).round() / 100.0
+            }
+            _ => value,
+        };
+        if rounded == 0.0 { 0.0 } else { rounded }
     }
 
     fn format(self, value: f64) -> String {
@@ -78,6 +110,9 @@ impl Adjustment {
             Self::Yellow | Self::Magenta => format!("{value:+.0} CC"),
             Self::Kelvin => format!("{value:.0} K"),
             Self::Tint => format!("{value:+.0}"),
+            Self::HalationAmount => format!("{value:.1}×"),
+            Self::HalationScale | Self::ScatterScale => format!("{value:.2}×"),
+            Self::ScatterAmount => format!("{:.0}%", value * 100.0),
         }
     }
 }
@@ -352,8 +387,7 @@ impl Darkroom {
         cx: &mut Context<Self>,
     ) {
         let (min, max) = adjustment.range();
-        let value = value.clamp(min, max);
-        let value = if value == 0.0 { 0.0 } else { value };
+        let value = adjustment.clean(value.clamp(min, max));
         if let Some(current) = adjustment.setting(&mut self.settings) {
             if *current != value {
                 *current = value;
@@ -398,7 +432,7 @@ impl Track {
         let (min, max) = adjustment.range();
         let fraction = f64::from((x - self.left) / self.width).clamp(0., 1.);
         let step = adjustment.step();
-        min + (fraction * (max - min) / step).round() * step
+        adjustment.clean(min + (fraction * (max - min) / step).round() * step)
     }
 
     fn x_for(self, value: f64, adjustment: Adjustment) -> Pixels {
@@ -463,6 +497,10 @@ mod tests {
             (Adjustment::Magenta, -40., 40., 1.),
             (Adjustment::Kelvin, 2500., 10000., 50.),
             (Adjustment::Tint, -100., 100., 1.),
+            (Adjustment::HalationAmount, 0.0, 5.0, 0.1),
+            (Adjustment::HalationScale, 0.25, 3.0, 0.05),
+            (Adjustment::ScatterAmount, 0.0, 1.0, 0.05),
+            (Adjustment::ScatterScale, 0.25, 3.0, 0.05),
         ];
         for (adjustment, min, max, step) in adjustments {
             assert_eq!(track.value_at(px(50.), adjustment), min);
@@ -472,14 +510,18 @@ mod tests {
                 reference
             );
             assert_eq!(track.value_at(px(400.), adjustment), max);
-            let count = ((max - min) / step) as usize;
+            let count = ((max - min) / step).round() as usize;
             for tick in 0..=count {
-                let value = min + tick as f64 * step;
+                let value = adjustment.clean(min + tick as f64 * step);
                 let x = track.x_for(value, adjustment);
                 assert_eq!(track.value_at(x, adjustment), value);
                 let off_tick = x + px(200. * 0.4 / count as f32);
                 assert_eq!(track.value_at(off_tick, adjustment), value);
             }
         }
+        assert_eq!(Adjustment::HalationAmount.format(1.0), "1.0×");
+        assert_eq!(Adjustment::HalationScale.format(1.25), "1.25×");
+        assert_eq!(Adjustment::ScatterAmount.format(0.35), "35%");
+        assert_eq!(Adjustment::ScatterScale.format(0.75), "0.75×");
     }
 }

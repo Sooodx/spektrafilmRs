@@ -115,7 +115,7 @@ pub(in crate::ui) fn sync_paper_category(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{FILM_INFOS, PAPER_INFOS};
+    use crate::engine::{AntihalationLevel, FILM_INFOS, PAPER_INFOS};
 
     fn film(kind: FilmKind, use_kind: MaterialUse) -> FilmInfo {
         FilmInfo {
@@ -124,6 +124,7 @@ mod tests {
             kind,
             use_kind,
             tag: "synthetic",
+            antihalation: AntihalationLevel::Strong,
         }
     }
 

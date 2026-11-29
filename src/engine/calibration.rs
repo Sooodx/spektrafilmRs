@@ -2595,6 +2595,8 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
             [0.154, 0.319, 0.353],
             [0.168, 0.226, 0.273],
         ],
+        halation_first_sigma_um: [65.0, 65.0, 65.0],
+        halation_strength: [0.015, 0.005, 0.0],
         positive: false,
         scan_to_srgb: [
             [3.1425605318301315, -1.632613796187014, -0.48185557645187266],
@@ -5489,6 +5491,8 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
             [0.154, 0.319, 0.353],
             [0.168, 0.226, 0.273],
         ],
+        halation_first_sigma_um: [65.0, 65.0, 65.0],
+        halation_strength: [0.015, 0.005, 0.0],
         positive: false,
         scan_to_srgb: [
             [3.1425605318301315, -1.632613796187014, -0.48185557645187266],
@@ -8518,6 +8522,8 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
             [0.154, 0.319, 0.353],
             [0.168, 0.226, 0.273],
         ],
+        halation_first_sigma_um: [50.0, 50.0, 50.0],
+        halation_strength: [0.015, 0.005, 0.0],
         positive: false,
         scan_to_srgb: [
             [3.1425605318301315, -1.632613796187014, -0.48185557645187266],
@@ -11651,6 +11657,8 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
             [0.154, 0.319, 0.353],
             [0.168, 0.226, 0.273],
         ],
+        halation_first_sigma_um: [50.0, 50.0, 50.0],
+        halation_strength: [0.015, 0.005, 0.0],
         positive: false,
         scan_to_srgb: [
             [3.1425605318301315, -1.632613796187014, -0.48185557645187266],
@@ -14703,6 +14711,8 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
             [0.104, 0.104, 0.078],
             [0.078, 0.078, 0.078],
         ],
+        halation_first_sigma_um: [65.0, 65.0, 65.0],
+        halation_strength: [0.015, 0.005, 0.0],
         positive: true,
         scan_to_srgb: [
             [3.1425605318301315, -1.632613796187014, -0.48185557645187266],
@@ -17618,6 +17628,8 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
             [0.154, 0.319, 0.353],
             [0.168, 0.226, 0.273],
         ],
+        halation_first_sigma_um: [65.0, 65.0, 65.0],
+        halation_strength: [0.015, 0.005, 0.0],
         positive: false,
         scan_to_srgb: [
             [3.1425605318301315, -1.632613796187014, -0.48185557645187266],
@@ -20445,6 +20457,8 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
             [0.154, 0.319, 0.353],
             [0.168, 0.226, 0.273],
         ],
+        halation_first_sigma_um: [65.0, 65.0, 65.0],
+        halation_strength: [0.015, 0.005, 0.0],
         positive: false,
         scan_to_srgb: [
             [3.1425605318301315, -1.632613796187014, -0.48185557645187266],
@@ -23272,6 +23286,8 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
             [0.154, 0.319, 0.353],
             [0.168, 0.226, 0.273],
         ],
+        halation_first_sigma_um: [65.0, 65.0, 65.0],
+        halation_strength: [0.015, 0.005, 0.0],
         positive: false,
         scan_to_srgb: [
             [3.1425605318301315, -1.632613796187014, -0.48185557645187266],
@@ -26099,6 +26115,8 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
             [0.154, 0.319, 0.353],
             [0.168, 0.226, 0.273],
         ],
+        halation_first_sigma_um: [65.0, 65.0, 65.0],
+        halation_strength: [0.015, 0.005, 0.0],
         positive: false,
         scan_to_srgb: [
             [3.1425605318301315, -1.632613796187014, -0.48185557645187266],
@@ -28899,6 +28917,8 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
             [0.154, 0.319, 0.353],
             [0.168, 0.226, 0.273],
         ],
+        halation_first_sigma_um: [65.0, 65.0, 65.0],
+        halation_strength: [0.015, 0.005, 0.0],
         positive: false,
         scan_to_srgb: [
             [3.1425605318301315, -1.632613796187014, -0.48185557645187266],
@@ -31717,6 +31737,8 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
             [0.154, 0.319, 0.353],
             [0.168, 0.226, 0.273],
         ],
+        halation_first_sigma_um: [65.0, 65.0, 65.0],
+        halation_strength: [0.08, 0.02, 0.0],
         positive: false,
         scan_to_srgb: [
             [3.1425605318301315, -1.632613796187014, -0.48185557645187266],
@@ -34575,6 +34597,8 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
             [0.154, 0.319, 0.353],
             [0.168, 0.226, 0.273],
         ],
+        halation_first_sigma_um: [65.0, 65.0, 65.0],
+        halation_strength: [0.08, 0.02, 0.0],
         positive: false,
         scan_to_srgb: [
             [3.1425605318301315, -1.632613796187014, -0.48185557645187266],
@@ -37456,6 +37480,8 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
             [0.154, 0.319, 0.353],
             [0.168, 0.226, 0.273],
         ],
+        halation_first_sigma_um: [65.0, 65.0, 65.0],
+        halation_strength: [0.08, 0.02, 0.0],
         positive: false,
         scan_to_srgb: [
             [3.1425605318301315, -1.632613796187014, -0.48185557645187266],
@@ -40377,6 +40403,8 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
             [0.154, 0.319, 0.353],
             [0.168, 0.226, 0.273],
         ],
+        halation_first_sigma_um: [65.0, 65.0, 65.0],
+        halation_strength: [0.08, 0.02, 0.0],
         positive: false,
         scan_to_srgb: [
             [3.1425605318301315, -1.632613796187014, -0.48185557645187266],
@@ -43357,6 +43385,8 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
             [0.154, 0.319, 0.353],
             [0.168, 0.226, 0.273],
         ],
+        halation_first_sigma_um: [50.0, 50.0, 50.0],
+        halation_strength: [0.015, 0.005, 0.0],
         positive: false,
         scan_to_srgb: [
             [3.1425605318301315, -1.632613796187014, -0.48185557645187266],
@@ -46445,6 +46475,8 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
             [0.154, 0.319, 0.353],
             [0.168, 0.226, 0.273],
         ],
+        halation_first_sigma_um: [50.0, 50.0, 50.0],
+        halation_strength: [0.015, 0.005, 0.0],
         positive: false,
         scan_to_srgb: [
             [3.1425605318301315, -1.632613796187014, -0.48185557645187266],
@@ -49425,6 +49457,8 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
             [0.154, 0.319, 0.353],
             [0.168, 0.226, 0.273],
         ],
+        halation_first_sigma_um: [50.0, 50.0, 50.0],
+        halation_strength: [0.015, 0.005, 0.0],
         positive: false,
         scan_to_srgb: [
             [3.1425605318301315, -1.632613796187014, -0.48185557645187266],
@@ -52279,6 +52313,8 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
             [0.072, 0.072, 0.054],
             [0.054, 0.054, 0.054],
         ],
+        halation_first_sigma_um: [65.0, 65.0, 65.0],
+        halation_strength: [0.015, 0.005, 0.0],
         positive: true,
         scan_to_srgb: [
             [3.1425605318301315, -1.632613796187014, -0.48185557645187266],
@@ -55142,6 +55178,8 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
             ),
         ],
         couplers: [[0.12, 0.12, 0.06], [0.08, 0.08, 0.06], [0.06, 0.06, 0.06]],
+        halation_first_sigma_um: [65.0, 65.0, 65.0],
+        halation_strength: [0.015, 0.005, 0.0],
         positive: true,
         scan_to_srgb: [
             [3.1425605318301315, -1.632613796187014, -0.48185557645187266],
@@ -57938,6 +57976,8 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
             ),
         ],
         couplers: [[0.12, 0.12, 0.06], [0.08, 0.08, 0.06], [0.06, 0.06, 0.06]],
+        halation_first_sigma_um: [65.0, 65.0, 65.0],
+        halation_strength: [0.08, 0.02, 0.0],
         positive: true,
         scan_to_srgb: [
             [3.1425605318301315, -1.632613796187014, -0.48185557645187266],

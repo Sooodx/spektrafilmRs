@@ -23,6 +23,9 @@ Source revision: 3bb2c2d2801ff68b92019cf1dbcbb133d60832bc.
 - Expanded calibration to all 20 film stocks and 8 print stocks, including the
   full TH-KG3 neutral-filter table. Added a catalog fixture with six input
   colors per film, using optical prints for negatives and direct scans for slides.
+- Exported `halation_first_sigma_um` and `halation_strength` for all 20 film
+  stocks. Checked both fields against the digested Python presets. The spatial
+  reference fixture samples the filming-stage effects on an HDR edge.
 
 Rebuild the calibration and catalog fixture from this project's root using
 the original Python checkout's environment and rustfmt:

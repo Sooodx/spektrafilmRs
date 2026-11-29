@@ -1,7 +1,9 @@
 mod materials;
 mod slider;
+mod spatial;
 
 pub(super) use materials::{FilmCategory, PaperCategory, sync_film_category, sync_paper_category};
+pub(super) use spatial::spatial_controls_disabled_transition;
 
 use super::{
     Darkroom, EditSaveState, ExportFormat, ExportState, PresetState, ViewMode,
@@ -12,7 +14,7 @@ use super::{
 };
 use crate::{
     edit::EditInput,
-    engine::{FILM_INFOS, FilmKind, OutputPath, PAPER_INFOS},
+    engine::{FILM_INFOS, FilmInfo, FilmKind, OutputPath, PAPER_INFOS},
     photo::{InputEncoding, RawWhiteBalance},
 };
 use gpui::{
@@ -22,6 +24,9 @@ use gpui::{
 };
 use materials::{film_indices, paper_indices};
 use slider::Adjustment;
+use spatial::{
+    FilmFormatPreset, custom_film_format_label, film_halation_prior_note, spatial_status_summary,
+};
 
 const FILM_LIST_SCROLL_THRESHOLD: usize = 6;
 const FILM_LIST_MAX_HEIGHT: f32 = 216.;
@@ -727,6 +732,7 @@ impl Darkroom {
             )
             .flex_1()
         });
+        let spatial = self.spatial_controls(active_film, &scroll, window, cx);
 
         div()
             .flex()
@@ -831,6 +837,8 @@ impl Darkroom {
                                     .child(magenta),
                             )
                             .child(rule())
+                            .child(spatial)
+                            .child(rule())
                             .child(
                                 group("全尺寸导出").child(div().flex().gap_2().children(formats)),
                             ),
@@ -928,32 +936,156 @@ impl Darkroom {
         group("无 ICC 时的输入色彩").children(encodings)
     }
 
-    fn print_exposure_compensation(&self, enabled: bool, cx: &Context<Self>) -> Div {
-        let selected = self.settings.print_exposure_compensation;
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .mt_1()
-            .gap_2()
-            .child(
-                div()
-                    .text_color(rgb(if enabled { SECONDARY } else { MUTED }))
-                    .child("印相曝光补偿（中灰）"),
-            )
-            .child(button(
-                "print-exposure-compensation",
-                if selected { "已开启" } else { "已关闭" },
-                if selected {
+    fn spatial_controls(
+        &self,
+        active_film: &FilmInfo,
+        scroll: &ScrollHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let spatial = self.settings.spatial;
+        let enabled = !spatial.bypass;
+        let selected_format = FilmFormatPreset::from_mm(spatial.film_format_mm);
+        let custom_format = custom_film_format_label(spatial.film_format_mm);
+        let format_buttons = FilmFormatPreset::ALL.map(|preset| {
+            button(
+                preset.id(),
+                preset.label(),
+                if selected_format == Some(preset) {
                     ButtonStyle::Selected
                 } else {
                     ButtonStyle::Normal
                 },
                 enabled,
-                cx.listener(|this, _, window, cx| {
-                    this.toggle_print_exposure_compensation(window, cx);
+                cx.listener(move |this, _, window, cx| {
+                    this.select_film_format(preset.mm(), window, cx);
                 }),
-            ))
+            )
+            .flex_1()
+            .px_1()
+        });
+
+        let mut capture_stage = div()
+            .mt_2()
+            .pt_2()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_xs()
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(if enabled { TEXT } else { MUTED }))
+                            .child("拍摄 · 乳剂"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_right()
+                            .text_color(rgb(MUTED))
+                            .child(film_halation_prior_note(active_film)),
+                    ),
+            )
+            .child(toggle_row(
+                "spatial-halation-toggle",
+                "背反射晕光",
+                spatial.halation_enabled,
+                enabled,
+                cx.listener(|this, _, window, cx| this.toggle_halation(window, cx)),
+            ));
+        if spatial.halation_enabled {
+            capture_stage = capture_stage
+                .child(self.adjustment(Adjustment::HalationAmount, enabled, scroll, window, cx))
+                .child(self.adjustment(Adjustment::HalationScale, enabled, scroll, window, cx));
+        }
+        capture_stage = capture_stage.child(toggle_row(
+            "spatial-scatter-toggle",
+            "乳剂散射",
+            spatial.scatter_enabled,
+            enabled,
+            cx.listener(|this, _, window, cx| this.toggle_scatter(window, cx)),
+        ));
+        if spatial.scatter_enabled {
+            capture_stage = capture_stage
+                .child(self.adjustment(Adjustment::ScatterAmount, enabled, scroll, window, cx))
+                .child(self.adjustment(Adjustment::ScatterScale, enabled, scroll, window, cx));
+        }
+
+        group("质感与空间效果")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(if enabled { TEXT } else { MUTED }))
+                            .child(format!("当前 · {}", spatial_status_summary(spatial))),
+                    )
+                    .child(button(
+                        "spatial-bypass",
+                        if spatial.bypass {
+                            "已旁路"
+                        } else {
+                            "总旁路"
+                        },
+                        if spatial.bypass {
+                            ButtonStyle::Selected
+                        } else {
+                            ButtonStyle::Normal
+                        },
+                        true,
+                        cx.listener(|this, _, window, cx| this.toggle_spatial_bypass(window, cx)),
+                    )),
+            )
+            .when(spatial.bypass, |group| {
+                group.child(inspector_note("已旁路全部空间效果 · 原参数已保留"))
+            })
+            .child(
+                div()
+                    .mt_1()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_xs()
+                    .child(
+                        div()
+                            .text_color(rgb(if enabled { SECONDARY } else { MUTED }))
+                            .child("画幅尺度"),
+                    )
+                    .children(custom_format.map(|label| div().text_color(rgb(MUTED)).child(label))),
+            )
+            .child(div().flex().gap_1().children(format_buttons))
+            .child(capture_stage)
+    }
+
+    fn print_exposure_compensation(&self, enabled: bool, cx: &Context<Self>) -> Div {
+        toggle_row(
+            "print-exposure-compensation",
+            "印相曝光补偿（中灰）",
+            self.settings.print_exposure_compensation,
+            enabled,
+            cx.listener(|this, _, window, cx| {
+                this.toggle_print_exposure_compensation(window, cx);
+            }),
+        )
     }
 
     fn status_bar(&self, cx: &Context<Self>) -> Div {
@@ -1286,6 +1418,37 @@ fn option_row(
     )
     .flex_none()
     .w_full()
+}
+
+fn toggle_row(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    selected: bool,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .mt_1()
+        .gap_2()
+        .child(
+            div()
+                .text_color(rgb(if enabled { SECONDARY } else { MUTED }))
+                .child(label),
+        )
+        .child(button(
+            id,
+            if selected { "已开启" } else { "已关闭" },
+            if selected {
+                ButtonStyle::Selected
+            } else {
+                ButtonStyle::Normal
+            },
+            enabled,
+            on_click,
+        ))
 }
 
 fn inspector_note(text: &'static str) -> Div {

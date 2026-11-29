@@ -2,6 +2,7 @@
 
 mod calibration;
 mod gamut;
+mod spatial;
 #[cfg(test)]
 mod tests;
 
@@ -32,11 +33,27 @@ pub enum MaterialUse {
     Cine,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AntihalationLevel {
+    Strong,
+    Weak,
+}
+
+impl AntihalationLevel {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Strong => "强防晕层",
+            Self::Weak => "弱防晕层",
+        }
+    }
+}
+
 pub struct FilmInfo {
     pub id: &'static str,
     pub name: &'static str,
     pub kind: FilmKind,
     pub use_kind: MaterialUse,
+    pub antihalation: AntihalationLevel,
     pub tag: &'static str,
 }
 
@@ -54,6 +71,7 @@ pub const FILM_INFOS: [FilmInfo; 20] = [
         name: "Kodak Portra 400",
         kind: FilmKind::Negative,
         use_kind: MaterialUse::Still,
+        antihalation: AntihalationLevel::Strong,
         tag: "负片",
     },
     FilmInfo {
@@ -61,6 +79,7 @@ pub const FILM_INFOS: [FilmInfo; 20] = [
         name: "Fujifilm Pro 400H",
         kind: FilmKind::Negative,
         use_kind: MaterialUse::Still,
+        antihalation: AntihalationLevel::Strong,
         tag: "负片",
     },
     FilmInfo {
@@ -68,6 +87,7 @@ pub const FILM_INFOS: [FilmInfo; 20] = [
         name: "Kodak Vision3 250D",
         kind: FilmKind::Negative,
         use_kind: MaterialUse::Cine,
+        antihalation: AntihalationLevel::Strong,
         tag: "电影负片",
     },
     FilmInfo {
@@ -75,6 +95,7 @@ pub const FILM_INFOS: [FilmInfo; 20] = [
         name: "Kodak Vision3 500T",
         kind: FilmKind::Negative,
         use_kind: MaterialUse::Cine,
+        antihalation: AntihalationLevel::Strong,
         tag: "电影负片 · 钨丝",
     },
     FilmInfo {
@@ -82,6 +103,7 @@ pub const FILM_INFOS: [FilmInfo; 20] = [
         name: "Fujifilm Provia 100F",
         kind: FilmKind::Positive,
         use_kind: MaterialUse::Still,
+        antihalation: AntihalationLevel::Strong,
         tag: "反转片",
     },
     FilmInfo {
@@ -89,6 +111,7 @@ pub const FILM_INFOS: [FilmInfo; 20] = [
         name: "Kodak Portra 160",
         kind: FilmKind::Negative,
         use_kind: MaterialUse::Still,
+        antihalation: AntihalationLevel::Strong,
         tag: "负片",
     },
     FilmInfo {
@@ -96,6 +119,7 @@ pub const FILM_INFOS: [FilmInfo; 20] = [
         name: "Kodak Portra 800",
         kind: FilmKind::Negative,
         use_kind: MaterialUse::Still,
+        antihalation: AntihalationLevel::Strong,
         tag: "负片",
     },
     FilmInfo {
@@ -103,6 +127,7 @@ pub const FILM_INFOS: [FilmInfo; 20] = [
         name: "Kodak Portra 800 (+1)",
         kind: FilmKind::Negative,
         use_kind: MaterialUse::Still,
+        antihalation: AntihalationLevel::Strong,
         tag: "负片 · 迫冲",
     },
     FilmInfo {
@@ -110,6 +135,7 @@ pub const FILM_INFOS: [FilmInfo; 20] = [
         name: "Kodak Portra 800 (+2)",
         kind: FilmKind::Negative,
         use_kind: MaterialUse::Still,
+        antihalation: AntihalationLevel::Strong,
         tag: "负片 · 迫冲",
     },
     FilmInfo {
@@ -117,6 +143,7 @@ pub const FILM_INFOS: [FilmInfo; 20] = [
         name: "Kodak Ektar 100",
         kind: FilmKind::Negative,
         use_kind: MaterialUse::Still,
+        antihalation: AntihalationLevel::Strong,
         tag: "负片",
     },
     FilmInfo {
@@ -124,6 +151,7 @@ pub const FILM_INFOS: [FilmInfo; 20] = [
         name: "Kodak Gold 200",
         kind: FilmKind::Negative,
         use_kind: MaterialUse::Still,
+        antihalation: AntihalationLevel::Weak,
         tag: "负片",
     },
     FilmInfo {
@@ -131,6 +159,7 @@ pub const FILM_INFOS: [FilmInfo; 20] = [
         name: "Kodak Ultramax 400",
         kind: FilmKind::Negative,
         use_kind: MaterialUse::Still,
+        antihalation: AntihalationLevel::Weak,
         tag: "负片",
     },
     FilmInfo {
@@ -138,6 +167,7 @@ pub const FILM_INFOS: [FilmInfo; 20] = [
         name: "Fujifilm C200",
         kind: FilmKind::Negative,
         use_kind: MaterialUse::Still,
+        antihalation: AntihalationLevel::Weak,
         tag: "负片",
     },
     FilmInfo {
@@ -145,6 +175,7 @@ pub const FILM_INFOS: [FilmInfo; 20] = [
         name: "Fujifilm X-Tra 400",
         kind: FilmKind::Negative,
         use_kind: MaterialUse::Still,
+        antihalation: AntihalationLevel::Weak,
         tag: "负片",
     },
     FilmInfo {
@@ -152,6 +183,7 @@ pub const FILM_INFOS: [FilmInfo; 20] = [
         name: "Kodak Vision3 50D",
         kind: FilmKind::Negative,
         use_kind: MaterialUse::Cine,
+        antihalation: AntihalationLevel::Strong,
         tag: "电影负片",
     },
     FilmInfo {
@@ -159,6 +191,7 @@ pub const FILM_INFOS: [FilmInfo; 20] = [
         name: "Kodak Vision3 200T",
         kind: FilmKind::Negative,
         use_kind: MaterialUse::Cine,
+        antihalation: AntihalationLevel::Strong,
         tag: "电影负片 · 钨丝",
     },
     FilmInfo {
@@ -166,6 +199,7 @@ pub const FILM_INFOS: [FilmInfo; 20] = [
         name: "Kodak Verita 200D",
         kind: FilmKind::Negative,
         use_kind: MaterialUse::Cine,
+        antihalation: AntihalationLevel::Strong,
         tag: "电影负片",
     },
     FilmInfo {
@@ -173,6 +207,7 @@ pub const FILM_INFOS: [FilmInfo; 20] = [
         name: "Fujifilm Velvia 100",
         kind: FilmKind::Positive,
         use_kind: MaterialUse::Still,
+        antihalation: AntihalationLevel::Strong,
         tag: "反转片",
     },
     FilmInfo {
@@ -180,6 +215,7 @@ pub const FILM_INFOS: [FilmInfo; 20] = [
         name: "Kodak Ektachrome 100",
         kind: FilmKind::Positive,
         use_kind: MaterialUse::Still,
+        antihalation: AntihalationLevel::Strong,
         tag: "反转片",
     },
     FilmInfo {
@@ -187,6 +223,7 @@ pub const FILM_INFOS: [FilmInfo; 20] = [
         name: "Kodak Kodachrome 64",
         kind: FilmKind::Positive,
         use_kind: MaterialUse::Still,
+        antihalation: AntihalationLevel::Weak,
         tag: "反转片",
     },
 ];
@@ -243,6 +280,70 @@ pub const PAPER_INFOS: [PaperInfo; 8] = [
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpatialSettings {
+    /// Master bypass toggle: disables all spatial effects without clearing their parameters.
+    pub bypass: bool,
+    /// Film format longest side in millimeters (default 35.0 mm).
+    pub film_format_mm: f64,
+    pub halation_enabled: bool,
+    pub halation_amount: f64,
+    pub halation_scale: f64,
+    pub scatter_enabled: bool,
+    pub scatter_amount: f64,
+    pub scatter_scale: f64,
+}
+
+impl Default for SpatialSettings {
+    fn default() -> Self {
+        Self {
+            bypass: false,
+            film_format_mm: 35.0,
+            halation_enabled: false,
+            halation_amount: 1.0,
+            halation_scale: 1.0,
+            scatter_enabled: false,
+            scatter_amount: 1.0,
+            scatter_scale: 1.0,
+        }
+    }
+}
+
+impl SpatialSettings {
+    pub fn is_default(self) -> bool {
+        self == Self::default()
+    }
+
+    pub fn has_active_halation(self) -> bool {
+        !self.bypass && self.halation_enabled && self.halation_amount > 0.0
+    }
+
+    pub fn has_active_scatter(self) -> bool {
+        !self.bypass && self.scatter_enabled && self.scatter_amount > 0.0
+    }
+
+    pub fn has_active_effects(self) -> bool {
+        self.has_active_halation() || self.has_active_scatter()
+    }
+}
+
+impl SpatialSettings {
+    pub(crate) fn validate(self) -> Result<(), String> {
+        for (name, value, min, max) in [
+            ("画幅长边（毫米）", self.film_format_mm, 8.0, 120.0),
+            ("晕光强度", self.halation_amount, 0.0, 5.0),
+            ("晕光尺度", self.halation_scale, 0.25, 3.0),
+            ("乳剂散射强度", self.scatter_amount, 0.0, 1.0),
+            ("乳剂散射尺度", self.scatter_scale, 0.25, 3.0),
+        ] {
+            if !(min..=max).contains(&value) {
+                return Err(format!("{name}必须在 {min}–{max} 范围内"));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     pub film: usize,
     pub paper: usize,
@@ -255,6 +356,7 @@ pub struct Settings {
     pub yellow: f64,
     /// Magenta filter shift from the selected pair's neutral point, in Kodak CC.
     pub magenta: f64,
+    pub spatial: SpatialSettings,
 }
 
 impl Default for Settings {
@@ -268,6 +370,7 @@ impl Default for Settings {
             print_exposure_compensation: true,
             yellow: 0.0,
             magenta: 0.0,
+            spatial: SpatialSettings::default(),
         }
     }
 }
@@ -310,6 +413,8 @@ struct FilmCalibration {
     curve: &'static Curve,
     dyes: &'static [(usize, [f64; 4])],
     couplers: Matrix,
+    halation_first_sigma_um: Channels,
+    halation_strength: Channels,
     positive: bool,
     scan_to_srgb: Matrix,
     scan_bands: &'static [([f64; 4], Channels)],
@@ -331,12 +436,21 @@ struct SpectralBand {
 pub(crate) struct NegativeKey {
     film: usize,
     camera_scale_bits: u64,
+    spatial: Option<SpatialNegativeKey>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SpatialNegativeKey {
+    film_format_bits: u64,
+    halation: Option<[u64; 2]>,
+    scatter: Option<[u64; 2]>,
 }
 
 pub struct Engine {
     film_index: usize,
     film: &'static FilmCalibration,
     camera_scale: f64,
+    spatial: SpatialSettings,
     film_curve: Curve,
     film_curve_before_couplers: Curve,
     film_maxima: Channels,
@@ -364,6 +478,7 @@ struct Printer {
 
 impl Engine {
     pub fn new(settings: Settings) -> Result<Self, String> {
+        settings.spatial.validate()?;
         let film = FILM_CALIBRATIONS
             .get(settings.film)
             .ok_or_else(|| format!("Unknown film index {}", settings.film))?;
@@ -390,6 +505,7 @@ impl Engine {
             film_index: settings.film,
             film,
             camera_scale,
+            spatial: settings.spatial,
             film_curve,
             film_curve_before_couplers,
             film_maxima,
@@ -403,12 +519,80 @@ impl Engine {
         self.print_negative(self.develop_negative(linear_srgb))
     }
 
+    pub fn has_spatial_effects(&self) -> bool {
+        self.spatial.has_active_effects()
+    }
+
+    pub fn film_format_mm(&self) -> f64 {
+        self.spatial.film_format_mm
+    }
+
+    pub fn spatial_padding_px(&self, pixel_size_um: f64) -> u32 {
+        if !self.has_spatial_effects() {
+            return 0;
+        }
+        assert!(pixel_size_um.is_finite() && pixel_size_um > 0.0);
+        spatial::padding_px(self.spatial, self.film, pixel_size_um)
+    }
+
     pub(crate) fn negative_key(&self) -> NegativeKey {
-        // The film calibration determines both development curves. Out of all
-        // the remaining settings, only camera scale affects develop_negative.
+        let spatial = self.spatial;
         NegativeKey {
             film: self.film_index,
             camera_scale_bits: self.camera_scale.to_bits(),
+            spatial: spatial.has_active_effects().then(|| SpatialNegativeKey {
+                film_format_bits: spatial.film_format_mm.to_bits(),
+                halation: spatial
+                    .has_active_halation()
+                    .then(|| [spatial.halation_amount, spatial.halation_scale].map(f64::to_bits)),
+                scatter: spatial
+                    .has_active_scatter()
+                    .then(|| [spatial.scatter_amount, spatial.scatter_scale].map(f64::to_bits)),
+            }),
+        }
+    }
+
+    /// Develop row-major linear sRGB pixels at the given physical pixel size.
+    pub fn develop_negative_buffer(
+        &self,
+        linear_srgb: &[[f64; 3]],
+        width: usize,
+        height: usize,
+        pixel_size_um: f64,
+    ) -> Vec<[f64; 3]> {
+        let mut pixels = linear_srgb.to_vec();
+        self.develop_negative_in_place(&mut pixels, width, height, pixel_size_um);
+        pixels
+    }
+
+    pub(crate) fn develop_negative_in_place(
+        &self,
+        pixels: &mut [Channels],
+        width: usize,
+        height: usize,
+        pixel_size_um: f64,
+    ) {
+        assert_eq!(width.checked_mul(height), Some(pixels.len()));
+        if pixels.is_empty() || !self.has_spatial_effects() {
+            for pixel in pixels {
+                *pixel = self.develop_negative(*pixel);
+            }
+            return;
+        }
+        for pixel in &mut *pixels {
+            *pixel = self.film.raw(*pixel).map(|raw| raw * self.camera_scale);
+        }
+        assert!(pixel_size_um.is_finite() && pixel_size_um > 0.0);
+        spatial::apply(
+            pixels,
+            width,
+            height,
+            self.spatial,
+            self.film,
+            pixel_size_um,
+        );
+        for pixel in pixels {
+            *pixel = self.negative_density(pixel.map(log_exposure));
         }
     }
 

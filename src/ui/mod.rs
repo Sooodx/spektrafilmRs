@@ -17,7 +17,10 @@ use canvas::CanvasState;
 use crop::CropEditor;
 use gpui::{Context, FocusHandle, PathPromptOptions, Point, RenderImage, ScrollHandle, Window};
 use image::{Frame, RgbaImage};
-use layout::{FilmCategory, PaperCategory, sync_film_category, sync_paper_category};
+use layout::{
+    FilmCategory, PaperCategory, spatial_controls_disabled_transition, sync_film_category,
+    sync_paper_category,
+};
 use load::{LoadInput, LoadOutcome, LoadQueue, LoadRequest, LoadedPhoto};
 use std::{
     cell::Cell,
@@ -831,8 +834,9 @@ impl Darkroom {
     }
 
     fn set_settings(&mut self, settings: Settings, window: &mut Window) {
-        if self.settings.output_path == OutputPath::Print
-            && settings.output_path == OutputPath::DirectScan
+        if (self.settings.output_path == OutputPath::Print
+            && settings.output_path == OutputPath::DirectScan)
+            || spatial_controls_disabled_transition(self.settings.spatial, settings.spatial)
         {
             window.focus(&self.focus);
         }
@@ -869,8 +873,9 @@ impl Darkroom {
             settings.print_exposure_compensation = defaults.print_exposure_compensation;
             settings.reset_filters();
         }
+        settings.spatial = defaults.spatial;
         if self.settings != settings {
-            self.settings = settings;
+            self.set_settings(settings, window);
             self.record_history();
             self.request_preview(window, cx);
         }
@@ -882,6 +887,51 @@ impl Darkroom {
         }
         self.commit_edit_gesture(cx);
         self.settings.print_exposure_compensation = !self.settings.print_exposure_compensation;
+        self.record_history();
+        self.request_preview(window, cx);
+    }
+
+    fn toggle_spatial_bypass(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit_gesture(cx);
+        let mut settings = self.settings;
+        settings.spatial.bypass = !settings.spatial.bypass;
+        self.set_settings(settings, window);
+        self.record_history();
+        self.request_preview(window, cx);
+    }
+
+    fn select_film_format(&mut self, mm: f64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.spatial.bypass || self.settings.spatial.film_format_mm == mm {
+            return;
+        }
+        self.commit_edit_gesture(cx);
+        let mut settings = self.settings;
+        settings.spatial.film_format_mm = mm;
+        self.set_settings(settings, window);
+        self.record_history();
+        self.request_preview(window, cx);
+    }
+
+    fn toggle_halation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.spatial.bypass {
+            return;
+        }
+        self.commit_edit_gesture(cx);
+        let mut settings = self.settings;
+        settings.spatial.halation_enabled = !settings.spatial.halation_enabled;
+        self.set_settings(settings, window);
+        self.record_history();
+        self.request_preview(window, cx);
+    }
+
+    fn toggle_scatter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.spatial.bypass {
+            return;
+        }
+        self.commit_edit_gesture(cx);
+        let mut settings = self.settings;
+        settings.spatial.scatter_enabled = !settings.spatial.scatter_enabled;
+        self.set_settings(settings, window);
         self.record_history();
         self.request_preview(window, cx);
     }

@@ -25,6 +25,7 @@ fn recipe_settings() -> Settings {
         print_exposure_compensation: false,
         yellow: f64::from_bits(1),
         magenta: -39.999_999_999_999_99,
+        spatial: SpatialSettings::default(),
     }
 }
 
@@ -927,4 +928,185 @@ fn presets_omit_crop_and_history_restores_whole_crop_in_one_step() {
     assert_eq!(history.redo(), None);
     assert!(history.record(initial));
     assert_eq!(history.undo(), Some(cropped));
+}
+
+#[test]
+fn v1_spatial_settings_round_trip_and_fill_in_missing_fields() {
+    let directory = tempdir().unwrap();
+    let record_path = directory.path().join(RECORD_NAME);
+    let preset_path = directory.path().join(PRESET_NAME);
+    let mut recipe = record(directory.path().join("source.tif"));
+    let customized = SpatialSettings {
+        bypass: false,
+        film_format_mm: 56.0,
+        halation_enabled: true,
+        halation_amount: 2.5,
+        halation_scale: 1.25,
+        scatter_enabled: true,
+        scatter_amount: 0.3,
+        scatter_scale: 2.75,
+    };
+    for spatial in [
+        SpatialSettings::default(),
+        customized,
+        SpatialSettings {
+            bypass: true,
+            ..customized
+        },
+    ] {
+        recipe.parameters.settings.spatial = spatial;
+        recipe.write(&record_path, true).unwrap();
+        let preset = EditPreset::from_parameters(recipe.parameters);
+        preset.write(&preset_path, None, true).unwrap();
+        assert_eq!(
+            EditRecord::read(&record_path).unwrap().parameters,
+            recipe.parameters
+        );
+        assert_eq!(EditPreset::read(&preset_path).unwrap(), preset);
+        for path in [&record_path, &preset_path] {
+            let stored: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(stored["version"], 1);
+            assert_eq!(
+                stored["settings"].get("spatial").is_none(),
+                spatial.is_default()
+            );
+        }
+    }
+
+    for path in [&record_path, &preset_path] {
+        let mut stored: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        stored["settings"]["spatial"] = json!({"halation_enabled": true, "scatter_amount": 0.25});
+        fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
+    }
+    let expected = SpatialSettings {
+        halation_enabled: true,
+        scatter_amount: 0.25,
+        ..SpatialSettings::default()
+    };
+    assert_eq!(
+        EditRecord::read(&record_path)
+            .unwrap()
+            .parameters
+            .settings
+            .spatial,
+        expected
+    );
+    assert_eq!(
+        EditPreset::read(&preset_path).unwrap().settings.spatial,
+        expected
+    );
+
+    for path in [&record_path, &preset_path] {
+        let mut stored: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        stored["settings"]["spatial"]["halation_scale_typo"] = json!(1.5);
+        fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
+    }
+    assert!(EditRecord::read(&record_path).is_err());
+    assert!(EditPreset::read(&preset_path).is_err());
+}
+
+#[test]
+fn spatial_bounds_are_shared_by_engine_records_and_presets() {
+    let directory = tempdir().unwrap();
+    let record_path = directory.path().join(RECORD_NAME);
+    let preset_path = directory.path().join(PRESET_NAME);
+    let mut recipe = record(directory.path().join("source.tif"));
+    let valid = SpatialSettings {
+        bypass: true,
+        ..SpatialSettings::default()
+    };
+    type SpatialBounds = (
+        &'static str,
+        &'static str,
+        fn(&mut SpatialSettings) -> &mut f64,
+        f64,
+        f64,
+    );
+    let fields: [SpatialBounds; 5] = [
+        (
+            "film_format_mm",
+            "画幅长边",
+            |s| &mut s.film_format_mm,
+            8.0,
+            120.0,
+        ),
+        (
+            "halation_amount",
+            "晕光强度",
+            |s| &mut s.halation_amount,
+            0.0,
+            5.0,
+        ),
+        (
+            "halation_scale",
+            "晕光尺度",
+            |s| &mut s.halation_scale,
+            0.25,
+            3.0,
+        ),
+        (
+            "scatter_amount",
+            "乳剂散射强度",
+            |s| &mut s.scatter_amount,
+            0.0,
+            1.0,
+        ),
+        (
+            "scatter_scale",
+            "乳剂散射尺度",
+            |s| &mut s.scatter_scale,
+            0.25,
+            3.0,
+        ),
+    ];
+    for (key, label, field, min, max) in fields {
+        let above = max + 0.01;
+        for value in [min, max] {
+            let mut spatial = valid;
+            *field(&mut spatial) = value;
+            recipe.parameters.settings.spatial = spatial;
+            assert!(crate::engine::Engine::new(recipe.parameters.settings).is_ok());
+            recipe.write(&record_path, true).unwrap();
+            EditPreset::from_parameters(recipe.parameters)
+                .write(&preset_path, None, true)
+                .unwrap();
+        }
+
+        for path in [&record_path, &preset_path] {
+            let mut stored: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            stored["settings"]["spatial"][key] = json!(above);
+            fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
+        }
+        assert!(
+            EditRecord::read(&record_path)
+                .err()
+                .unwrap()
+                .contains(label)
+        );
+        assert!(EditPreset::read(&preset_path).unwrap_err().contains(label));
+
+        for value in [
+            min - 0.01,
+            above,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let mut spatial = valid;
+            *field(&mut spatial) = value;
+            recipe.parameters.settings.spatial = spatial;
+            let error = crate::engine::Engine::new(recipe.parameters.settings)
+                .err()
+                .unwrap();
+            assert!(error.contains(label));
+            assert_eq!(
+                recipe.write(&record_path, true),
+                Err(format!("编辑记录的{error}"))
+            );
+            assert_eq!(
+                EditPreset::from_parameters(recipe.parameters).write(&preset_path, None, true),
+                Err(format!("预设的{error}"))
+            );
+        }
+    }
 }
