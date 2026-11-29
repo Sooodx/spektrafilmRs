@@ -8,7 +8,7 @@ use crate::{
         EditHistory, EditInput, EditParameters, EditPreset, EditRecord, PRESET_SUFFIX,
         is_edit_record_path, is_preset_path,
     },
-    engine::{Engine, Settings},
+    engine::{Engine, OutputPath, Settings},
     photo::{
         CropRect, ExportFormat, ExportProgress, InputColor, InputEncoding, Photo, RawWhiteBalance,
     },
@@ -434,7 +434,7 @@ impl Darkroom {
         self.remember_custom_white_balance(parameters.input);
         let input_changed = self.queue_edit_input(parameters.input);
         let settings_changed = self.settings != parameters.settings;
-        self.settings = parameters.settings;
+        self.set_settings(parameters.settings, window);
         if reframe || settings_changed {
             self.request_preview(window, cx);
         }
@@ -731,7 +731,7 @@ impl Darkroom {
             self.custom_white_balance = DEFAULT_CUSTOM_WHITE_BALANCE;
         }
         if let Some(parameters) = parameters {
-            self.settings = parameters.settings;
+            self.set_settings(parameters.settings, window);
             if let EditInput::Raster(encoding) = parameters.input {
                 self.encoding = encoding;
             }
@@ -765,29 +765,61 @@ impl Darkroom {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if paper && self.settings.output_path == OutputPath::DirectScan {
+            return;
+        }
         self.commit_edit_gesture(cx);
-        let material = if paper {
-            &mut self.settings.paper
-        } else {
-            &mut self.settings.film
-        };
-        if *material != index {
-            *material = index;
-            let defaults = Settings::default();
-            self.settings.yellow = defaults.yellow;
-            self.settings.magenta = defaults.magenta;
+        let mut settings = self.settings;
+        if paper && settings.paper != index {
+            settings.paper = index;
+            settings.reset_filters();
+        } else if !paper && settings.film != index {
+            settings.select_film(index);
+        }
+        if settings != self.settings {
+            self.set_settings(settings, window);
             self.record_history();
             self.request_preview(window, cx);
         }
     }
 
+    fn select_output_path(
+        &mut self,
+        path: OutputPath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_edit_gesture(cx);
+        if self.settings.output_path != path {
+            let settings = Settings {
+                output_path: path,
+                ..self.settings
+            };
+            self.set_settings(settings, window);
+            self.record_history();
+            self.request_preview(window, cx);
+        }
+    }
+
+    fn set_settings(&mut self, settings: Settings, window: &mut Window) {
+        if self.settings.output_path == OutputPath::Print
+            && settings.output_path == OutputPath::DirectScan
+        {
+            window.focus(&self.focus);
+        }
+        self.settings = settings;
+    }
+
     fn reset_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_edit_gesture(cx);
-        let settings = Settings {
-            film: self.settings.film,
-            paper: self.settings.paper,
-            ..Settings::default()
-        };
+        let mut settings = self.settings;
+        let defaults = Settings::default();
+        settings.camera_ev = defaults.camera_ev;
+        if settings.output_path == OutputPath::Print {
+            settings.print_ev = defaults.print_ev;
+            settings.print_exposure_compensation = defaults.print_exposure_compensation;
+            settings.reset_filters();
+        }
         if self.settings != settings {
             self.settings = settings;
             self.record_history();
@@ -796,6 +828,9 @@ impl Darkroom {
     }
 
     fn toggle_print_exposure_compensation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.output_path == OutputPath::DirectScan {
+            return;
+        }
         self.commit_edit_gesture(cx);
         self.settings.print_exposure_compensation = !self.settings.print_exposure_compensation;
         self.record_history();
@@ -1136,7 +1171,7 @@ impl Darkroom {
                             let (target, ignored_raw_wb) = preset.apply_to(current);
                             let input_changed = this.queue_edit_input(target.input);
                             if this.settings != target.settings {
-                                this.settings = target.settings;
+                                this.set_settings(target.settings, window);
                                 this.request_preview(window, cx);
                             }
                             this.record_history();

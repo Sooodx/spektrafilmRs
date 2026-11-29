@@ -9,13 +9,13 @@ use super::{
 };
 use crate::{
     edit::EditInput,
-    engine::{FILMS, PAPERS},
+    engine::{FILM_INFOS, FilmKind, OutputPath, PAPER_INFOS},
     photo::{InputEncoding, RawWhiteBalance},
 };
 use gpui::{
     ClickEvent, Context, Div, ElementId, ExternalPaths, FontWeight, IntoElement, KeyDownEvent,
-    KeyUpEvent, MouseButton, MouseDownEvent, Render, ScrollHandle, SharedString, Stateful, Window,
-    div, prelude::*, px, rgb,
+    KeyUpEvent, MouseButton, MouseDownEvent, Render, ScrollHandle, Stateful, Window, div,
+    prelude::*, px, rgb,
 };
 use slider::Adjustment;
 
@@ -592,13 +592,28 @@ impl Darkroom {
             .use_state(cx, |_, _| ScrollHandle::new())
             .read(cx)
             .clone();
-        let [camera, print, yellow, magenta] = [
-            Adjustment::Camera,
-            Adjustment::Print,
-            Adjustment::Yellow,
-            Adjustment::Magenta,
+        let printing = self.settings.output_path == OutputPath::Print;
+        let camera = self.adjustment(Adjustment::Camera, true, &scroll, window, cx);
+        let [print, yellow, magenta] = [Adjustment::Print, Adjustment::Yellow, Adjustment::Magenta]
+            .map(|adjustment| self.adjustment(adjustment, printing, &scroll, window, cx));
+        let paths = [
+            ("output-print", "相纸印相", OutputPath::Print),
+            ("output-direct-scan", "胶片直扫", OutputPath::DirectScan),
         ]
-        .map(|adjustment| self.adjustment(adjustment, &scroll, window, cx));
+        .map(|(id, label, path)| {
+            button(
+                id,
+                label,
+                if self.settings.output_path == path {
+                    ButtonStyle::Selected
+                } else {
+                    ButtonStyle::Normal
+                },
+                true,
+                cx.listener(move |this, _, window, cx| this.select_output_path(path, window, cx)),
+            )
+            .flex_1()
+        });
         let input = self.input_controls(&scroll, window, cx);
         let presets = group("预设").child(
             div()
@@ -626,24 +641,36 @@ impl Darkroom {
                 ),
         );
 
-        let films = FILMS.into_iter().enumerate().map(|(index, name)| {
+        let films = FILM_INFOS.iter().enumerate().map(|(index, film)| {
             option_row(
                 ("film", index),
-                name,
+                film.name,
+                film.tag,
                 self.settings.film == index,
+                true,
                 cx.listener(move |this, _, window, cx| {
                     this.select_material(false, index, window, cx)
                 }),
             )
+            .when(
+                index > 0 && FILM_INFOS[index - 1].use_kind != film.use_kind,
+                |row| row.mt_1(),
+            )
         });
-        let papers = PAPERS.into_iter().enumerate().map(|(index, name)| {
+        let papers = PAPER_INFOS.iter().enumerate().map(|(index, paper)| {
             option_row(
                 ("paper", index),
-                name,
+                paper.name,
+                paper.tag,
                 self.settings.paper == index,
+                printing,
                 cx.listener(move |this, _, window, cx| {
                     this.select_material(true, index, window, cx)
                 }),
+            )
+            .when(
+                index > 0 && PAPER_INFOS[index - 1].use_kind != paper.use_kind,
+                |row| row.mt_1(),
             )
         });
         let formats = [
@@ -715,10 +742,30 @@ impl Darkroom {
                             .child(group("胶片").children(films).child(camera))
                             .child(rule())
                             .child(
+                                group("输出路径")
+                                    .child(div().flex().gap_2().children(paths))
+                                    .when(
+                                        printing
+                                            && FILM_INFOS[self.settings.film].kind
+                                                == FilmKind::Positive,
+                                        |group| {
+                                            group.child(inspector_note(
+                                                "反转片印相会呈反相，常规观看请使用胶片直扫",
+                                            ))
+                                        },
+                                    ),
+                            )
+                            .child(rule())
+                            .child(
                                 group("相纸与放大机")
+                                    .when(!printing, |group| {
+                                        group.child(inspector_note(
+                                            "直扫模式已停用 · 切回印相后恢复",
+                                        ))
+                                    })
                                     .children(papers)
                                     .child(print)
-                                    .child(self.print_exposure_compensation(cx))
+                                    .child(self.print_exposure_compensation(printing, cx))
                                     .child(yellow)
                                     .child(magenta),
                             )
@@ -785,8 +832,8 @@ impl Darkroom {
                 .child(div().mt_1().flex().gap_1().children(options));
             if enabled && matches!(selected, RawWhiteBalance::Custom { .. }) {
                 controls = controls
-                    .child(self.adjustment(Adjustment::Kelvin, scroll, window, cx))
-                    .child(self.adjustment(Adjustment::Tint, scroll, window, cx));
+                    .child(self.adjustment(Adjustment::Kelvin, true, scroll, window, cx))
+                    .child(self.adjustment(Adjustment::Tint, true, scroll, window, cx));
             }
             return controls;
         }
@@ -820,8 +867,8 @@ impl Darkroom {
         group("无 ICC 时的输入色彩").children(encodings)
     }
 
-    fn print_exposure_compensation(&self, cx: &Context<Self>) -> Div {
-        let enabled = self.settings.print_exposure_compensation;
+    fn print_exposure_compensation(&self, enabled: bool, cx: &Context<Self>) -> Div {
+        let selected = self.settings.print_exposure_compensation;
         div()
             .flex()
             .items_center()
@@ -830,18 +877,18 @@ impl Darkroom {
             .gap_2()
             .child(
                 div()
-                    .text_color(rgb(SECONDARY))
+                    .text_color(rgb(if enabled { SECONDARY } else { MUTED }))
                     .child("印相曝光补偿（中灰）"),
             )
             .child(button(
                 "print-exposure-compensation",
-                if enabled { "已开启" } else { "已关闭" },
-                if enabled {
+                if selected { "已开启" } else { "已关闭" },
+                if selected {
                     ButtonStyle::Selected
                 } else {
                     ButtonStyle::Normal
                 },
-                true,
+                enabled,
                 cx.listener(|this, _, window, cx| {
                     this.toggle_print_exposure_compensation(window, cx);
                 }),
@@ -1025,7 +1072,7 @@ enum ButtonStyle {
 
 fn button(
     id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
+    label: impl IntoElement,
     style: ButtonStyle,
     enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
@@ -1053,7 +1100,7 @@ fn button(
         .text_color(rgb(text))
         .text_xs()
         .whitespace_nowrap()
-        .child(label.into())
+        .child(label)
         .when(enabled, |d| {
             d.cursor_pointer()
                 .hover(move |s| s.bg(rgb(hover)))
@@ -1064,22 +1111,35 @@ fn button(
 fn option_row(
     id: impl Into<ElementId>,
     label: &'static str,
+    tag: &'static str,
     selected: bool,
+    enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> Stateful<Div> {
     button(
         id,
-        label,
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .w_full()
+            .min_w_0()
+            .child(div().truncate().child(label))
+            .child(div().flex_none().text_color(rgb(MUTED)).child(tag)),
         if selected {
             ButtonStyle::Selected
         } else {
             ButtonStyle::Normal
         },
-        true,
+        enabled,
         on_click,
     )
     .w_full()
-    .justify_start()
+}
+
+fn inspector_note(text: &'static str) -> Div {
+    div().text_xs().text_color(rgb(MUTED)).child(text)
 }
 
 fn group(title: &'static str) -> Div {

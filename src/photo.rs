@@ -758,7 +758,7 @@ fn render_display(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::Settings;
+    use crate::engine::{OutputPath, Settings};
     use image::{ExtendedColorType, codecs::png::PngEncoder};
 
     fn preview_photo() -> Photo {
@@ -844,6 +844,34 @@ mod tests {
             assert_ne!(check_preview(&photo, max_side, &edited), original);
             assert!(Arc::ptr_eq(&densities, &cached_negatives(&photo)));
         }
+    }
+
+    #[test]
+    fn whole_preview_reuses_film_density_across_output_paths() {
+        let photo = preview_photo();
+        let print_settings = Settings {
+            film: 4,
+            paper: 2,
+            camera_ev: 0.875,
+            print_ev: -0.5,
+            yellow: 8.0,
+            magenta: -12.0,
+            ..Settings::default()
+        };
+        let print = Engine::new(print_settings).unwrap();
+        let scan = Engine::new(Settings {
+            output_path: OutputPath::DirectScan,
+            ..print_settings
+        })
+        .unwrap();
+        let max_side = 23;
+        let printed = check_preview(&photo, max_side, &print);
+        let densities = cached_negatives(&photo);
+
+        assert_ne!(check_preview(&photo, max_side, &scan), printed);
+        assert!(Arc::ptr_eq(&densities, &cached_negatives(&photo)));
+        assert_eq!(check_preview(&photo, max_side, &print), printed);
+        assert!(Arc::ptr_eq(&densities, &cached_negatives(&photo)));
     }
 
     #[test]

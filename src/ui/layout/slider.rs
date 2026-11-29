@@ -141,6 +141,7 @@ impl Darkroom {
     pub(super) fn adjustment(
         &self,
         adjustment: Adjustment,
+        enabled: bool,
         scroll: &ScrollHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -159,12 +160,12 @@ impl Darkroom {
         let (min, max) = adjustment.range();
         let value_text = adjustment.format(value);
         let [minus, plus] = [(0usize, "−", -1., value > min), (1, "+", 1., value < max)].map(
-            |(index, symbol, sign, enabled)| {
+            |(index, symbol, sign, can_step)| {
                 button(
                     (label, index),
                     symbol,
                     ButtonStyle::Normal,
-                    enabled,
+                    enabled && can_step,
                     cx.listener(move |this, _, window, cx| {
                         let value = adjustment.current(this);
                         this.set_discrete_adjustment(
@@ -182,14 +183,17 @@ impl Darkroom {
             },
         );
 
-        let track = canvas::<gpui::Hitbox>(
-            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        let track = canvas::<Option<gpui::Hitbox>>(
+            move |bounds, window, _| {
+                enabled.then(|| window.insert_hitbox(bounds, HitboxBehavior::Normal))
+            },
             {
                 let focus = focus.clone();
                 let dragging = dragging.clone();
                 move |bounds, hitbox, window, _| {
                     let track = Track::new(bounds);
-                    track.paint(bounds, adjustment, value, window);
+                    track.paint(bounds, adjustment, value, enabled, window);
+                    let Some(hitbox) = hitbox else { return };
                     let set_from_pointer =
                         move |this: &mut Darkroom,
                               x,
@@ -253,10 +257,12 @@ impl Darkroom {
         .size_full();
 
         div()
-            .on_children_prepainted(move |children, _, _| {
-                if let [label, controls] = children.as_slice() {
-                    row_bounds.set(label.union(controls));
-                }
+            .when(enabled, |row| {
+                row.on_children_prepainted(move |children, _, _| {
+                    if let [label, controls] = children.as_slice() {
+                        row_bounds.set(label.union(controls));
+                    }
+                })
             })
             .flex()
             .flex_col()
@@ -266,8 +272,17 @@ impl Darkroom {
                     .justify_between()
                     .items_center()
                     .line_height(px(16.))
-                    .child(div().text_color(rgb(SECONDARY)).child(label))
-                    .child(div().text_xs().child(value_text)),
+                    .child(
+                        div()
+                            .text_color(rgb(if enabled { SECONDARY } else { MUTED }))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .when(!enabled, |value| value.text_color(rgb(MUTED)))
+                            .child(value_text),
+                    ),
             )
             .child(
                 div()
@@ -278,34 +293,39 @@ impl Darkroom {
                     .child(
                         div()
                             .id(&focus)
-                            .track_focus(&focus)
                             .flex_1()
                             .min_w_0()
                             .h(px(22.))
-                            .cursor_pointer()
                             .rounded_md()
                             .border_1()
                             .border_color(transparent_black())
-                            .hover(|style| style.bg(rgb(HOVER)))
-                            .focus(|style| style.border_color(rgb(ACCENT)))
-                            .on_key_down(cx.listener(
-                                move |this, event: &KeyDownEvent, window, cx| {
-                                    let key = event.keystroke.key.as_str();
-                                    if event.keystroke.modifiers.modified() {
-                                        return;
-                                    }
-                                    let value = adjustment.current(this);
-                                    let next = match key {
-                                        "left" | "down" => value - adjustment.step(),
-                                        "right" | "up" => value + adjustment.step(),
-                                        "home" => min,
-                                        "end" => max,
-                                        _ => return,
-                                    };
-                                    this.set_discrete_adjustment(adjustment, next, window, cx);
-                                    cx.stop_propagation();
-                                },
-                            ))
+                            .when(enabled, |track| {
+                                track
+                                    .track_focus(&focus)
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(HOVER)))
+                                    .focus(|style| style.border_color(rgb(ACCENT)))
+                                    .on_key_down(cx.listener(
+                                        move |this, event: &KeyDownEvent, window, cx| {
+                                            let key = event.keystroke.key.as_str();
+                                            if event.keystroke.modifiers.modified() {
+                                                return;
+                                            }
+                                            let value = adjustment.current(this);
+                                            let next = match key {
+                                                "left" | "down" => value - adjustment.step(),
+                                                "right" | "up" => value + adjustment.step(),
+                                                "home" => min,
+                                                "end" => max,
+                                                _ => return,
+                                            };
+                                            this.set_discrete_adjustment(
+                                                adjustment, next, window, cx,
+                                            );
+                                            cx.stop_propagation();
+                                        },
+                                    ))
+                            })
                             .child(track),
                     )
                     .child(plus),
@@ -392,6 +412,7 @@ impl Track {
         bounds: Bounds<Pixels>,
         adjustment: Adjustment,
         value: f64,
+        enabled: bool,
         window: &mut Window,
     ) {
         let y = bounds.center().y;
@@ -413,12 +434,12 @@ impl Track {
                     point(thumb.min(center), y - px(2.)),
                     size((thumb - center).abs(), px(4.)),
                 ),
-                rgb(ACCENT),
+                rgb(if enabled { ACCENT } else { LINE }),
             ));
         }
         let mut knob = fill(
             Bounds::new(point(thumb - px(5.), y - px(5.)), size(px(10.), px(10.))),
-            rgb(ACCENT),
+            rgb(if enabled { ACCENT } else { MUTED }),
         );
         knob.corner_radii = px(5.).into();
         window.paint_quad(knob);

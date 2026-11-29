@@ -2,7 +2,10 @@ use super::{
     EditInput, EditParameters, RecordHeader, StoredSettings, StoredWhiteBalance, absolute_source,
     has_suffix, material_ids, read_json_object, validate_adjustments, write_json, write_target,
 };
-use crate::{engine::Settings, photo::RawWhiteBalance};
+use crate::{
+    engine::{OutputPath, Settings},
+    photo::RawWhiteBalance,
+};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -52,7 +55,11 @@ impl EditPreset {
 
     pub(crate) fn default_file_name(&self) -> Result<String, String> {
         let (film, paper) = material_ids(self.settings, LABEL)?;
-        Ok(format!("{film}-{paper}{PRESET_SUFFIX}"))
+        let output = match self.settings.output_path {
+            OutputPath::Print => paper,
+            OutputPath::DirectScan => "direct-scan",
+        };
+        Ok(format!("{film}-{output}{PRESET_SUFFIX}"))
     }
 
     pub(crate) fn read(path: &Path) -> Result<Self, String> {

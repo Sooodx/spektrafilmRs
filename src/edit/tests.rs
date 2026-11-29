@@ -19,6 +19,7 @@ fn recipe_settings() -> Settings {
     Settings {
         film: 1,
         paper: 1,
+        output_path: OutputPath::Print,
         camera_ev: f64::from_bits(0x3ff0_0000_0000_0001),
         print_ev: -0.0,
         print_exposure_compensation: false,
@@ -398,6 +399,176 @@ fn raster_preset_uses_material_ids_and_omits_input_fields() {
     stored["raw_white_balance"] = Value::Null;
     fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
     assert_eq!(EditPreset::read(&path).unwrap(), preset);
+}
+
+#[test]
+fn direct_scan_records_and_presets_preserve_materials_and_print_adjustments() {
+    let directory = tempdir().unwrap();
+    let record_path = directory.path().join(RECORD_NAME);
+    let preset_path = directory.path().join(PRESET_NAME);
+    let mut record = record(directory.path().join("source.tif"));
+    for (film, id) in [
+        (2, "kodak-vision3-250d"),
+        (3, "kodak-vision3-500t"),
+        (4, "fujifilm-provia-100f"),
+    ] {
+        record.parameters.settings = Settings {
+            film,
+            paper: 2,
+            output_path: OutputPath::DirectScan,
+            print_ev: -0.5,
+            print_exposure_compensation: false,
+            yellow: 8.0,
+            magenta: -12.0,
+            ..recipe_settings()
+        };
+        let preset = EditPreset::from_parameters(record.parameters);
+        record.write(&record_path, true).unwrap();
+        preset.write(&preset_path, None, true).unwrap();
+        for path in [&record_path, &preset_path] {
+            let stored: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(stored["settings"]["film"], id);
+            assert_eq!(stored["settings"]["paper"], "kodak-2383");
+            assert_eq!(stored["settings"]["output_path"], "direct-scan");
+        }
+        assert_eq!(
+            EditRecord::read(&record_path).unwrap().parameters,
+            record.parameters
+        );
+        assert_eq!(EditPreset::read(&preset_path).unwrap(), preset);
+        assert_eq!(
+            preset.default_file_name().unwrap(),
+            format!("{id}-direct-scan{PRESET_SUFFIX}")
+        );
+        record.parameters.settings.output_path = OutputPath::Print;
+        assert_eq!(
+            EditPreset::from_parameters(record.parameters)
+                .default_file_name()
+                .unwrap(),
+            format!("{id}-kodak-2383{PRESET_SUFFIX}")
+        );
+    }
+
+    record.parameters.settings.output_path = OutputPath::DirectScan;
+    for (field, value) in [
+        ("paper", json!("unknown-paper")),
+        ("print_ev", json!(8.01)),
+        ("print_exposure_compensation", json!("false")),
+        ("yellow_cc", json!(40.01)),
+        ("magenta_cc", json!(-40.01)),
+    ] {
+        record.write(&record_path, true).unwrap();
+        EditPreset::from_parameters(record.parameters)
+            .write(&preset_path, None, true)
+            .unwrap();
+        for path in [&record_path, &preset_path] {
+            let mut stored: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            stored["settings"][field] = value.clone();
+            fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
+        }
+        assert!(EditRecord::read(&record_path).is_err(), "{field}");
+        assert!(EditPreset::read(&preset_path).is_err(), "{field}");
+    }
+}
+
+#[test]
+fn v1_recipes_default_to_print_and_reject_unknown_output_paths() {
+    let directory = tempdir().unwrap();
+    let record_path = directory.path().join(RECORD_NAME);
+    let preset_path = directory.path().join(PRESET_NAME);
+    let record = record(directory.path().join("source.tif"));
+    record.write(&record_path, false).unwrap();
+    EditPreset::from_parameters(record.parameters)
+        .write(&preset_path, None, false)
+        .unwrap();
+    assert_eq!(
+        EditRecord::read(&record_path)
+            .unwrap()
+            .parameters
+            .settings
+            .output_path,
+        OutputPath::Print
+    );
+    assert_eq!(
+        EditPreset::read(&preset_path).unwrap().settings.output_path,
+        OutputPath::Print
+    );
+
+    for path in [&record_path, &preset_path] {
+        let mut stored: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(stored["version"], 1);
+        assert!(stored["settings"].get("output_path").is_none());
+        stored["settings"]["output_path"] = json!("print");
+        fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
+    }
+    assert_eq!(
+        EditRecord::read(&record_path).unwrap().parameters,
+        record.parameters
+    );
+    assert_eq!(
+        EditPreset::read(&preset_path).unwrap().settings,
+        record.parameters.settings
+    );
+
+    for path in [&record_path, &preset_path] {
+        let mut stored: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        stored["settings"]["output_path"] = json!("direct");
+        fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
+    }
+    assert!(EditRecord::read(&record_path).is_err());
+    assert!(EditPreset::read(&preset_path).is_err());
+}
+
+#[test]
+fn film_selection_and_automatic_output_switch_are_one_history_step() {
+    let initial = preset_parameters(EditInput::Raster(InputEncoding::Srgb));
+    let mut history = EditHistory::default();
+    history.reset(initial);
+
+    let mut slide = initial;
+    slide.settings.select_film(4);
+    assert_eq!(
+        slide.settings,
+        Settings {
+            film: 4,
+            output_path: OutputPath::DirectScan,
+            ..initial.settings
+        }
+    );
+    assert!(history.record(slide));
+    assert_eq!(history.undo(), Some(initial));
+    assert_eq!(history.undo(), None);
+    assert_eq!(history.redo(), Some(slide));
+    assert_eq!(history.redo(), None);
+
+    let mut negative = slide;
+    negative.settings.select_film(2);
+    assert_eq!(
+        negative.settings,
+        Settings {
+            film: 2,
+            yellow: 0.0,
+            magenta: 0.0,
+            ..initial.settings
+        }
+    );
+    assert!(history.record(negative));
+    assert_eq!(history.undo(), Some(slide));
+    assert_eq!(history.redo(), Some(negative));
+
+    let mut scanned_negative = Settings {
+        output_path: OutputPath::DirectScan,
+        ..initial.settings
+    };
+    scanned_negative.select_film(3);
+    assert_eq!(
+        scanned_negative,
+        Settings {
+            film: 3,
+            output_path: OutputPath::DirectScan,
+            ..initial.settings
+        }
+    );
 }
 
 #[test]

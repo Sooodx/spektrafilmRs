@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 
 use super::{
-    Channels, Engine, Settings, encode_scan, encode_srgb,
+    Channels, Engine, OutputPath, OutputStage, Printer, Settings, encode_scan, encode_srgb,
     gamut::{ScanGamut, historical_baseline},
 };
 
 const REFERENCE: &str = include_str!("reference_pixels.csv");
 const UNCOMPENSATED_REFERENCE: &str = include_str!("reference_pixels_no_print_compensation.csv");
+const MATERIALS_REFERENCE: &str = include_str!("reference_pixels_materials.csv");
 const BASELINES: [&str; 5] = [
     "film_raw_portra_endura_gray_ramp16",
     "negative_density_portra_endura_gray_ramp16",
@@ -27,7 +28,7 @@ struct Errors {
 
 fn reference_errors(
     reference: &'static str,
-    print_exposure_compensation: bool,
+    default_compensation: bool,
     use_case: impl Fn(&str) -> bool,
 ) -> BTreeMap<(&'static str, &'static str), Errors> {
     let mut results = BTreeMap::<_, Errors>::new();
@@ -49,7 +50,8 @@ fn reference_errors(
             a0,
             a1,
             a2,
-        ] = columns[..]
+            extra @ ..,
+        ] = columns.as_slice()
         else {
             panic!("Invalid reference row: {row}");
         };
@@ -57,12 +59,23 @@ fn reference_errors(
             continue;
         }
 
+        let (output_path, print_exposure_compensation) = match extra {
+            [] => (OutputPath::Print, default_compensation),
+            ["print", compensated] => (OutputPath::Print, compensated.parse().unwrap()),
+            ["direct-scan", compensated] => (OutputPath::DirectScan, compensated.parse().unwrap()),
+            _ => panic!("Invalid reference row: {row}"),
+        };
         let number = |value: &str| value.parse::<f64>().unwrap();
-        let settings_key = [film, paper, camera_ev, print_ev, yellow, magenta];
+        let settings_key = (
+            [*film, *paper, *camera_ev, *print_ev, *yellow, *magenta],
+            output_path,
+            print_exposure_compensation,
+        );
         if active.as_ref().is_none_or(|(key, _)| *key != settings_key) {
             let settings = Settings {
                 film: film.parse().unwrap(),
                 paper: paper.parse().unwrap(),
+                output_path,
                 camera_ev: number(camera_ev),
                 print_ev: number(print_ev),
                 print_exposure_compensation,
@@ -72,10 +85,10 @@ fn reference_errors(
             active = Some((settings_key, Engine::new(settings).unwrap()));
         }
         let engine = &active.as_ref().unwrap().1;
-        let input = [r, g, b].map(number);
+        let input = [*r, *g, *b].map(number);
         let actual = reference_stage(engine, input, stage);
-        let expected = [a0, a1, a2].map(number);
-        let errors = results.entry((case, stage)).or_default();
+        let expected = [*a0, *a1, *a2].map(number);
+        let errors = results.entry((*case, *stage)).or_default();
         errors.samples += 1;
         for (channel, (actual, expected)) in actual.into_iter().zip(expected).enumerate() {
             assert!(
@@ -107,13 +120,23 @@ fn reference_stage(engine: &Engine, input: Channels, stage: &str) -> Channels {
     let negative = engine.negative_density(film_log);
     match stage {
         "negative" => negative,
-        "output" => engine.linear_print(negative),
+        "output" => engine.linear_output(negative),
         "baseline_encoded" => encode_scan(historical_baseline(engine.scan_negative(negative))),
         "baseline_linear" => historical_baseline(engine.scan_negative(negative)),
-        "print_log" => engine.print_log_exposure(negative),
-        "paper" => engine.paper_density(engine.print_log_exposure(negative)),
+        "print_log" => printer(engine).print_log_exposure(negative),
+        "paper" => {
+            let printer = printer(engine);
+            printer.paper_density(printer.print_log_exposure(negative))
+        }
         _ => panic!("Unknown reference stage: {stage}"),
     }
+}
+
+fn printer(engine: &Engine) -> &Printer {
+    let OutputStage::Print { printer, .. } = &engine.output else {
+        panic!("Expected a print stage");
+    };
+    printer
 }
 
 fn check_errors(results: BTreeMap<(&str, &str), Errors>) {
@@ -169,6 +192,29 @@ fn matches_python_stages_with_print_exposure_compensation_off() {
     assert_eq!(results.len(), 12);
     assert!(results.values().all(|errors| errors.samples == 12));
     check_errors(results);
+}
+
+#[test]
+fn matches_python_stages_for_direct_scans_and_new_materials() {
+    let results = reference_errors(MATERIALS_REFERENCE, true, |_| true);
+    assert_eq!(results.len(), 38);
+    assert_eq!(
+        results.values().map(|errors| errors.samples).sum::<usize>(),
+        576
+    );
+    for (&(case, stage), errors) in &results {
+        let inputs = match case {
+            "provia_100f_direct_scan" | "vision3_500t_2383_adjusted" => 24,
+            _ => 12,
+        };
+        assert_eq!(errors.samples, inputs, "{case}/{stage}");
+    }
+    let max_absolute = results
+        .values()
+        .map(|errors| errors.max_absolute)
+        .fold(0.0, f64::max);
+    check_errors(results);
+    assert!(max_absolute <= ABS_TOLERANCE, "max abs {max_absolute:.3e}");
 }
 
 #[test]
@@ -246,8 +292,8 @@ fn scan_gamut_matches_python_for_black_and_extended_colors() {
 #[test]
 fn print_exposure_compensation_defaults_on_and_has_no_effect_at_zero_camera_ev() {
     assert!(Settings::default().print_exposure_compensation);
-    for film in 0..super::FILMS.len() {
-        for paper in 0..super::PAPERS.len() {
+    for film in 0..super::FILM_INFOS.len() {
+        for paper in 0..super::PAPER_INFOS.len() {
             let settings = Settings {
                 film,
                 paper,
@@ -277,7 +323,7 @@ fn camera_and_print_stops_apply_at_their_respective_stages() {
         ..Settings::default()
     })
     .unwrap();
-    let printer = Engine::new(Settings {
+    let printed = Engine::new(Settings {
         print_ev: 1.0,
         ..Settings::default()
     })
@@ -287,16 +333,16 @@ fn camera_and_print_stops_apply_at_their_respective_stages() {
     let film_log = original.film_log_exposure(input);
     let negative = original.negative_density(film_log);
     assert_eq!(
-        printer.negative_density(printer.film_log_exposure(input)),
+        printed.negative_density(printed.film_log_exposure(input)),
         negative
     );
     for (before, after) in film_log.into_iter().zip(camera.film_log_exposure(input)) {
         assert!((after - before - 2.0_f64.log10()).abs() < 1e-9);
     }
-    for (before, after) in original
+    for (before, after) in printer(&original)
         .print_log_exposure(negative)
         .into_iter()
-        .zip(printer.print_log_exposure(negative))
+        .zip(printer(&printed).print_log_exposure(negative))
     {
         assert!((after - before - 2.0_f64.log10()).abs() < 1e-9);
     }
@@ -306,11 +352,11 @@ fn camera_and_print_stops_apply_at_their_respective_stages() {
 fn rejects_invalid_material_and_adjustments() {
     for settings in [
         Settings {
-            film: 2,
+            film: super::FILM_INFOS.len(),
             ..Settings::default()
         },
         Settings {
-            paper: 2,
+            paper: super::PAPER_INFOS.len(),
             ..Settings::default()
         },
         Settings {
@@ -336,4 +382,39 @@ fn rejects_invalid_material_and_adjustments() {
     ] {
         assert!(Engine::new(settings).is_err());
     }
+}
+
+#[test]
+fn direct_scan_validates_only_film_and_camera_settings() {
+    let scan = Settings {
+        output_path: OutputPath::DirectScan,
+        ..Settings::default()
+    };
+    let invalid_print = Settings {
+        paper: usize::MAX,
+        print_ev: f64::NAN,
+        print_exposure_compensation: false,
+        yellow: f64::INFINITY,
+        magenta: f64::NEG_INFINITY,
+        ..scan
+    };
+    let input = [0.45, 0.20, 0.11];
+    assert_eq!(
+        Engine::new(scan).unwrap().pixel(input),
+        Engine::new(invalid_print).unwrap().pixel(input)
+    );
+    assert!(
+        Engine::new(Settings {
+            film: usize::MAX,
+            ..scan
+        })
+        .is_err()
+    );
+    assert!(
+        Engine::new(Settings {
+            camera_ev: f64::INFINITY,
+            ..scan
+        })
+        .is_err()
+    );
 }

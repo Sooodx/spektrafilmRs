@@ -1,4 +1,4 @@
-//! Deterministic simulation of a colour negative, optical print, and paper scan.
+//! Deterministic simulation of film development, optical printing, and scanning.
 
 mod calibration;
 mod gamut;
@@ -9,18 +9,109 @@ use std::array;
 use std::f64::consts::LN_10;
 
 use calibration::{
-    COUPLERS, ENLARGER, FILM_CALIBRATIONS, NEUTRAL_FILTERS, PAPER_CALIBRATIONS,
-    SRGB_ENCODING_MATRIX,
+    ENLARGER, FILM_CALIBRATIONS, NEUTRAL_FILTERS, PAPER_CALIBRATIONS, SRGB_ENCODING_MATRIX,
 };
 use gamut::ScanGamut;
 
-pub const FILMS: [&str; 2] = ["Kodak Portra 400", "Fujifilm Pro 400H"];
-pub const PAPERS: [&str; 2] = ["Kodak Portra Endura", "Fujifilm Crystal Archive Type II"];
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutputPath {
+    #[default]
+    Print,
+    DirectScan,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilmKind {
+    Negative,
+    Positive,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaterialUse {
+    Still,
+    Cine,
+}
+
+pub struct FilmInfo {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub kind: FilmKind,
+    pub use_kind: MaterialUse,
+    pub tag: &'static str,
+}
+
+pub struct PaperInfo {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub use_kind: MaterialUse,
+    pub tag: &'static str,
+}
+
+// The catalog order matches the calibration exporter. Persisted IDs are stable.
+pub const FILM_INFOS: [FilmInfo; 5] = [
+    FilmInfo {
+        id: "kodak-portra-400",
+        name: "Kodak Portra 400",
+        kind: FilmKind::Negative,
+        use_kind: MaterialUse::Still,
+        tag: "负片",
+    },
+    FilmInfo {
+        id: "fujifilm-pro-400h",
+        name: "Fujifilm Pro 400H",
+        kind: FilmKind::Negative,
+        use_kind: MaterialUse::Still,
+        tag: "负片",
+    },
+    FilmInfo {
+        id: "kodak-vision3-250d",
+        name: "Kodak Vision3 250D",
+        kind: FilmKind::Negative,
+        use_kind: MaterialUse::Cine,
+        tag: "电影负片",
+    },
+    FilmInfo {
+        id: "kodak-vision3-500t",
+        name: "Kodak Vision3 500T",
+        kind: FilmKind::Negative,
+        use_kind: MaterialUse::Cine,
+        tag: "电影负片 · 钨丝",
+    },
+    FilmInfo {
+        id: "fujifilm-provia-100f",
+        name: "Fujifilm Provia 100F",
+        kind: FilmKind::Positive,
+        use_kind: MaterialUse::Still,
+        tag: "反转片",
+    },
+];
+
+pub const PAPER_INFOS: [PaperInfo; 3] = [
+    PaperInfo {
+        id: "kodak-portra-endura",
+        name: "Kodak Portra Endura",
+        use_kind: MaterialUse::Still,
+        tag: "相纸",
+    },
+    PaperInfo {
+        id: "fujifilm-crystal-archive-type-ii",
+        name: "Fujifilm Crystal Archive Type II",
+        use_kind: MaterialUse::Still,
+        tag: "相纸",
+    },
+    PaperInfo {
+        id: "kodak-2383",
+        name: "Kodak Vision 2383",
+        use_kind: MaterialUse::Cine,
+        tag: "电影拷贝片",
+    },
+];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     pub film: usize,
     pub paper: usize,
+    pub output_path: OutputPath,
     pub camera_ev: f64,
     pub print_ev: f64,
     /// Apply camera exposure to the reference gray used for print normalization.
@@ -36,12 +127,37 @@ impl Default for Settings {
         Self {
             film: 0,
             paper: 0,
+            output_path: OutputPath::Print,
             camera_ev: 0.0,
             print_ev: 0.0,
             print_exposure_compensation: true,
             yellow: 0.0,
             magenta: 0.0,
         }
+    }
+}
+
+impl Settings {
+    pub(crate) fn select_film(&mut self, index: usize) {
+        let old_kind = FILM_INFOS[self.film].kind;
+        let new_kind = FILM_INFOS[index].kind;
+        self.film = index;
+        match (old_kind, new_kind, self.output_path) {
+            (FilmKind::Negative, FilmKind::Positive, OutputPath::Print) => {
+                self.output_path = OutputPath::DirectScan;
+            }
+            (FilmKind::Positive, FilmKind::Negative, OutputPath::DirectScan) => {
+                self.output_path = OutputPath::Print;
+                self.reset_filters();
+            }
+            (_, _, OutputPath::Print) => self.reset_filters(),
+            (_, _, OutputPath::DirectScan) => {}
+        }
+    }
+
+    pub(crate) fn reset_filters(&mut self) {
+        self.yellow = 0.0;
+        self.magenta = 0.0;
     }
 }
 
@@ -58,6 +174,10 @@ struct FilmCalibration {
     input_to_xyz: Matrix,
     curve: &'static Curve,
     dyes: &'static [(usize, [f64; 4])],
+    couplers: Matrix,
+    positive: bool,
+    scan_to_srgb: Matrix,
+    scan_bands: &'static [([f64; 4], Channels)],
 }
 
 struct PaperCalibration {
@@ -81,15 +201,30 @@ pub(crate) struct NegativeKey {
 pub struct Engine {
     film_index: usize,
     film: &'static FilmCalibration,
-    paper: &'static PaperCalibration,
     camera_scale: f64,
-    print_scale: f64,
-    print_normalization: f64,
     film_curve: Curve,
     film_curve_before_couplers: Curve,
-    enlarger: Vec<SpectralBand>,
-    scanner: Vec<SpectralBand>,
+    film_maxima: Channels,
+    output: OutputStage,
     scan_gamut: ScanGamut,
+}
+
+enum OutputStage {
+    Print {
+        printer: Printer,
+        scanner: Vec<SpectralBand>,
+    },
+    DirectScan {
+        scan_to_srgb: Matrix,
+        scanner: Vec<SpectralBand>,
+    },
+}
+
+struct Printer {
+    paper: &'static PaperCalibration,
+    print_scale: f64,
+    print_normalization: f64,
+    enlarger: Vec<SpectralBand>,
 }
 
 impl Engine {
@@ -97,19 +232,107 @@ impl Engine {
         let film = FILM_CALIBRATIONS
             .get(settings.film)
             .ok_or_else(|| format!("Unknown film index {}", settings.film))?;
+        let camera_scale = settings.camera_ev.exp2();
+        if !camera_scale.is_finite() || camera_scale <= 0.0 {
+            return Err("Camera exposure is outside the supported range".into());
+        }
+
+        let output = match settings.output_path {
+            OutputPath::Print => {
+                let printer = Printer::new(settings, film, camera_scale)?;
+                let scanner = build_scanner(printer.paper.scan_bands);
+                OutputStage::Print { printer, scanner }
+            }
+            OutputPath::DirectScan => OutputStage::DirectScan {
+                scan_to_srgb: film.scan_to_srgb,
+                scanner: build_scanner(film.scan_bands),
+            },
+        };
+        let (film_curve, film_curve_before_couplers, film_maxima) =
+            film_curves(film.curve, &film.couplers, film.positive);
+
+        Ok(Self {
+            film_index: settings.film,
+            film,
+            camera_scale,
+            film_curve,
+            film_curve_before_couplers,
+            film_maxima,
+            output,
+            scan_gamut: ScanGamut::new(),
+        })
+    }
+
+    /// Process linear sRGB primaries and return unquantized sRGB-encoded components.
+    pub fn pixel(&self, linear_srgb: [f64; 3]) -> [f64; 3] {
+        self.print_negative(self.develop_negative(linear_srgb))
+    }
+
+    pub(crate) fn negative_key(&self) -> NegativeKey {
+        // The film calibration determines both development curves. Out of all
+        // the remaining settings, only camera scale affects develop_negative.
+        NegativeKey {
+            film: self.film_index,
+            camera_scale_bits: self.camera_scale.to_bits(),
+        }
+    }
+
+    pub(crate) fn develop_negative(&self, linear_srgb: Channels) -> Channels {
+        self.negative_density(self.film_log_exposure(linear_srgb))
+    }
+
+    pub(crate) fn print_negative(&self, film_density: Channels) -> Channels {
+        encode_scan(self.linear_output(film_density))
+    }
+
+    fn linear_output(&self, film_density: Channels) -> Channels {
+        self.scan_gamut.compress(self.scan_negative(film_density))
+    }
+
+    fn scan_negative(&self, film_density: Channels) -> Channels {
+        match &self.output {
+            OutputStage::Print { printer, scanner } => {
+                let print_log = printer.print_log_exposure(film_density);
+                scan(
+                    scanner,
+                    &printer.paper.scan_to_srgb,
+                    printer.paper_density(print_log),
+                )
+            }
+            OutputStage::DirectScan {
+                scan_to_srgb,
+                scanner,
+            } => scan(scanner, scan_to_srgb, film_density),
+        }
+    }
+
+    fn film_log_exposure(&self, linear_srgb: Channels) -> Channels {
+        self.film
+            .raw(linear_srgb)
+            .map(|raw| log_exposure(raw * self.camera_scale))
+    }
+
+    fn negative_density(&self, film_log: Channels) -> Channels {
+        let nominal = interpolate(&self.film_curve, film_log);
+        let silver = if self.film.positive {
+            array::from_fn(|c| self.film_maxima[c] - nominal[c])
+        } else {
+            nominal
+        };
+        let corrected = array::from_fn(|c| film_log[c] - inhibitor(&self.film.couplers, silver, c));
+        interpolate(&self.film_curve_before_couplers, corrected)
+    }
+}
+
+impl Printer {
+    fn new(settings: Settings, film: &FilmCalibration, camera_scale: f64) -> Result<Self, String> {
         let paper = PAPER_CALIBRATIONS
             .get(settings.paper)
             .ok_or_else(|| format!("Unknown paper index {}", settings.paper))?;
-
-        let camera_scale = settings.camera_ev.exp2();
         let print_scale = settings.print_ev.exp2();
-        if ![camera_scale, print_scale]
-            .into_iter()
-            .all(|value| value.is_finite() && value > 0.0)
-        {
-            return Err("Camera or print exposure is outside the supported range".into());
+        if !print_scale.is_finite() || print_scale <= 0.0 {
+            return Err("Print exposure is outside the supported range".into());
         }
-
         if !settings.magenta.is_finite() || !settings.yellow.is_finite() {
             return Err("Enlarger filter shifts must be finite".into());
         }
@@ -154,69 +377,12 @@ impl Engine {
             return Err("Enlarger exposure is outside the supported range".into());
         }
 
-        let scanner = paper
-            .scan_bands
-            .iter()
-            .map(|&(dyes, weights)| SpectralBand::new(dyes, weights, 1.0))
-            .collect();
-        let (film_curve, film_curve_before_couplers) = film_curves(film.curve);
-
         Ok(Self {
-            film_index: settings.film,
-            film,
             paper,
-            camera_scale,
             print_scale,
             print_normalization,
-            film_curve,
-            film_curve_before_couplers,
             enlarger,
-            scanner,
-            scan_gamut: ScanGamut::new(),
         })
-    }
-
-    /// Process linear sRGB primaries and return unquantized sRGB-encoded components.
-    pub fn pixel(&self, linear_srgb: [f64; 3]) -> [f64; 3] {
-        self.print_negative(self.develop_negative(linear_srgb))
-    }
-
-    pub(crate) fn negative_key(&self) -> NegativeKey {
-        // The film calibration determines both development curves. Out of all
-        // the remaining settings, only camera scale affects develop_negative.
-        NegativeKey {
-            film: self.film_index,
-            camera_scale_bits: self.camera_scale.to_bits(),
-        }
-    }
-
-    pub(crate) fn develop_negative(&self, linear_srgb: Channels) -> Channels {
-        self.negative_density(self.film_log_exposure(linear_srgb))
-    }
-
-    pub(crate) fn print_negative(&self, negative: Channels) -> Channels {
-        encode_scan(self.linear_print(negative))
-    }
-
-    fn linear_print(&self, negative: Channels) -> Channels {
-        self.scan_gamut.compress(self.scan_negative(negative))
-    }
-
-    fn scan_negative(&self, negative: Channels) -> Channels {
-        let print_log = self.print_log_exposure(negative);
-        self.scan(self.paper_density(print_log))
-    }
-
-    fn film_log_exposure(&self, linear_srgb: Channels) -> Channels {
-        self.film
-            .raw(linear_srgb)
-            .map(|raw| log_exposure(raw * self.camera_scale))
-    }
-
-    fn negative_density(&self, film_log: Channels) -> Channels {
-        let nominal = interpolate(&self.film_curve, film_log);
-        let corrected = array::from_fn(|c| film_log[c] - inhibitor(nominal, c));
-        interpolate(&self.film_curve_before_couplers, corrected)
     }
 
     fn print_log_exposure(&self, negative: Channels) -> Channels {
@@ -229,11 +395,18 @@ impl Engine {
     fn paper_density(&self, print_log: Channels) -> Channels {
         interpolate(self.paper.curve, print_log)
     }
+}
 
-    fn scan(&self, paper: Channels) -> Channels {
-        let xyz = integrate(&self.scanner, paper).map(|value| value.max(0.0) + EXPOSURE_FLOOR);
-        matrix_vector(&self.paper.scan_to_srgb, xyz)
-    }
+fn build_scanner(bands: &[([f64; 4], Channels)]) -> Vec<SpectralBand> {
+    bands
+        .iter()
+        .map(|&(dyes, weights)| SpectralBand::new(dyes, weights, 1.0))
+        .collect()
+}
+
+fn scan(scanner: &[SpectralBand], scan_to_srgb: &Matrix, density: Channels) -> Channels {
+    let xyz = integrate(scanner, density).map(|value| value.max(0.0) + EXPOSURE_FLOOR);
+    matrix_vector(scan_to_srgb, xyz)
 }
 
 impl FilmCalibration {
@@ -302,34 +475,42 @@ fn mitchell_netravali(offset: f64) -> f64 {
     }
 }
 
-fn film_curves(stock: &Curve) -> (Curve, Curve) {
+fn film_curves(stock: &Curve, couplers: &Matrix, positive: bool) -> (Curve, Curve, Channels) {
     let mut minima = [f64::INFINITY; 3];
+    let mut maxima = [f64::NEG_INFINITY; 3];
     for row in stock {
         for c in 0..3 {
             minima[c] = minima[c].min(row[c + 1]);
+            maxima[c] = maxima[c].max(row[c + 1]);
         }
     }
+    let maxima: Channels = array::from_fn(|c| maxima[c] - minima[c]);
     let nominal =
         stock.map(|[exposure, c, m, y]| [exposure, c - minima[0], m - minima[1], y - minima[2]]);
     let mut before = nominal;
     for c in 0..3 {
         let shifted = nominal.map(|[x, cyan, magenta, yellow]| {
-            [
-                x - inhibitor([cyan, magenta, yellow], c),
-                [cyan, magenta, yellow][c],
-            ]
+            let density = [cyan, magenta, yellow];
+            let silver = if positive {
+                array::from_fn(|i| maxima[i] - density[i])
+            } else {
+                density
+            };
+            [x - inhibitor(couplers, silver, c), density[c]]
         });
         for row in &mut before {
+            // Negating the density before and after interpolation, as NumPy
+            // does for reversal film, leaves the same interpolated value.
             row[c + 1] = interpolate_at(&shifted, row[0], 0, 1);
         }
     }
-    (nominal, before)
+    (nominal, before, maxima)
 }
 
-fn inhibitor(density: Channels, receiver: usize) -> f64 {
-    density[0] * COUPLERS[0][receiver]
-        + density[1] * COUPLERS[1][receiver]
-        + density[2] * COUPLERS[2][receiver]
+fn inhibitor(couplers: &Matrix, density: Channels, receiver: usize) -> f64 {
+    density[0] * couplers[0][receiver]
+        + density[1] * couplers[1][receiver]
+        + density[2] * couplers[2][receiver]
 }
 
 fn interpolate(curve: &Curve, exposure: Channels) -> Channels {

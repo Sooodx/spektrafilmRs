@@ -1,7 +1,7 @@
 //! Versioned recipes for reapplying darkroom adjustments to a source photo.
 
 use crate::{
-    engine::{FILMS, PAPERS, Settings},
+    engine::{FILM_INFOS, OutputPath, PAPER_INFOS, Settings},
     photo::{CropRect, InputEncoding, RawWhiteBalance},
 };
 use serde::{Deserialize, Serialize};
@@ -25,19 +25,6 @@ const SUFFIX: &[u8] = b".spektrafilm.json";
 const KIND: &str = "spektrafilm.edit";
 const VERSION: u64 = 1;
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
-
-// Persisted IDs stay fixed even if the engine's list order changes.
-const FILM_IDS: &[(&str, &str)] = &[
-    ("kodak-portra-400", "Kodak Portra 400"),
-    ("fujifilm-pro-400h", "Fujifilm Pro 400H"),
-];
-const PAPER_IDS: &[(&str, &str)] = &[
-    ("kodak-portra-endura", "Kodak Portra Endura"),
-    (
-        "fujifilm-crystal-archive-type-ii",
-        "Fujifilm Crystal Archive Type II",
-    ),
-];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum EditInput {
@@ -428,11 +415,27 @@ impl StoredPath {
 struct StoredSettings {
     film: String,
     paper: String,
+    #[serde(default, skip_serializing_if = "StoredOutputPath::is_print")]
+    output_path: StoredOutputPath,
     camera_ev: f64,
     print_ev: f64,
     print_exposure_compensation: bool,
     yellow_cc: f64,
     magenta_cc: f64,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum StoredOutputPath {
+    #[default]
+    Print,
+    DirectScan,
+}
+
+impl StoredOutputPath {
+    fn is_print(&self) -> bool {
+        matches!(self, Self::Print)
+    }
 }
 
 impl StoredSettings {
@@ -441,6 +444,10 @@ impl StoredSettings {
         Ok(Self {
             film: film.into(),
             paper: paper.into(),
+            output_path: match settings.output_path {
+                OutputPath::Print => StoredOutputPath::Print,
+                OutputPath::DirectScan => StoredOutputPath::DirectScan,
+            },
             camera_ev: settings.camera_ev,
             print_ev: settings.print_ev,
             print_exposure_compensation: settings.print_exposure_compensation,
@@ -450,15 +457,19 @@ impl StoredSettings {
     }
 
     fn into_settings(self, label: &str) -> Result<Settings, String> {
-        let material_index = |id: &str, names: &[&str], ids: &[(&str, &str)], material| {
-            ids.iter()
-                .find(|(stored, _)| *stored == id)
-                .and_then(|(_, stock)| names.iter().position(|name| name == stock))
-                .ok_or_else(|| format!("{label}的{material}不存在 · {id}"))
-        };
         Ok(Settings {
-            film: material_index(&self.film, &FILMS, FILM_IDS, "负片")?,
-            paper: material_index(&self.paper, &PAPERS, PAPER_IDS, "相纸")?,
+            film: FILM_INFOS
+                .iter()
+                .position(|film| film.id == self.film)
+                .ok_or_else(|| format!("{label}的胶片不存在 · {}", self.film))?,
+            paper: PAPER_INFOS
+                .iter()
+                .position(|paper| paper.id == self.paper)
+                .ok_or_else(|| format!("{label}的印相材料不存在 · {}", self.paper))?,
+            output_path: match self.output_path {
+                StoredOutputPath::Print => OutputPath::Print,
+                StoredOutputPath::DirectScan => OutputPath::DirectScan,
+            },
             camera_ev: self.camera_ev,
             print_ev: self.print_ev,
             print_exposure_compensation: self.print_exposure_compensation,
@@ -469,17 +480,13 @@ impl StoredSettings {
 }
 
 fn material_ids(settings: Settings, label: &str) -> Result<(&'static str, &'static str), String> {
-    let id = |index, names: &[&str], ids: &[(&'static str, &str)], material| {
-        names
-            .get(index)
-            .and_then(|name| ids.iter().find(|(_, stock)| stock == name))
-            .map(|(id, _)| *id)
-            .ok_or_else(|| format!("{label}的{material}编号无效 · {index}"))
-    };
-    Ok((
-        id(settings.film, &FILMS, FILM_IDS, "负片")?,
-        id(settings.paper, &PAPERS, PAPER_IDS, "相纸")?,
-    ))
+    let film = FILM_INFOS
+        .get(settings.film)
+        .ok_or_else(|| format!("{label}的胶片编号无效 · {}", settings.film))?;
+    let paper = PAPER_INFOS
+        .get(settings.paper)
+        .ok_or_else(|| format!("{label}的印相材料编号无效 · {}", settings.paper))?;
+    Ok((film.id, paper.id))
 }
 
 #[derive(Deserialize, Serialize)]
