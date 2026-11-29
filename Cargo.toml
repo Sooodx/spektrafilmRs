@@ -3,6 +3,7 @@ name = "spektrafilm-desktop"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
+build = "src/photo/build.rs"
 
 [dependencies]
 gpui = "0.2.2"
@@ -10,7 +11,16 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 
 moxcms = { version = "0.8.1", features = ["extended_range", "in_place"] }
 rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
 tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+same-file = "1"
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"
 
 [profile.dev]
 debug = 0

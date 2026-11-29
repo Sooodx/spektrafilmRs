@@ -1,5 +1,5 @@
 use super::{ACCENT, ButtonStyle, Darkroom, HOVER, LINE, MUTED, SECONDARY, button};
-use crate::engine::Settings;
+use crate::{engine::Settings, photo::RawWhiteBalance};
 use gpui::{
     App, Bounds, Context, Div, FocusHandle, HitboxBehavior, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollHandle, Subscription, Window,
@@ -13,6 +13,8 @@ pub(super) enum Adjustment {
     Print,
     Yellow,
     Magenta,
+    Kelvin,
+    Tint,
 }
 
 impl Adjustment {
@@ -22,35 +24,60 @@ impl Adjustment {
             Self::Print => "印相曝光",
             Self::Yellow => "黄滤色补偿",
             Self::Magenta => "品红滤色补偿",
+            Self::Kelvin => "色温",
+            Self::Tint => "色调",
         }
     }
 
-    fn value(self, settings: &mut Settings) -> &mut f64 {
-        match self {
+    fn setting(self, settings: &mut Settings) -> Option<&mut f64> {
+        Some(match self {
             Self::Camera => &mut settings.camera_ev,
             Self::Print => &mut settings.print_ev,
             Self::Yellow => &mut settings.yellow,
             Self::Magenta => &mut settings.magenta,
+            Self::Kelvin | Self::Tint => return None,
+        })
+    }
+
+    fn current(self, darkroom: &Darkroom) -> f64 {
+        let mut settings = darkroom.settings;
+        match self {
+            Self::Kelvin => f64::from(darkroom.custom_white_balance().0),
+            Self::Tint => f64::from(darkroom.custom_white_balance().1),
+            _ => *self.setting(&mut settings).unwrap(),
         }
     }
 
-    fn current(self, mut settings: Settings) -> f64 {
-        *self.value(&mut settings)
-    }
-
-    fn is_exposure(self) -> bool {
-        matches!(self, Self::Camera | Self::Print)
-    }
-
     fn step(self) -> f64 {
-        if self.is_exposure() { 0.25 } else { 1. }
+        match self {
+            Self::Camera | Self::Print => 0.25,
+            Self::Kelvin => 50.,
+            _ => 1.,
+        }
     }
 
     fn range(self) -> (f64, f64) {
-        if self.is_exposure() {
-            (-8., 8.)
-        } else {
-            (-40., 40.)
+        match self {
+            Self::Camera | Self::Print => (-8., 8.),
+            Self::Yellow | Self::Magenta => (-40., 40.),
+            Self::Kelvin => (2500., 10000.),
+            Self::Tint => (-100., 100.),
+        }
+    }
+
+    fn reference(self) -> f64 {
+        match self {
+            Self::Kelvin => f64::from(super::super::DEFAULT_CUSTOM_WHITE_BALANCE.0),
+            _ => 0.,
+        }
+    }
+
+    fn format(self, value: f64) -> String {
+        match self {
+            Self::Camera | Self::Print => format!("{value:+.2} EV"),
+            Self::Yellow | Self::Magenta => format!("{value:+.0} CC"),
+            Self::Kelvin => format!("{value:.0} K"),
+            Self::Tint => format!("{value:+.0}"),
         }
     }
 }
@@ -114,13 +141,9 @@ impl Darkroom {
         let focus = state.focus.clone();
         let dragging = state.dragging.clone();
         let row_bounds = state.row_bounds.clone();
-        let value = adjustment.current(self.settings);
+        let value = adjustment.current(self);
         let (min, max) = adjustment.range();
-        let value_text = if adjustment.is_exposure() {
-            format!("{value:+.2} EV")
-        } else {
-            format!("{value:+.0} CC")
-        };
+        let value_text = adjustment.format(value);
         let [minus, plus] = [(0usize, "−", -1., value > min), (1, "+", 1., value < max)].map(
             |(index, symbol, sign, enabled)| {
                 button(
@@ -129,7 +152,7 @@ impl Darkroom {
                     ButtonStyle::Normal,
                     enabled,
                     cx.listener(move |this, _, window, cx| {
-                        let value = adjustment.current(this.settings);
+                        let value = adjustment.current(this);
                         this.set_adjustment(
                             adjustment,
                             value + sign * adjustment.step(),
@@ -253,7 +276,7 @@ impl Darkroom {
                                     if event.keystroke.modifiers.modified() {
                                         return;
                                     }
-                                    let value = adjustment.current(this.settings);
+                                    let value = adjustment.current(this);
                                     let next = match key {
                                         "left" | "down" => value - adjustment.step(),
                                         "right" | "up" => value + adjustment.step(),
@@ -280,11 +303,26 @@ impl Darkroom {
     ) {
         let (min, max) = adjustment.range();
         let value = value.clamp(min, max);
-        let current = adjustment.value(&mut self.settings);
-        if *current != value {
-            *current = value;
-            self.request_preview(window, cx);
+        if let Some(current) = adjustment.setting(&mut self.settings) {
+            if *current != value {
+                *current = value;
+                self.request_preview(window, cx);
+            }
+            return;
         }
+        let Some(RawWhiteBalance::Custom {
+            mut kelvin,
+            mut tint,
+        }) = self.raw_white_balance()
+        else {
+            return;
+        };
+        match adjustment {
+            Adjustment::Kelvin => kelvin = value.round() as u16,
+            Adjustment::Tint => tint = value.round() as i16,
+            _ => return,
+        }
+        self.select_raw_white_balance(RawWhiteBalance::Custom { kelvin, tint }, window, cx);
     }
 }
 
@@ -324,7 +362,7 @@ impl Track {
         window: &mut Window,
     ) {
         let y = bounds.center().y;
-        let center = self.x_for(0., adjustment);
+        let center = self.x_for(adjustment.reference(), adjustment);
         let thumb = self.x_for(value, adjustment);
         let mut bar = fill(
             Bounds::new(point(self.left, y - px(2.)), size(self.width, px(4.))),
@@ -369,10 +407,16 @@ mod tests {
             (Adjustment::Print, -8., 8., 0.25),
             (Adjustment::Yellow, -40., 40., 1.),
             (Adjustment::Magenta, -40., 40., 1.),
+            (Adjustment::Kelvin, 2500., 10000., 50.),
+            (Adjustment::Tint, -100., 100., 1.),
         ];
         for (adjustment, min, max, step) in adjustments {
             assert_eq!(track.value_at(px(50.), adjustment), min);
-            assert_eq!(track.value_at(px(207.), adjustment), 0.);
+            let reference = adjustment.reference();
+            assert_eq!(
+                track.value_at(track.x_for(reference, adjustment), adjustment),
+                reference
+            );
             assert_eq!(track.value_at(px(400.), adjustment), max);
             let count = ((max - min) / step) as usize;
             for tick in 0..=count {

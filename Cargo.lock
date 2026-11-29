@@ -4930,10 +4930,15 @@ dependencies = [
 name = "spektrafilm-desktop"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "gpui",
  "image",
  "moxcms",
+ "pkg-config",
  "rayon",
+ "same-file",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 

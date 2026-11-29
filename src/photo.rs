@@ -15,6 +15,11 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+mod raw;
+pub(crate) use raw::{RawMetadata, RawWhiteBalance, is_raw_path};
+#[cfg(test)]
+mod raw_tests;
+
 /// Interpretation of untagged RGB files. An embedded profile takes precedence.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum InputEncoding {
@@ -37,12 +42,14 @@ impl InputEncoding {
 pub enum InputColor {
     Assumed(InputEncoding),
     Embedded { name: Option<String>, linear: bool },
+    RawAces,
 }
 
 impl InputColor {
     pub fn label(&self) -> String {
         match self {
             Self::Assumed(encoding) => encoding.label().into(),
+            Self::RawAces => "RAW · 线性 ACES2065-1".into(),
             Self::Embedded { name, linear } => {
                 let curve = if *linear { "线性" } else { "配置曲线" };
                 match name {
@@ -58,6 +65,7 @@ pub struct Photo {
     linear: Rgb32FImage,
     thumbnail: Mutex<Option<(u32, Arc<Rgb32FImage>)>>,
     preview_negatives: Mutex<PreviewNegativeCache>,
+    raw_metadata: Option<RawMetadata>,
     pub input_color: InputColor,
     pub bits_per_channel: u8,
 }
@@ -296,6 +304,25 @@ fn convert_input(
 
 impl Photo {
     pub fn open(path: &Path, encoding: InputEncoding) -> Result<Self, String> {
+        Self::open_with_raw(path, encoding, RawWhiteBalance::default())
+    }
+
+    pub(crate) fn open_with_raw(
+        path: &Path,
+        encoding: InputEncoding,
+        white_balance: RawWhiteBalance,
+    ) -> Result<Self, String> {
+        if is_raw_path(path) {
+            let (linear, metadata) = raw::decode(path, white_balance)?;
+            return Ok(Self {
+                linear,
+                thumbnail: Mutex::new(None),
+                preview_negatives: Mutex::default(),
+                raw_metadata: Some(metadata),
+                input_color: InputColor::RawAces,
+                bits_per_channel: 16,
+            });
+        }
         let reader = ImageReader::open(path)
             .map_err(|e| e.to_string())?
             .with_guessed_format()
@@ -345,9 +372,14 @@ impl Photo {
             linear,
             thumbnail: Mutex::new(None),
             preview_negatives: Mutex::default(),
+            raw_metadata: None,
             input_color,
             bits_per_channel: bits_per_channel as u8,
         })
+    }
+
+    pub(crate) fn raw_metadata(&self) -> Option<&RawMetadata> {
+        self.raw_metadata.as_ref()
     }
 
     pub fn width(&self) -> u32 {
@@ -653,6 +685,7 @@ mod tests {
             }),
             thumbnail: Mutex::new(None),
             preview_negatives: Mutex::default(),
+            raw_metadata: None,
             input_color: InputColor::Assumed(InputEncoding::LinearSrgb),
             bits_per_channel: 16,
         }
@@ -818,6 +851,7 @@ mod tests {
             }),
             thumbnail: Mutex::new(None),
             preview_negatives: Mutex::default(),
+            raw_metadata: None,
             input_color: InputColor::Assumed(InputEncoding::LinearSrgb),
             bits_per_channel: 16,
         };
@@ -882,6 +916,7 @@ mod tests {
             linear: Rgb32FImage::from_fn(5, 3, |x, y| Rgb([(x + y) as f32 / 8.0; 3])),
             thumbnail: Mutex::new(None),
             preview_negatives: Mutex::default(),
+            raw_metadata: None,
             input_color: InputColor::Assumed(InputEncoding::LinearSrgb),
             bits_per_channel: 16,
         };
@@ -1035,6 +1070,7 @@ mod tests {
             linear: ImageBuffer::from_pixel(4, 2, Rgb([0.18, 0.32, 0.12])),
             thumbnail: Mutex::new(None),
             preview_negatives: Mutex::default(),
+            raw_metadata: None,
             input_color: InputColor::Assumed(InputEncoding::LinearSrgb),
             bits_per_channel: 16,
         };

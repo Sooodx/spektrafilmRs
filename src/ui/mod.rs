@@ -1,23 +1,28 @@
 mod canvas;
 mod layout;
+mod load;
 
 use crate::{
+    edit::{EditInput, EditParameters, EditRecord, is_edit_record_path},
     engine::{Engine, Settings},
-    photo::{ExportFormat, ExportProgress, InputColor, InputEncoding, Photo},
+    photo::{ExportFormat, ExportProgress, InputColor, InputEncoding, Photo, RawWhiteBalance},
 };
 use canvas::CanvasState;
 use gpui::{Context, FocusHandle, PathPromptOptions, RenderImage, Window};
 use image::{Frame, RgbaImage};
+use load::{LoadInput, LoadOutcome, LoadQueue, LoadRequest, LoadedPhoto};
 use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const PREVIEW_MAX_SIDE: u32 = 800;
+const DEFAULT_CUSTOM_WHITE_BALANCE: (u16, i16) = (5500, 0);
+const EDIT_RECORD_SUFFIX: &str = ".spektrafilm.json";
 
 pub(crate) struct Darkroom {
     focus: FocusHandle,
@@ -30,10 +35,11 @@ pub(crate) struct Darkroom {
     export_format: ExportFormat,
     dialog_open: bool,
 
-    load_revision: u64,
-    requested_load: Option<LoadRequest>,
+    loads: LoadQueue,
     load_running: bool,
     load_error: Option<String>,
+    missing_edit: Option<EditRecord>,
+    custom_white_balance: (u16, i16),
 
     processed: Option<Arc<RenderImage>>,
     preview_revision: u64,
@@ -43,19 +49,13 @@ pub(crate) struct Darkroom {
     preview_error: Option<String>,
 
     export: ExportState,
+    edit_save: EditSaveState,
 }
 
-struct LoadedPhoto {
-    path: PathBuf,
-    photo: Arc<Photo>,
-    original: Arc<RenderImage>,
-}
-
-#[derive(Clone)]
-struct LoadRequest {
-    revision: u64,
-    path: PathBuf,
-    encoding: InputEncoding,
+#[derive(Clone, Copy)]
+enum OpenSelection {
+    File,
+    Relocate(EditParameters),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -72,6 +72,13 @@ enum ExportState {
     },
     Complete(PathBuf),
     Cancelled,
+    Failed(String),
+}
+
+enum EditSaveState {
+    Idle,
+    Running,
+    Complete(PathBuf),
     Failed(String),
 }
 
@@ -99,10 +106,11 @@ impl Darkroom {
             canvas: CanvasState::default(),
             export_format: ExportFormat::Tiff,
             dialog_open: false,
-            load_revision: 0,
-            requested_load: None,
+            loads: LoadQueue::default(),
             load_running: false,
             load_error: None,
+            missing_edit: None,
+            custom_white_balance: DEFAULT_CUSTOM_WHITE_BALANCE,
             processed: None,
             preview_revision: 0,
             preview_pending: false,
@@ -110,6 +118,7 @@ impl Darkroom {
             preview_cancel: None,
             preview_error: None,
             export: ExportState::Idle,
+            edit_save: EditSaveState::Idle,
         };
         if let Some(path) = path {
             this.load(path, window, cx);
@@ -118,6 +127,33 @@ impl Darkroom {
     }
 
     fn choose_photo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.choose_input_file(OpenSelection::File, window, cx);
+    }
+
+    fn can_relocate(&self) -> bool {
+        !self.dialog_open && self.loads.pending().is_none() && self.missing_edit.is_some()
+    }
+
+    fn choose_relocation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(record) = self.missing_edit.as_ref().filter(|_| self.can_relocate()) {
+            self.choose_input_file(OpenSelection::Relocate(record.parameters), window, cx);
+        }
+    }
+
+    fn cancel_relocation(&mut self, cx: &mut Context<Self>) {
+        if self.can_relocate() {
+            self.missing_edit = None;
+            self.load_error = None;
+            cx.notify();
+        }
+    }
+
+    fn choose_input_file(
+        &mut self,
+        action: OpenSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.dialog_open {
             return;
         }
@@ -125,11 +161,18 @@ impl Darkroom {
         self.load_error = None;
         cx.notify();
 
+        let revision = self.loads.revision();
         let selection = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("打开照片".into()),
+            prompt: Some(
+                match action {
+                    OpenSelection::File => "打开照片或编辑记录",
+                    OpenSelection::Relocate(_) => "重新定位原片",
+                }
+                .into(),
+            ),
         });
         cx.spawn_in(window, async move |view, cx| {
             let result = match selection.await {
@@ -140,10 +183,16 @@ impl Darkroom {
             let _ = cx.update(|window, cx| {
                 view.update(cx, |this, cx| {
                     this.dialog_open = false;
-                    match result {
-                        Ok(Some(path)) => this.load(path, window, cx),
-                        Ok(None) => {}
-                        Err(error) => this.load_error = Some(error),
+                    if revision == this.loads.revision() {
+                        match (action, result) {
+                            (OpenSelection::File, Ok(Some(path))) => this.load(path, window, cx),
+                            (OpenSelection::Relocate(parameters), Ok(Some(path))) => {
+                                this.loads.relocate(path, parameters, Instant::now());
+                                this.start_load(window, cx);
+                            }
+                            (_, Ok(None)) => {}
+                            (_, Err(error)) => this.load_error = Some(error),
+                        }
                     }
                     cx.notify();
                 })
@@ -158,106 +207,179 @@ impl Darkroom {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.encoding == encoding {
+        if self.selected_encoding() == encoding {
             return;
         }
-        self.encoding = encoding;
 
-        let path = self
-            .requested_load
-            .as_ref()
-            .map(|request| &request.path)
-            .or_else(|| {
-                self.photo.as_ref().and_then(|loaded| {
-                    matches!(loaded.photo.input_color, InputColor::Assumed(_))
-                        .then_some(&loaded.path)
-                })
-            });
+        let path = match self.loads.pending() {
+            Some(request) if request.selectable_encoding().is_some() => Some(&request.path),
+            Some(_) => return,
+            None => self.photo.as_ref().and_then(|loaded| {
+                matches!(loaded.photo.input_color, InputColor::Assumed(_)).then_some(&loaded.path)
+            }),
+        };
         if let Some(path) = path.cloned() {
-            self.load(path, window, cx);
+            self.queue_open(path, encoding, window, cx);
         } else {
+            self.encoding = encoding;
             cx.notify();
         }
     }
 
+    fn selected_encoding(&self) -> InputEncoding {
+        self.loads
+            .pending()
+            .and_then(LoadRequest::selectable_encoding)
+            .unwrap_or(self.encoding)
+    }
+
     fn load(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.load_revision += 1;
-        self.preview_revision += 1;
-        self.preview_pending = false;
-        if let Some(cancelled) = &self.preview_cancel {
-            cancelled.store(true, Ordering::Relaxed);
-        }
-        self.canvas.invalidate(true, window);
-        self.requested_load = Some(LoadRequest {
-            revision: self.load_revision,
-            path,
-            encoding: self.encoding,
-        });
+        self.missing_edit = None;
+        self.queue_open(path, self.selected_encoding(), window, cx);
+    }
+
+    fn queue_open(
+        &mut self,
+        path: PathBuf,
+        encoding: InputEncoding,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.loads.open(path, encoding, Instant::now());
         self.load_error = None;
         self.start_load(window, cx);
         cx.notify();
+    }
+
+    fn raw_white_balance(&self) -> Option<RawWhiteBalance> {
+        let applied = self.photo.as_ref()?.raw_white_balance?;
+        Some(self.loads.white_balance(applied))
+    }
+
+    fn custom_white_balance(&self) -> (u16, i16) {
+        match self.raw_white_balance() {
+            Some(RawWhiteBalance::Custom { kelvin, tint }) => (kelvin, tint),
+            _ => self.custom_white_balance,
+        }
+    }
+
+    fn select_raw_white_balance(
+        &mut self,
+        balance: RawWhiteBalance,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(loaded) = &self.photo else { return };
+        let Some(applied) = loaded.raw_white_balance else {
+            return;
+        };
+        if self
+            .loads
+            .select_white_balance(&loaded.path, applied, balance, Instant::now())
+        {
+            self.load_error = None;
+            self.start_load(window, cx);
+            self.start_preview(window, cx);
+            self.start_detail(window, cx);
+            cx.notify();
+        }
     }
 
     fn start_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.load_running {
             return;
         }
-        let Some(request) = self.requested_load.clone() else {
+        let Some(request) = self.loads.pending() else {
             return;
         };
 
         self.load_running = true;
-        let revision = request.revision;
-        let job = cx.background_executor().spawn(async move {
-            let path = std::path::absolute(&request.path).unwrap_or(request.path);
-            let photo = Arc::new(Photo::open(&path, request.encoding)?);
-            let original = render_image(photo.preview(PREVIEW_MAX_SIDE, None));
-            Ok::<_, String>(LoadedPhoto {
-                path,
-                photo,
-                original,
+        let now = Instant::now();
+        if request.ready_at > now {
+            let delay = cx.background_executor().timer(request.ready_at - now);
+            cx.spawn_in(window, async move |view, cx| {
+                delay.await;
+                let _ = cx.update(|window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.load_running = false;
+                        this.start_load(window, cx);
+                        cx.notify();
+                    })
+                });
             })
-        });
+            .detach();
+            return;
+        }
+        let request = request.clone();
+        let revision = request.revision;
+        let job = cx
+            .background_executor()
+            .spawn(async move { request.decode() });
         cx.spawn_in(window, async move |view, cx| {
             let result = job.await;
             let _ = cx.update(|window, cx| {
                 view.update(cx, |this, cx| {
                     this.load_running = false;
 
-                    if revision != this.load_revision {
+                    let Some(request) = this.loads.finish(revision) else {
                         this.start_load(window, cx);
+                        cx.notify();
                         return;
-                    }
-                    let request = this.requested_load.take().expect("active load request");
+                    };
                     match result {
-                        Ok(photo) => {
-                            if this.photo.as_ref().is_none_or(|old| old.path != photo.path) {
-                                this.view_mode = ViewMode::Processed;
-                                this.canvas.reset_framing();
-                            }
-                            if let Some(old) = this.photo.replace(photo) {
-                                let _ = window.drop_image(old.original);
-                            }
-                            if let Some(old) = this.processed.take() {
-                                let _ = window.drop_image(old);
-                            }
+                        Ok(LoadOutcome::Photo(photo, parameters)) => {
+                            this.apply_photo(photo, request.input, parameters, window, cx);
+                        }
+                        Ok(LoadOutcome::MissingSource(record)) => {
+                            this.missing_edit = Some(record);
+                            this.start_preview(window, cx);
                         }
                         Err(error) => {
-                            if let Some(loaded) = &this.photo
-                                && let InputColor::Assumed(encoding) = loaded.photo.input_color
-                            {
-                                this.encoding = encoding;
-                            }
-                            this.load_error =
-                                Some(format!("无法读取「{}」：{error}", file_name(&request.path)));
+                            this.load_error = Some(error);
+                            this.start_preview(window, cx);
                         }
                     }
-                    this.request_preview(window, cx);
                     this.update_canvas(window, cx);
                 })
             });
         })
         .detach();
+    }
+
+    fn apply_photo(
+        &mut self,
+        photo: LoadedPhoto,
+        request: LoadInput,
+        parameters: Option<EditParameters>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.photo.as_ref().is_none_or(|old| old.path != photo.path) {
+            self.view_mode = ViewMode::Processed;
+            self.canvas.reset_framing();
+        }
+        if let Some(parameters) = parameters {
+            self.settings = parameters.settings;
+            if let EditInput::Raster(encoding) = parameters.input {
+                self.encoding = encoding;
+            }
+            self.custom_white_balance = DEFAULT_CUSTOM_WHITE_BALANCE;
+            self.missing_edit = None;
+        } else if let LoadInput::File(encoding) = request {
+            self.encoding = encoding;
+            self.custom_white_balance = DEFAULT_CUSTOM_WHITE_BALANCE;
+        }
+        if let Some(RawWhiteBalance::Custom { kelvin, tint }) = photo.raw_white_balance {
+            self.custom_white_balance = (kelvin, tint);
+        }
+        self.canvas.invalidate(true, window);
+        if let Some(old) = self.photo.replace(photo) {
+            let _ = window.drop_image(old.original);
+        }
+        if let Some(old) = self.processed.take() {
+            let _ = window.drop_image(old);
+        }
+        self.request_preview(window, cx);
     }
 
     fn select_material(
@@ -303,7 +425,7 @@ impl Darkroom {
     }
 
     fn start_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.preview_running || !self.preview_pending || self.requested_load.is_some() {
+        if self.preview_running || !self.preview_pending || self.loads.pending().is_some() {
             return;
         }
         let Some(loaded) = &self.photo else {
@@ -371,9 +493,84 @@ impl Darkroom {
 
     fn can_export(&self) -> bool {
         !self.dialog_open
-            && self.requested_load.is_none()
+            && self.loads.pending().is_none()
             && self.photo.is_some()
             && !matches!(self.export, ExportState::Running { .. })
+    }
+
+    fn can_save_edit(&self) -> bool {
+        !self.dialog_open
+            && !self.load_running
+            && self.loads.pending().is_none()
+            && self.photo.is_some()
+            && !matches!(self.edit_save, EditSaveState::Running)
+    }
+
+    fn choose_save_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(loaded) = self.photo.as_ref().filter(|_| self.can_save_edit()) else {
+            return;
+        };
+        let source = loaded.path.clone();
+        let input = loaded
+            .raw_white_balance
+            .map_or(EditInput::Raster(self.encoding), EditInput::Raw);
+        let record = EditRecord {
+            source,
+            parameters: EditParameters {
+                settings: self.settings,
+                input,
+            },
+        };
+        let stem = record
+            .source
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let suggestion = format!("{stem}{EDIT_RECORD_SUFFIX}");
+        let directory = record.source.parent().unwrap_or(Path::new("/"));
+        let selection = cx.prompt_for_new_path(directory, Some(&suggestion));
+        self.dialog_open = true;
+        cx.notify();
+
+        cx.spawn_in(window, async move |view, cx| {
+            let result = match selection.await {
+                Ok(Ok(path)) => Ok(path),
+                Ok(Err(error)) => Err(format!("无法打开保存对话框：{error}")),
+                Err(_) => Err("保存对话框意外关闭".into()),
+            };
+            let started = view.update(cx, |this, cx| {
+                this.dialog_open = false;
+                let path = match result {
+                    Ok(Some(path)) => {
+                        this.edit_save = EditSaveState::Running;
+                        Some(path)
+                    }
+                    Ok(None) => None,
+                    Err(error) => {
+                        this.edit_save = EditSaveState::Failed(error);
+                        None
+                    }
+                };
+                cx.notify();
+                path
+            });
+            let Ok(Some(path)) = started else {
+                return;
+            };
+
+            let result = cx
+                .background_executor()
+                .spawn(async move { save_edit_record(&record, path) })
+                .await;
+            let _ = view.update(cx, |this, cx| {
+                this.edit_save = match result {
+                    Ok(path) => EditSaveState::Complete(path),
+                    Err(error) => EditSaveState::Failed(format!("保存编辑记录失败：{error}")),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn choose_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -508,9 +705,59 @@ fn export_photo(
     Ok(path)
 }
 
+fn save_edit_record(record: &EditRecord, mut path: PathBuf) -> Result<PathBuf, String> {
+    let replace_existing = is_edit_record_path(&path);
+    if !replace_existing {
+        path.as_mut_os_string().push(EDIT_RECORD_SUFFIX);
+    }
+    // The save dialog could only confirm overwrite for the exact path it returned.
+    record.write(&path, replace_existing)?;
+    Ok(path)
+}
+
 fn file_name(path: &Path) -> String {
     path.file_name()
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
         .into_owned()
+}
+
+fn white_balance_label(balance: RawWhiteBalance) -> String {
+    match balance {
+        RawWhiteBalance::Camera => "相机白平衡".into(),
+        RawWhiteBalance::Daylight => "日光".into(),
+        RawWhiteBalance::Tungsten => "钨丝灯".into(),
+        RawWhiteBalance::Custom { kelvin, tint } => format!("自定义 {kelvin} K · 色调 {tint:+}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_save_only_replaces_the_exact_path_confirmed_by_the_dialog() {
+        let directory = tempfile::tempdir().unwrap();
+        let selected = directory.path().join("copy.v1");
+        let expected = directory.path().join("copy.v1.spektrafilm.json");
+        let mut record = EditRecord {
+            source: directory.path().join("photo.png"),
+            parameters: EditParameters {
+                settings: Settings::default(),
+                input: EditInput::Raster(InputEncoding::Srgb),
+            },
+        };
+        let saved = save_edit_record(&record, selected.clone()).unwrap();
+        assert_eq!(saved, expected);
+        assert!(!selected.exists());
+
+        record.parameters.settings.camera_ev = 1.25;
+        assert!(save_edit_record(&record, selected).is_err());
+        let previous = EditRecord::read(&saved).unwrap();
+        assert_eq!(previous.parameters.settings.camera_ev, 0.0);
+
+        assert_eq!(save_edit_record(&record, saved.clone()).unwrap(), saved);
+        let updated = EditRecord::read(&saved).unwrap();
+        assert_eq!(updated.parameters.settings.camera_ev, 1.25);
+    }
 }

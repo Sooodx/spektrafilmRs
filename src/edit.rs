@@ -1,0 +1,434 @@
+//! Versioned recipes for reapplying darkroom adjustments to a source photo.
+
+use crate::{
+    engine::{FILMS, PAPERS, Settings},
+    photo::{InputEncoding, RawWhiteBalance},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    ffi::OsStr,
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::{self, Path, PathBuf},
+};
+use tempfile::NamedTempFile;
+
+#[cfg(test)]
+mod tests;
+
+const SUFFIX: &[u8] = b".spektrafilm.json";
+const KIND: &str = "spektrafilm.edit";
+const VERSION: u64 = 1;
+const MAX_RECORD_BYTES: u64 = 64 * 1024;
+
+// Persisted IDs stay fixed even if the engine's list order changes.
+const FILM_IDS: &[(&str, &str)] = &[
+    ("kodak-portra-400", "Kodak Portra 400"),
+    ("fujifilm-pro-400h", "Fujifilm Pro 400H"),
+];
+const PAPER_IDS: &[(&str, &str)] = &[
+    ("kodak-portra-endura", "Kodak Portra Endura"),
+    (
+        "fujifilm-crystal-archive-type-ii",
+        "Fujifilm Crystal Archive Type II",
+    ),
+];
+
+#[derive(Clone, Copy)]
+pub(crate) enum EditInput {
+    Raster(InputEncoding),
+    Raw(RawWhiteBalance),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct EditParameters {
+    pub(crate) settings: Settings,
+    pub(crate) input: EditInput,
+}
+
+#[derive(Clone)]
+pub(crate) struct EditRecord {
+    pub(crate) source: PathBuf,
+    pub(crate) parameters: EditParameters,
+}
+
+pub(crate) fn is_edit_record_path(path: &Path) -> bool {
+    file_name(path).is_some_and(|name| {
+        let bytes = name.as_encoded_bytes();
+        bytes.len() >= SUFFIX.len()
+            && bytes[bytes.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX)
+    })
+}
+
+impl EditRecord {
+    pub(crate) fn read(path: &Path) -> Result<Self, String> {
+        let path = path::absolute(path).map_err(|err| format!("无法定位编辑记录 · {err}"))?;
+        let metadata = fs::metadata(&path).map_err(record_read_error)?;
+        if !metadata.is_file() {
+            return Err("编辑记录必须是普通文件".into());
+        }
+        if metadata.len() > MAX_RECORD_BYTES {
+            return Err(record_size_error());
+        }
+        let mut bytes = Vec::new();
+        File::open(&path)
+            .map_err(record_read_error)?
+            .take(MAX_RECORD_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(record_read_error)?;
+        if bytes.len() as u64 > MAX_RECORD_BYTES {
+            return Err(record_size_error());
+        }
+        if !matches!(
+            bytes.iter().find(|byte| !byte.is_ascii_whitespace()),
+            Some(b'{')
+        ) {
+            return Err("编辑记录必须是 JSON 对象".into());
+        }
+
+        // Inspect the version before attempting to decode that version's fields.
+        let header: RecordHeader = serde_json::from_slice(&bytes).map_err(record_read_error)?;
+        if header.kind != KIND {
+            return Err("该文件不是 spektrafilm 编辑记录".into());
+        }
+        if header.version != VERSION {
+            return Err(format!("不支持编辑记录版本 {}", header.version));
+        }
+        let stored: StoredRecord = serde_json::from_slice(&bytes).map_err(record_read_error)?;
+        let source = stored.source.into_path()?;
+        let directory = path.parent().ok_or("无法定位编辑记录的所在目录")?;
+        let parameters = EditParameters {
+            settings: stored.settings.into_settings()?,
+            input: stored.input.into(),
+        };
+        parameters.validate()?;
+        Ok(Self {
+            source: directory.join(source),
+            parameters,
+        })
+    }
+
+    /// Commit to the specified path. Replacement applies to the directory entry at that path.
+    pub(crate) fn write(&self, path: &Path, replace_existing: bool) -> Result<(), String> {
+        self.parameters.validate()?;
+        validate_source_path(&self.source)?;
+        let source = path::absolute(&self.source).map_err(|err| format!("无法定位原片 · {err}"))?;
+        let name = file_name(path).ok_or("编辑记录需要文件名")?;
+        let path = path::absolute(path).map_err(record_write_error)?;
+        let directory = path.parent().ok_or("无法定位编辑记录的所在目录")?;
+        // Resolve the parent once so the temporary and final paths share the same directory.
+        let directory = directory.canonicalize().map_err(record_write_error)?;
+        let target = directory.join(name);
+        let stored_source = match source
+            .parent()
+            .and_then(|parent| parent.canonicalize().ok())
+        {
+            Some(source_directory) if source_directory == directory => {
+                Path::new(source.file_name().ok_or("原片路径需要文件名")?)
+            }
+            _ => &source,
+        };
+        let stored = StoredRecord {
+            kind: KIND.into(),
+            version: VERSION,
+            source: StoredPath::from_path(stored_source)?,
+            settings: StoredSettings::from_settings(self.parameters.settings)?,
+            input: self.parameters.input.into(),
+        };
+        let bytes = serde_json::to_vec_pretty(&stored).map_err(record_write_error)?;
+        if bytes.len() as u64 >= MAX_RECORD_BYTES {
+            return Err(record_size_error());
+        }
+
+        let mut temporary = NamedTempFile::new_in(&directory).map_err(record_write_error)?;
+        temporary.write_all(&bytes).map_err(record_write_error)?;
+        temporary.write_all(b"\n").map_err(record_write_error)?;
+        temporary.as_file().sync_all().map_err(record_write_error)?;
+        protect_source(&source, &target)?;
+        if replace_existing {
+            temporary.persist(&target)
+        } else {
+            temporary.persist_noclobber(&target)
+        }
+        .map_err(|err| {
+            if !replace_existing && err.error.kind() == io::ErrorKind::AlreadyExists {
+                "编辑记录目标已存在".into()
+            } else {
+                record_write_error(err.error)
+            }
+        })?;
+        Ok(())
+    }
+}
+
+fn record_read_error(err: impl std::fmt::Display) -> String {
+    format!("无法读取编辑记录 · {err}")
+}
+
+fn record_write_error(err: impl std::fmt::Display) -> String {
+    format!("无法保存编辑记录 · {err}")
+}
+
+fn record_size_error() -> String {
+    "编辑记录超过 64 KiB".into()
+}
+
+fn protect_source(source: &Path, target: &Path) -> Result<(), String> {
+    let resolved_source_entry = source.parent().and_then(|parent| {
+        let name = source.file_name()?;
+        Some(parent.canonicalize().ok()?.join(name))
+    });
+    if source == target
+        || resolved_source_entry.as_deref() == Some(target)
+        || same_file(source, target).map_err(record_write_error)?
+    {
+        return Err("编辑记录不能覆盖原片或指向原片的文件".into());
+    }
+    Ok(())
+}
+
+fn same_file(source: &Path, target: &Path) -> io::Result<bool> {
+    let metadata = |path: &Path| match fs::metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    };
+    let (Some(source_metadata), Some(target_metadata)) = (metadata(source)?, metadata(target)?)
+    else {
+        return Ok(false);
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok((source_metadata.dev(), source_metadata.ino())
+            == (target_metadata.dev(), target_metadata.ino()))
+    }
+    #[cfg(windows)]
+    {
+        if source_metadata.is_file() && target_metadata.is_file() {
+            same_file::is_same_file(source, target)
+        } else {
+            Ok(source.canonicalize()? == target.canonicalize()?)
+        }
+    }
+}
+
+fn validate_source_path(path: &Path) -> Result<(), String> {
+    let has_partial_root = !path.is_absolute()
+        && matches!(
+            path.components().next(),
+            Some(path::Component::Prefix(_) | path::Component::RootDir)
+        );
+    if has_partial_root
+        || file_name(path).is_none()
+        || path.as_os_str().as_encoded_bytes().contains(&0)
+    {
+        return Err("编辑记录的原片路径无效".into());
+    }
+    Ok(())
+}
+
+fn file_name(path: &Path) -> Option<&OsStr> {
+    let name = path.file_name()?;
+    // Path::file_name ignores trailing separators and `.` components.
+    path.as_os_str()
+        .as_encoded_bytes()
+        .ends_with(name.as_encoded_bytes())
+        .then_some(name)
+}
+
+impl EditParameters {
+    fn validate(self) -> Result<(), String> {
+        let settings = self.settings;
+        for (label, value, limit) in [
+            ("相机曝光", settings.camera_ev, 8.0),
+            ("放大曝光", settings.print_ev, 8.0),
+            ("黄色滤色", settings.yellow, 40.0),
+            ("品红滤色", settings.magenta, 40.0),
+        ] {
+            if !(-limit..=limit).contains(&value) {
+                return Err(format!("编辑记录的{label}必须在 ±{limit} 范围内"));
+            }
+        }
+        if let EditInput::Raw(RawWhiteBalance::Custom { kelvin, tint }) = self.input
+            && (!(2500..=10000).contains(&kelvin) || !(-100..=100).contains(&tint))
+        {
+            return Err("编辑记录的自定义白平衡需要 2500–10000 K 和 ±100 色调".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct RecordHeader {
+    kind: String,
+    version: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoredRecord {
+    kind: String,
+    version: u64,
+    source: StoredPath,
+    settings: StoredSettings,
+    input: StoredInput,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum StoredPath {
+    Text(String),
+    Unix { unix_bytes: Vec<u8> },
+}
+
+impl StoredPath {
+    fn from_path(path: &Path) -> Result<Self, String> {
+        if let Some(text) = path.to_str() {
+            return Ok(Self::Text(text.into()));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            Ok(Self::Unix {
+                unix_bytes: path.as_os_str().as_bytes().into(),
+            })
+        }
+        #[cfg(not(unix))]
+        Err("无法保存包含非 Unicode 字符的原片路径".into())
+    }
+
+    fn into_path(self) -> Result<PathBuf, String> {
+        let path = match self {
+            Self::Text(text) => PathBuf::from(text),
+            #[cfg(unix)]
+            Self::Unix { unix_bytes } => {
+                use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+                PathBuf::from(OsString::from_vec(unix_bytes))
+            }
+            #[cfg(not(unix))]
+            Self::Unix { .. } => return Err("当前系统无法读取 Unix 原片路径".into()),
+        };
+        validate_source_path(&path)?;
+        Ok(path)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoredSettings {
+    film: String,
+    paper: String,
+    camera_ev: f64,
+    print_ev: f64,
+    print_exposure_compensation: bool,
+    yellow_cc: f64,
+    magenta_cc: f64,
+}
+
+impl StoredSettings {
+    fn from_settings(settings: Settings) -> Result<Self, String> {
+        let material_id = |index, names: &[&str], ids: &[(&str, &str)], label| {
+            names
+                .get(index)
+                .and_then(|name| ids.iter().find(|(_, stock)| stock == name))
+                .map(|(id, _)| String::from(*id))
+                .ok_or_else(|| format!("编辑记录的{label}编号无效 · {index}"))
+        };
+        Ok(Self {
+            film: material_id(settings.film, &FILMS, FILM_IDS, "负片")?,
+            paper: material_id(settings.paper, &PAPERS, PAPER_IDS, "相纸")?,
+            camera_ev: settings.camera_ev,
+            print_ev: settings.print_ev,
+            print_exposure_compensation: settings.print_exposure_compensation,
+            yellow_cc: settings.yellow,
+            magenta_cc: settings.magenta,
+        })
+    }
+
+    fn into_settings(self) -> Result<Settings, String> {
+        let material_index = |id: &str, names: &[&str], ids: &[(&str, &str)], label| {
+            ids.iter()
+                .find(|(stored, _)| *stored == id)
+                .and_then(|(_, stock)| names.iter().position(|name| name == stock))
+                .ok_or_else(|| format!("编辑记录的{label}不存在 · {id}"))
+        };
+        Ok(Settings {
+            film: material_index(&self.film, &FILMS, FILM_IDS, "负片")?,
+            paper: material_index(&self.paper, &PAPERS, PAPER_IDS, "相纸")?,
+            camera_ev: self.camera_ev,
+            print_ev: self.print_ev,
+            print_exposure_compensation: self.print_exposure_compensation,
+            yellow: self.yellow_cc,
+            magenta: self.magenta_cc,
+        })
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+enum StoredInput {
+    Raster { encoding: StoredEncoding },
+    Raw { white_balance: StoredWhiteBalance },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum StoredEncoding {
+    Srgb,
+    LinearSrgb,
+    LinearProPhoto,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]
+enum StoredWhiteBalance {
+    Camera,
+    Daylight,
+    Tungsten,
+    Custom { kelvin: u16, tint: i16 },
+}
+
+impl From<EditInput> for StoredInput {
+    fn from(input: EditInput) -> Self {
+        match input {
+            EditInput::Raster(encoding) => Self::Raster {
+                encoding: match encoding {
+                    InputEncoding::Srgb => StoredEncoding::Srgb,
+                    InputEncoding::LinearSrgb => StoredEncoding::LinearSrgb,
+                    InputEncoding::LinearProPhoto => StoredEncoding::LinearProPhoto,
+                },
+            },
+            EditInput::Raw(white_balance) => Self::Raw {
+                white_balance: match white_balance {
+                    RawWhiteBalance::Camera => StoredWhiteBalance::Camera,
+                    RawWhiteBalance::Daylight => StoredWhiteBalance::Daylight,
+                    RawWhiteBalance::Tungsten => StoredWhiteBalance::Tungsten,
+                    RawWhiteBalance::Custom { kelvin, tint } => {
+                        StoredWhiteBalance::Custom { kelvin, tint }
+                    }
+                },
+            },
+        }
+    }
+}
+
+impl From<StoredInput> for EditInput {
+    fn from(input: StoredInput) -> Self {
+        match input {
+            StoredInput::Raster { encoding } => Self::Raster(match encoding {
+                StoredEncoding::Srgb => InputEncoding::Srgb,
+                StoredEncoding::LinearSrgb => InputEncoding::LinearSrgb,
+                StoredEncoding::LinearProPhoto => InputEncoding::LinearProPhoto,
+            }),
+            StoredInput::Raw { white_balance } => Self::Raw(match white_balance {
+                StoredWhiteBalance::Camera => RawWhiteBalance::Camera,
+                StoredWhiteBalance::Daylight => RawWhiteBalance::Daylight,
+                StoredWhiteBalance::Tungsten => RawWhiteBalance::Tungsten,
+                StoredWhiteBalance::Custom { kelvin, tint } => {
+                    RawWhiteBalance::Custom { kelvin, tint }
+                }
+            }),
+        }
+    }
+}

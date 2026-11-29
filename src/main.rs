@@ -1,3 +1,4 @@
+mod edit;
 mod engine;
 mod photo;
 mod ui;

@@ -1,9 +1,12 @@
 mod slider;
 
-use super::{Darkroom, ExportFormat, ExportState, ViewMode, file_name};
+use super::{
+    Darkroom, EditSaveState, ExportFormat, ExportState, ViewMode, file_name, load::LoadInput,
+    white_balance_label,
+};
 use crate::{
     engine::{FILMS, PAPERS},
-    photo::InputEncoding,
+    photo::{InputEncoding, RawWhiteBalance},
 };
 use gpui::{
     ClickEvent, Context, Div, ElementId, ExternalPaths, FontWeight, IntoElement, KeyDownEvent,
@@ -44,7 +47,7 @@ impl Render for Darkroom {
                 if let [path] = paths.paths() {
                     this.load(path.clone(), window, cx);
                 } else if !paths.paths().is_empty() {
-                    this.load_error = Some("一次只能打开一张照片".into());
+                    this.load_error = Some("一次只能打开一个文件".into());
                     cx.notify();
                 }
             }))
@@ -116,23 +119,36 @@ impl Darkroom {
                     .child(div().w(px(1.)).h_5().bg(rgb(LINE)))
                     .child(button(
                         "open-photo",
-                        "打开照片…",
+                        "打开…",
                         ButtonStyle::Normal,
                         !self.dialog_open,
                         cx.listener(|this, _, window, cx| this.choose_photo(window, cx)),
                     )),
             )
-            .child(button(
-                "export-photo",
-                if matches!(self.export, ExportState::Running { .. }) {
-                    "正在导出…"
-                } else {
-                    "导出成片…"
-                },
-                ButtonStyle::Primary,
-                self.can_export(),
-                cx.listener(|this, _, window, cx| this.choose_export(window, cx)),
-            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(button(
+                        "save-edit",
+                        "保存编辑记录…",
+                        ButtonStyle::Normal,
+                        self.can_save_edit(),
+                        cx.listener(|this, _, window, cx| this.choose_save_edit(window, cx)),
+                    ))
+                    .child(button(
+                        "export-photo",
+                        if matches!(self.export, ExportState::Running { .. }) {
+                            "正在导出…"
+                        } else {
+                            "导出成片…"
+                        },
+                        ButtonStyle::Primary,
+                        self.can_export(),
+                        cx.listener(|this, _, window, cx| this.choose_export(window, cx)),
+                    )),
+            )
     }
 
     fn workspace(&self, cx: &Context<Self>) -> Div {
@@ -294,7 +310,7 @@ impl Darkroom {
                 _ => None,
             };
             let preview_label = preview_label.or_else(|| {
-                (self.requested_load.is_none() && self.canvas_detail_pending(visible_mode))
+                (self.loads.pending().is_none() && self.canvas_detail_pending(visible_mode))
                     .then_some("正在生成细节预览")
             });
             if let Some(label) = preview_label {
@@ -314,7 +330,7 @@ impl Darkroom {
                 );
             }
         } else {
-            let loading = self.requested_load.is_some();
+            let loading = self.loads.pending().is_some();
             canvas = canvas.child(
                 div()
                     .flex()
@@ -326,15 +342,15 @@ impl Darkroom {
                             .text_size(px(19.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(if loading {
-                                "正在读取照片…"
+                                "正在打开文件…"
                             } else {
-                                "拖入一张照片"
+                                "拖入照片或编辑记录"
                             }),
                     )
                     .child(div().text_color(rgb(SECONDARY)).child(if loading {
                         "正在准备原图预览"
                     } else {
-                        "支持 TIFF、JPEG 和 PNG"
+                        "支持 TIFF、JPEG、PNG、DNG、CR2、RW2 和 .spektrafilm.json"
                     })),
             );
         }
@@ -372,21 +388,7 @@ impl Darkroom {
             Adjustment::Magenta,
         ]
         .map(|adjustment| self.adjustment(adjustment, &scroll, window, cx));
-        let encodings = [
-            InputEncoding::Srgb,
-            InputEncoding::LinearSrgb,
-            InputEncoding::LinearProPhoto,
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(index, encoding)| {
-            option_row(
-                ("encoding", index),
-                encoding.label(),
-                self.encoding == encoding,
-                cx.listener(move |this, _, window, cx| this.select_encoding(encoding, window, cx)),
-            )
-        });
+        let input = self.input_controls(&scroll, window, cx);
 
         let films = FILMS.into_iter().enumerate().map(|(index, name)| {
             option_row(
@@ -470,7 +472,7 @@ impl Darkroom {
                             .flex()
                             .flex_col()
                             .p_4()
-                            .child(group("无 ICC 时的输入色彩").children(encodings))
+                            .child(input)
                             .child(rule())
                             .child(group("胶片").children(films).child(camera))
                             .child(rule())
@@ -488,6 +490,96 @@ impl Darkroom {
                             ),
                     ),
             )
+    }
+
+    fn input_controls(
+        &self,
+        scroll: &ScrollHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        if let Some(loaded) = &self.photo
+            && let Some(applied) = loaded.raw_white_balance
+            && let Some(metadata) = loaded.photo.raw_metadata()
+        {
+            let selected = self.loads.white_balance(applied);
+            let enabled = self.loads.accepts_white_balance();
+            let (kelvin, tint) = self.custom_white_balance();
+            let options = [
+                ("相机", RawWhiteBalance::Camera),
+                ("日光", RawWhiteBalance::Daylight),
+                ("钨丝灯", RawWhiteBalance::Tungsten),
+                ("自定义", RawWhiteBalance::Custom { kelvin, tint }),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (label, balance))| {
+                button(
+                    ("white-balance", index),
+                    label,
+                    if selected == balance {
+                        ButtonStyle::Selected
+                    } else {
+                        ButtonStyle::Normal
+                    },
+                    enabled,
+                    cx.listener(move |this, _, window, cx| {
+                        this.select_raw_white_balance(balance, window, cx);
+                    }),
+                )
+                .flex_1()
+                .px_1()
+            });
+            let model = metadata.camera_model.as_deref().unwrap_or("未知机型");
+            let effective = if applied == RawWhiteBalance::Camera && metadata.camera_wb_fallback {
+                "日光（相机白平衡不可用）".into()
+            } else {
+                white_balance_label(applied)
+            };
+            let mut controls = group("RAW 白平衡")
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(SECONDARY))
+                        .child(format!("{model} · {}", loaded.photo.input_color.label())),
+                )
+                .child(div().text_xs().child(format!("当前白平衡 · {effective}")))
+                .child(div().mt_1().flex().gap_1().children(options));
+            if enabled && matches!(selected, RawWhiteBalance::Custom { .. }) {
+                controls = controls
+                    .child(self.adjustment(Adjustment::Kelvin, scroll, window, cx))
+                    .child(self.adjustment(Adjustment::Tint, scroll, window, cx));
+            }
+            return controls;
+        }
+
+        let encodings = [
+            InputEncoding::Srgb,
+            InputEncoding::LinearSrgb,
+            InputEncoding::LinearProPhoto,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, encoding)| {
+            let enabled = self
+                .loads
+                .pending()
+                .is_none_or(|request| request.selectable_encoding().is_some());
+            button(
+                ("encoding", index),
+                encoding.label(),
+                if self.selected_encoding() == encoding {
+                    ButtonStyle::Selected
+                } else {
+                    ButtonStyle::Normal
+                },
+                enabled,
+                cx.listener(move |this, _, window, cx| this.select_encoding(encoding, window, cx)),
+            )
+            .w_full()
+            .justify_start()
+        });
+        group("无 ICC 时的输入色彩").children(encodings)
     }
 
     fn print_exposure_compensation(&self, cx: &Context<Self>) -> Div {
@@ -523,8 +615,18 @@ impl Darkroom {
     fn status_bar(&self, cx: &Context<Self>) -> Div {
         let (status, color) = if let Some(error) = &self.load_error {
             (error.clone(), ERROR)
-        } else if let Some(request) = &self.requested_load {
-            (format!("正在读取 {}", file_name(&request.path)), ACCENT)
+        } else if let Some(request) = self.loads.pending() {
+            let status = match request.input {
+                LoadInput::File(_) => format!("正在读取 {}", file_name(&request.path)),
+                LoadInput::WhiteBalance(balance) => {
+                    format!("正在更新 RAW 白平衡 · {}", white_balance_label(balance))
+                }
+                LoadInput::EditRecord => format!("正在打开编辑记录 · {}", file_name(&request.path)),
+                LoadInput::RelocatedSource(_) => {
+                    format!("正在读取重新定位的原片 · {}", file_name(&request.path))
+                }
+            };
+            (status, ACCENT)
         } else if let Some(error) = &self.preview_error {
             (error.clone(), ERROR)
         } else if self.preview_pending || self.preview_running {
@@ -532,7 +634,15 @@ impl Darkroom {
         } else if self.photo.is_some() {
             (self.canvas_status(), SECONDARY)
         } else {
-            ("等待打开照片".into(), MUTED)
+            ("等待打开照片或编辑记录".into(), MUTED)
+        };
+        let edit_save = match &self.edit_save {
+            EditSaveState::Idle => None,
+            EditSaveState::Running => Some(("正在保存编辑记录…".into(), ACCENT)),
+            EditSaveState::Complete(path) => {
+                Some((format!("已保存编辑记录 · {}", path.display()), ACCENT))
+            }
+            EditSaveState::Failed(error) => Some((error.clone(), ERROR)),
         };
         let export = match &self.export {
             ExportState::Idle => None,
@@ -566,6 +676,33 @@ impl Darkroom {
             .border_t_1()
             .border_color(rgb(LINE))
             .bg(rgb(PANEL))
+            .children(self.missing_edit.as_ref().map(|record| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(rgb(ERROR))
+                            .child(format!("找不到原片 · {}", record.source.display())),
+                    )
+                    .child(button(
+                        "relocate-source",
+                        "重新定位原片…",
+                        ButtonStyle::Normal,
+                        self.can_relocate(),
+                        cx.listener(|this, _, window, cx| this.choose_relocation(window, cx)),
+                    ))
+                    .child(button(
+                        "cancel-relocation",
+                        "取消",
+                        ButtonStyle::Normal,
+                        self.can_relocate(),
+                        cx.listener(|this, _, _, cx| this.cancel_relocation(cx)),
+                    ))
+            }))
             .child(
                 div()
                     .flex()
@@ -589,6 +726,12 @@ impl Darkroom {
                         )
                     }),
             )
+            .children(edit_save.map(|(text, color)| {
+                div()
+                    .when(color != ERROR, |d| d.truncate())
+                    .text_color(rgb(color))
+                    .child(text)
+            }))
             .children(export.map(|(text, color)| {
                 div()
                     .flex()

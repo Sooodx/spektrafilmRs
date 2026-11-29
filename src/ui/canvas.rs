@@ -251,15 +251,15 @@ impl Tile {
 struct DetailJob {
     tile: Tile,
     mode: ViewMode,
-    load_revision: u64,
+    input_revision: u64,
     preview_revision: u64,
     cancelled: Arc<AtomicBool>,
 }
 
 impl DetailJob {
-    fn is_current(&self, visible: &[Tile], load_revision: u64, preview_revision: u64) -> bool {
+    fn is_current(&self, visible: &[Tile], input_revision: u64, preview_revision: u64) -> bool {
         !self.cancelled.load(Ordering::Relaxed)
-            && self.load_revision == load_revision
+            && self.input_revision == input_revision
             && (self.mode == ViewMode::Original || self.preview_revision == preview_revision)
             && visible.contains(&self.tile)
     }
@@ -481,7 +481,7 @@ impl Darkroom {
     }
 
     pub(super) fn start_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.canvas.running.is_some() || self.requested_load.is_some() {
+        if self.canvas.running.is_some() || self.loads.pending().is_some() {
             return;
         }
         let Some(loaded) = &self.photo else { return };
@@ -506,7 +506,7 @@ impl Darkroom {
         self.canvas.running = Some(DetailJob {
             tile,
             mode,
-            load_revision: self.load_revision,
+            input_revision: loaded.revision,
             preview_revision: self.preview_revision,
             cancelled: cancelled.clone(),
         });
@@ -533,11 +533,13 @@ impl Darkroom {
             let _ = cx.update(|window, cx| {
                 view.update(cx, |this, cx| {
                     let active = this.canvas.running.take().expect("active detail job");
-                    if active.is_current(
-                        &this.canvas.visible,
-                        this.load_revision,
-                        this.preview_revision,
-                    ) {
+                    if this.photo.as_ref().is_some_and(|loaded| {
+                        active.is_current(
+                            &this.canvas.visible,
+                            loaded.revision,
+                            this.preview_revision,
+                        )
+                    }) {
                         match result {
                             Ok(Some(image)) => {
                                 let images = match mode {
@@ -759,7 +761,7 @@ mod tests {
         let mut job = DetailJob {
             tile,
             mode: ViewMode::Processed,
-            load_revision: 3,
+            input_revision: 3,
             preview_revision: 4,
             cancelled: Arc::new(AtomicBool::new(false)),
         };
@@ -770,6 +772,7 @@ mod tests {
         assert!(!job.is_current(&[Tile { stride: 2, ..tile }], 3, 4));
         job.mode = ViewMode::Original;
         assert!(job.is_current(&[tile], 3, 5));
+        assert!(!job.is_current(&[tile], 4, 4));
         job.cancelled.store(true, Ordering::Relaxed);
         assert!(!job.is_current(&[tile], 3, 4));
     }
