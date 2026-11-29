@@ -8,8 +8,12 @@ mod spatial;
 #[cfg(test)]
 mod tests;
 
+use rayon::prelude::*;
 use std::array;
 use std::f64::consts::LN_10;
+use std::ops::Range;
+
+pub(crate) use spatial::GlareField;
 
 use calibration::{
     ENLARGER, FILM_CALIBRATIONS, NEUTRAL_FILTERS, PAPER_CALIBRATIONS, SRGB_ENCODING_MATRIX,
@@ -300,6 +304,14 @@ pub struct SpatialSettings {
     pub grain_size: f64,
     /// Final grain blur in pixels, range 0.0..=2.0, default 0.65.
     pub grain_blur: f64,
+    pub dir_diffusion_enabled: bool,
+    /// Multiplier on DIR coupler spatial diffusion radii (20 um Gaussian core, 200 um exponential tail), range 0.25..=3.0, default 1.0.
+    pub dir_diffusion_scale: f64,
+    pub print_glare_enabled: bool,
+    /// Print surface glare reflectance percent (default 0.03%, range 0.0..=1.0%).
+    pub print_glare_percent: f64,
+    /// Print glare lognormal roughness (std / mean, default 0.7, range 0.0..=2.0).
+    pub print_glare_roughness: f64,
 }
 
 impl Default for SpatialSettings {
@@ -317,6 +329,11 @@ impl Default for SpatialSettings {
             grain_sublayers: true,
             grain_size: 1.0,
             grain_blur: 0.65,
+            dir_diffusion_enabled: false,
+            dir_diffusion_scale: 1.0,
+            print_glare_enabled: false,
+            print_glare_percent: 0.03,
+            print_glare_roughness: 0.7,
         }
     }
 }
@@ -338,8 +355,28 @@ impl SpatialSettings {
         !self.bypass && self.grain_enabled
     }
 
+    pub fn has_active_dir_diffusion(self) -> bool {
+        !self.bypass && self.dir_diffusion_enabled
+    }
+
+    pub fn has_active_print_glare(self, output_path: OutputPath) -> bool {
+        !self.bypass
+            && output_path == OutputPath::Print
+            && self.print_glare_enabled
+            && self.print_glare_percent > 0.0
+    }
+
+    pub fn has_active_film_effects(self) -> bool {
+        self.has_active_halation()
+            || self.has_active_scatter()
+            || self.has_active_dir_diffusion()
+            || self.has_active_grain()
+    }
+
+    #[allow(dead_code)] // Settings-level query for the UI, independent of the output path.
     pub fn has_active_effects(self) -> bool {
-        self.has_active_halation() || self.has_active_scatter() || self.has_active_grain()
+        self.has_active_film_effects()
+            || (!self.bypass && self.print_glare_enabled && self.print_glare_percent > 0.0)
     }
 }
 
@@ -353,6 +390,9 @@ impl SpatialSettings {
             ("乳剂散射尺度", self.scatter_scale, 0.25, 3.0),
             ("颗粒尺度", self.grain_size, 0.25, 4.0),
             ("颗粒柔化", self.grain_blur, 0.0, 2.0),
+            ("偶合剂扩散尺度", self.dir_diffusion_scale, 0.25, 3.0),
+            ("相纸眩光强度", self.print_glare_percent, 0.0, 1.0),
+            ("相纸眩光粗糙度", self.print_glare_roughness, 0.0, 2.0),
         ] {
             if !(min..=max).contains(&value) {
                 return Err(format!("{name}必须在 {min}–{max} 范围内"));
@@ -442,6 +482,7 @@ struct FilmCalibration {
 }
 
 struct PaperCalibration {
+    illuminant_xyz: Channels,
     scan_to_srgb: Matrix,
     curve: &'static Curve,
     sensitivity: &'static [Channels; 81],
@@ -465,6 +506,7 @@ struct SpatialNegativeKey {
     film_format_bits: u64,
     halation: Option<[u64; 2]>,
     scatter: Option<[u64; 2]>,
+    dir_diffusion: Option<u64>,
     grain: Option<GrainNegativeKey>,
 }
 
@@ -585,25 +627,53 @@ impl Engine {
         self.print_negative(self.develop_negative(linear_srgb))
     }
 
+    pub fn output_path(&self) -> OutputPath {
+        match self.output {
+            OutputStage::Print { .. } => OutputPath::Print,
+            OutputStage::DirectScan { .. } => OutputPath::DirectScan,
+        }
+    }
+
+    pub fn has_active_film_spatial_effects(&self) -> bool {
+        self.spatial.has_active_film_effects()
+    }
+
+    pub fn has_active_print_glare(&self) -> bool {
+        self.spatial.has_active_print_glare(self.output_path())
+    }
+
     pub fn has_spatial_effects(&self) -> bool {
-        self.spatial.has_active_effects()
+        self.has_active_film_spatial_effects() || self.has_active_print_glare()
     }
 
     pub fn film_format_mm(&self) -> f64 {
         self.spatial.film_format_mm
     }
 
+    /// Padding for negative development. The print glare field pads its own grid.
     pub fn spatial_padding_px(&self, pixel_size_um: f64) -> u32 {
-        if !self.has_spatial_effects() {
+        if !self.has_active_film_spatial_effects() {
             return 0;
         }
         assert!(pixel_size_um.is_finite() && pixel_size_um > 0.0);
         let filming_pad = spatial::padding_px(self.spatial, self.film, pixel_size_um);
+        let dir_pad = spatial::dir_diffusion_padding_px(self.spatial, pixel_size_um);
         let grain_pad = self
             .grain
             .as_ref()
             .map_or(0, |grain| grain.padding_px(pixel_size_um));
-        filming_pad.saturating_add(grain_pad)
+        filming_pad
+            .saturating_add(dir_pad)
+            .saturating_add(grain_pad)
+    }
+
+    pub(crate) fn spatial_tile_bytes_per_pixel(&self) -> u64 {
+        if self.spatial.has_active_dir_diffusion() {
+            // DIR holds a second RGB buffer for silver density during filtering.
+            80
+        } else {
+            64
+        }
     }
 
     pub(crate) fn negative_key(&self) -> NegativeKey {
@@ -611,21 +681,26 @@ impl Engine {
         NegativeKey {
             film: self.film_index,
             camera_scale_bits: self.camera_scale.to_bits(),
-            spatial: spatial.has_active_effects().then(|| SpatialNegativeKey {
-                film_format_bits: spatial.film_format_mm.to_bits(),
-                halation: spatial
-                    .has_active_halation()
-                    .then(|| [spatial.halation_amount, spatial.halation_scale].map(f64::to_bits)),
-                scatter: spatial
-                    .has_active_scatter()
-                    .then(|| [spatial.scatter_amount, spatial.scatter_scale].map(f64::to_bits)),
-                grain: spatial.has_active_grain().then(|| GrainNegativeKey {
-                    sublayers: spatial.grain_sublayers,
-                    size_bits: spatial.grain_size.to_bits(),
-                    blur_bits: spatial.grain_blur.to_bits(),
-                    effect_seed: self.effect_seed(),
+            spatial: spatial
+                .has_active_film_effects()
+                .then(|| SpatialNegativeKey {
+                    film_format_bits: spatial.film_format_mm.to_bits(),
+                    halation: spatial.has_active_halation().then(|| {
+                        [spatial.halation_amount, spatial.halation_scale].map(f64::to_bits)
+                    }),
+                    scatter: spatial
+                        .has_active_scatter()
+                        .then(|| [spatial.scatter_amount, spatial.scatter_scale].map(f64::to_bits)),
+                    dir_diffusion: spatial
+                        .has_active_dir_diffusion()
+                        .then(|| spatial.dir_diffusion_scale.to_bits()),
+                    grain: spatial.has_active_grain().then(|| GrainNegativeKey {
+                        sublayers: spatial.grain_sublayers,
+                        size_bits: spatial.grain_size.to_bits(),
+                        blur_bits: spatial.grain_blur.to_bits(),
+                        effect_seed: self.effect_seed(),
+                    }),
                 }),
-            }),
         }
     }
 
@@ -669,15 +744,15 @@ impl Engine {
         origin: SpatialOrigin,
     ) {
         assert_eq!(width.checked_mul(height), Some(pixels.len()));
-        if pixels.is_empty() || !self.has_spatial_effects() {
-            for pixel in pixels {
-                *pixel = self.develop_negative(*pixel);
-            }
+        if pixels.is_empty() || !self.has_active_film_spatial_effects() {
+            pixels
+                .par_iter_mut()
+                .for_each(|pixel| *pixel = self.develop_negative(*pixel));
             return;
         }
-        for pixel in &mut *pixels {
-            *pixel = self.film.raw(*pixel).map(|raw| raw * self.camera_scale);
-        }
+        pixels
+            .par_iter_mut()
+            .for_each(|pixel| *pixel = self.film.raw(*pixel).map(|raw| raw * self.camera_scale));
         assert!(pixel_size_um.is_finite() && pixel_size_um > 0.0);
         spatial::apply(
             pixels,
@@ -687,8 +762,15 @@ impl Engine {
             self.film,
             pixel_size_um,
         );
-        for pixel in &mut *pixels {
-            *pixel = self.negative_density(pixel.map(log_exposure));
+        if self.spatial.has_active_dir_diffusion() {
+            pixels
+                .par_iter_mut()
+                .for_each(|pixel| *pixel = pixel.map(log_exposure));
+            self.diffuse_negative_density(pixels, width, height, pixel_size_um);
+        } else {
+            pixels
+                .par_iter_mut()
+                .for_each(|pixel| *pixel = self.negative_density(pixel.map(log_exposure)));
         }
         if let Some(grain) = &self.grain {
             grain.apply(
@@ -702,32 +784,165 @@ impl Engine {
         }
     }
 
+    /// Develop a padded spatial tile and progressively crop its halo after each
+    /// spatial stage so downstream stages (especially grain) never compute work
+    /// outside their own receptive field.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn develop_negative_tile(
+        &self,
+        mut pixels: Vec<Channels>,
+        padded: [u32; 4],   // [x, y, width, height] in sample-grid coords
+        interior: [u32; 4], // [x, y, width, height] inside padded
+        pixel_size_um: f64,
+        grid_origin: SpatialOrigin, // origin of sample-grid (0, 0)
+    ) -> Vec<Channels> {
+        let [mut rx, mut ry, mut rw, mut rh] = padded;
+        let [ix, iy, iw, ih] = interior;
+        assert_eq!((rw as usize).checked_mul(rh as usize), Some(pixels.len()));
+        if pixels.is_empty() || !self.has_active_film_spatial_effects() {
+            pixels = crop_channels(
+                pixels,
+                rw as usize,
+                (ix - rx) as usize,
+                (iy - ry) as usize,
+                iw as usize,
+                ih as usize,
+            );
+            pixels
+                .par_iter_mut()
+                .for_each(|pixel| *pixel = self.develop_negative(*pixel));
+            return pixels;
+        }
+        assert!(pixel_size_um.is_finite() && pixel_size_um > 0.0);
+
+        let grain_pad = self
+            .grain
+            .as_ref()
+            .map_or(0, |grain| grain.padding_px(pixel_size_um));
+
+        let shrink = |pixels: Vec<Channels>,
+                      rx: &mut u32,
+                      ry: &mut u32,
+                      rw: &mut u32,
+                      rh: &mut u32,
+                      keep_pad: u32| {
+            let nx = ix.saturating_sub(keep_pad).max(*rx);
+            let ny = iy.saturating_sub(keep_pad).max(*ry);
+            let nright = (ix + iw).saturating_add(keep_pad).min(*rx + *rw);
+            let nbottom = (iy + ih).saturating_add(keep_pad).min(*ry + *rh);
+            let nw = nright - nx;
+            let nh = nbottom - ny;
+            let cropped = crop_channels(
+                pixels,
+                *rw as usize,
+                (nx - *rx) as usize,
+                (ny - *ry) as usize,
+                nw as usize,
+                nh as usize,
+            );
+            *rx = nx;
+            *ry = ny;
+            *rw = nw;
+            *rh = nh;
+            cropped
+        };
+
+        // Stage 1: linear film raw + scatter & halation.
+        pixels
+            .par_iter_mut()
+            .for_each(|pixel| *pixel = self.film.raw(*pixel).map(|raw| raw * self.camera_scale));
+        spatial::apply(
+            &mut pixels,
+            rw as usize,
+            rh as usize,
+            self.spatial,
+            self.film,
+            pixel_size_um,
+        );
+
+        // Stage 2: log exposure + DIR coupler development (point-wise or diffused).
+        if self.spatial.has_active_dir_diffusion() {
+            pixels
+                .par_iter_mut()
+                .for_each(|pixel| *pixel = pixel.map(log_exposure));
+            self.diffuse_negative_density(&mut pixels, rw as usize, rh as usize, pixel_size_um);
+            // Shrink to the grain halo only before running stochastic grain.
+            pixels = shrink(pixels, &mut rx, &mut ry, &mut rw, &mut rh, grain_pad);
+        } else {
+            // Shrink to the grain halo before point-wise development and grain.
+            pixels = shrink(pixels, &mut rx, &mut ry, &mut rw, &mut rh, grain_pad);
+            pixels
+                .par_iter_mut()
+                .for_each(|pixel| *pixel = self.negative_density(pixel.map(log_exposure)));
+        }
+
+        // Stage 3: film grain & dye clouds.
+        if let Some(grain) = &self.grain {
+            let origin = SpatialOrigin {
+                x: grid_origin.x + rx * grid_origin.coord_step,
+                y: grid_origin.y + ry * grid_origin.coord_step,
+                coord_step: grid_origin.coord_step,
+            };
+            grain.apply(
+                &mut pixels,
+                rw as usize,
+                rh as usize,
+                pixel_size_um,
+                origin,
+                self.effect_seed(),
+            );
+        }
+
+        // Final crop to the requested interior rectangle.
+        shrink(pixels, &mut rx, &mut ry, &mut rw, &mut rh, 0)
+    }
+
     pub(crate) fn develop_negative(&self, linear_srgb: Channels) -> Channels {
         self.negative_density(self.film_log_exposure(linear_srgb))
     }
 
     pub(crate) fn print_negative(&self, film_density: Channels) -> Channels {
-        encode_scan(self.linear_output(film_density))
+        self.print_negative_with_glare(film_density, None)
     }
 
-    fn linear_output(&self, film_density: Channels) -> Channels {
-        self.scan_gamut.compress(self.scan_negative(film_density))
+    pub(crate) fn print_glare_field(
+        &self,
+        grid_origin: SpatialOrigin,
+        grid_size: [u32; 2],
+        x: Range<u32>,
+        y: Range<u32>,
+    ) -> Option<GlareField> {
+        self.has_active_print_glare()
+            .then(|| GlareField::new(self.spatial, self.effect_seed, grid_origin, grid_size, x, y))
     }
 
-    fn scan_negative(&self, film_density: Channels) -> Channels {
+    pub(crate) fn print_negative_with_glare(
+        &self,
+        film_density: Channels,
+        glare_amount: Option<f64>,
+    ) -> Channels {
+        encode_scan(self.linear_output(film_density, glare_amount))
+    }
+
+    fn linear_output(&self, film_density: Channels, glare_amount: Option<f64>) -> Channels {
+        self.scan_gamut
+            .compress(self.scan_negative(film_density, glare_amount))
+    }
+
+    fn scan_negative(&self, film_density: Channels, glare_amount: Option<f64>) -> Channels {
         match &self.output {
             OutputStage::Print { printer, scanner } => {
                 let print_log = printer.print_log_exposure(film_density);
-                scan(
-                    scanner,
-                    &printer.paper.scan_to_srgb,
-                    printer.paper_density(print_log),
-                )
+                let mut xyz = scan_xyz(scanner, printer.paper_density(print_log));
+                if let Some(amount) = glare_amount {
+                    xyz = printer.paper.add_glare(xyz, amount);
+                }
+                matrix_vector(&printer.paper.scan_to_srgb, xyz)
             }
             OutputStage::DirectScan {
                 scan_to_srgb,
                 scanner,
-            } => scan(scanner, scan_to_srgb, film_density),
+            } => matrix_vector(scan_to_srgb, scan_xyz(scanner, film_density)),
         }
     }
 
@@ -738,14 +953,78 @@ impl Engine {
     }
 
     fn negative_density(&self, film_log: Channels) -> Channels {
+        let silver = self.silver_density(film_log);
+        let corrected = array::from_fn(|c| film_log[c] - inhibitor(&self.film.couplers, silver, c));
+        interpolate(&self.film_curve_before_couplers, corrected)
+    }
+
+    fn silver_density(&self, film_log: Channels) -> Channels {
         let nominal = interpolate(&self.film_curve, film_log);
-        let silver = if self.film.positive {
+        if self.film.positive {
             array::from_fn(|c| self.film_maxima[c] - nominal[c])
         } else {
             nominal
-        };
-        let corrected = array::from_fn(|c| film_log[c] - inhibitor(&self.film.couplers, silver, c));
-        interpolate(&self.film_curve_before_couplers, corrected)
+        }
+    }
+
+    fn diffuse_negative_density(
+        &self,
+        log_raw: &mut [Channels],
+        width: usize,
+        height: usize,
+        pixel_um: f64,
+    ) {
+        let silver: Vec<_> = log_raw
+            .par_iter()
+            .map(|&pixel| self.silver_density(pixel))
+            .collect();
+        let mut correction = Vec::with_capacity(log_raw.len());
+        let scale = self.spatial.dir_diffusion_scale / pixel_um;
+        for c in 0..3 {
+            correction.clear();
+            correction.extend(
+                silver
+                    .iter()
+                    .map(|&pixel| inhibitor(&self.film.couplers, pixel, c)),
+            );
+            let diffused = spatial::diffuse_dir_correction(&mut correction, width, height, scale);
+            log_raw
+                .par_iter_mut()
+                .zip(diffused.par_iter())
+                .for_each(|(pixel, &value)| {
+                    pixel[c] = interpolate_at(
+                        &self.film_curve_before_couplers,
+                        pixel[c] - value,
+                        0,
+                        c + 1,
+                    );
+                });
+        }
+    }
+}
+
+fn crop_channels(
+    pixels: Vec<Channels>,
+    width: usize,
+    offset_x: usize,
+    offset_y: usize,
+    new_width: usize,
+    new_height: usize,
+) -> Vec<Channels> {
+    if offset_x == 0 && offset_y == 0 && new_width == width && new_height * width == pixels.len() {
+        return pixels;
+    }
+    let mut cropped = Vec::with_capacity(new_width * new_height);
+    for row in offset_y..offset_y + new_height {
+        let start = row * width + offset_x;
+        cropped.extend_from_slice(&pixels[start..start + new_width]);
+    }
+    cropped
+}
+
+impl PaperCalibration {
+    fn add_glare(&self, xyz: Channels, amount: f64) -> Channels {
+        array::from_fn(|c| xyz[c] + amount * self.illuminant_xyz[c])
     }
 }
 
@@ -829,9 +1108,8 @@ fn build_scanner(bands: &[([f64; 4], Channels)]) -> Vec<SpectralBand> {
         .collect()
 }
 
-fn scan(scanner: &[SpectralBand], scan_to_srgb: &Matrix, density: Channels) -> Channels {
-    let xyz = integrate(scanner, density).map(|value| value.max(0.0) + EXPOSURE_FLOOR);
-    matrix_vector(scan_to_srgb, xyz)
+fn scan_xyz(scanner: &[SpectralBand], density: Channels) -> Channels {
+    integrate(scanner, density).map(|value| value.max(0.0) + EXPOSURE_FLOOR)
 }
 
 impl FilmCalibration {

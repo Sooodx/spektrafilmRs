@@ -1,4 +1,4 @@
-use crate::engine::{FilmInfo, MaterialUse, SpatialSettings};
+use crate::engine::{FilmInfo, MaterialUse, OutputPath, SpatialSettings};
 
 const FILM_FORMAT_TOLERANCE_MM: f64 = 1e-3;
 
@@ -60,34 +60,52 @@ pub(super) fn film_halation_prior_note(film: &FilmInfo) -> String {
     format!("{base} · {}", film.antihalation.label())
 }
 
-pub(super) fn spatial_status_summary(spatial: SpatialSettings) -> &'static str {
+pub(super) fn spatial_status_summary(spatial: SpatialSettings, output_path: OutputPath) -> String {
     if spatial.bypass {
-        return "已旁路（保留参数）";
+        return "已旁路（保留参数）".into();
     }
-    match (
-        spatial.has_active_halation(),
-        spatial.has_active_scatter(),
-        spatial.has_active_grain(),
-    ) {
-        (true, true, true) => "晕光 · 乳剂散射 · 颗粒",
-        (true, true, false) => "晕光 · 乳剂散射",
-        (true, false, true) => "晕光 · 颗粒",
-        (false, true, true) => "乳剂散射 · 颗粒",
-        (true, false, false) => "晕光",
-        (false, true, false) => "乳剂散射",
-        (false, false, true) => "颗粒",
-        (false, false, false) => "已关闭",
+    let mut active = Vec::with_capacity(5);
+    if spatial.has_active_halation() {
+        active.push("晕光");
+    }
+    if spatial.has_active_scatter() {
+        active.push("乳剂散射");
+    }
+    if spatial.has_active_dir_diffusion() {
+        active.push("偶合剂扩散");
+    }
+    if spatial.has_active_grain() {
+        active.push("颗粒");
+    }
+    if spatial.has_active_print_glare(output_path) {
+        active.push("相纸眩光");
+    }
+    if active.is_empty() {
+        "已关闭".into()
+    } else {
+        active.join(" · ")
     }
 }
 
+pub(super) fn show_effect_seed_row(spatial: SpatialSettings, output_path: OutputPath) -> bool {
+    spatial.grain_enabled || (output_path == OutputPath::Print && spatial.print_glare_enabled)
+}
+
 pub(in crate::ui) fn spatial_controls_disabled_transition(
-    old: SpatialSettings,
-    next: SpatialSettings,
+    old_spatial: SpatialSettings,
+    next_spatial: SpatialSettings,
+    old_path: OutputPath,
+    next_path: OutputPath,
 ) -> bool {
-    (!old.bypass && next.bypass)
-        || (!old.bypass && old.halation_enabled && !next.halation_enabled)
-        || (!old.bypass && old.scatter_enabled && !next.scatter_enabled)
-        || (!old.bypass && old.grain_enabled && !next.grain_enabled)
+    (!old_spatial.bypass && next_spatial.bypass)
+        || (!old_spatial.bypass
+            && ((old_spatial.halation_enabled && !next_spatial.halation_enabled)
+                || (old_spatial.scatter_enabled && !next_spatial.scatter_enabled)
+                || (old_spatial.dir_diffusion_enabled && !next_spatial.dir_diffusion_enabled)
+                || (old_spatial.grain_enabled && !next_spatial.grain_enabled)
+                || (old_path == OutputPath::Print
+                    && old_spatial.print_glare_enabled
+                    && (!next_spatial.print_glare_enabled || next_path == OutputPath::DirectScan))))
 }
 
 pub(in crate::ui) fn next_effect_seed(current: u64) -> u64 {
@@ -191,64 +209,105 @@ mod tests {
     #[test]
     fn spatial_status_summary_reflects_active_and_bypassed_states() {
         let off = SpatialSettings::default();
-        assert_eq!(spatial_status_summary(off), "已关闭");
+        assert_eq!(spatial_status_summary(off, OutputPath::Print), "已关闭");
+        assert_eq!(
+            spatial_status_summary(off, OutputPath::DirectScan),
+            "已关闭"
+        );
 
-        let halation_only = SpatialSettings {
-            halation_enabled: true,
-            ..off
-        };
-        assert_eq!(spatial_status_summary(halation_only), "晕光");
-
-        let scatter_only = SpatialSettings {
-            scatter_enabled: true,
-            ..off
-        };
-        assert_eq!(spatial_status_summary(scatter_only), "乳剂散射");
-
-        let grain_only = SpatialSettings {
-            grain_enabled: true,
-            ..off
-        };
-        assert_eq!(spatial_status_summary(grain_only), "颗粒");
-
-        let halation_and_scatter = SpatialSettings {
-            halation_enabled: true,
-            scatter_enabled: true,
+        let print_glare_only = SpatialSettings {
+            print_glare_enabled: true,
             ..off
         };
         assert_eq!(
-            spatial_status_summary(halation_and_scatter),
-            "晕光 · 乳剂散射"
+            spatial_status_summary(print_glare_only, OutputPath::Print),
+            "相纸眩光"
+        );
+        assert_eq!(
+            spatial_status_summary(print_glare_only, OutputPath::DirectScan),
+            "已关闭"
         );
 
-        let halation_and_grain = SpatialSettings {
-            halation_enabled: true,
-            grain_enabled: true,
+        let dir_only = SpatialSettings {
+            dir_diffusion_enabled: true,
             ..off
         };
-        assert_eq!(spatial_status_summary(halation_and_grain), "晕光 · 颗粒");
+        assert_eq!(
+            spatial_status_summary(dir_only, OutputPath::Print),
+            "偶合剂扩散"
+        );
+        assert_eq!(
+            spatial_status_summary(dir_only, OutputPath::DirectScan),
+            "偶合剂扩散"
+        );
 
-        let scatter_and_grain = SpatialSettings {
-            scatter_enabled: true,
-            grain_enabled: true,
-            ..off
-        };
-        assert_eq!(spatial_status_summary(scatter_and_grain), "乳剂散射 · 颗粒");
+        for mask in 0u8..32 {
+            let halation = mask & 1 != 0;
+            let scatter = mask & 2 != 0;
+            let dir_diffusion = mask & 4 != 0;
+            let grain = mask & 8 != 0;
+            let print_glare = mask & 16 != 0;
+            let spatial = SpatialSettings {
+                halation_enabled: halation,
+                scatter_enabled: scatter,
+                dir_diffusion_enabled: dir_diffusion,
+                grain_enabled: grain,
+                print_glare_enabled: print_glare,
+                ..off
+            };
+            for output_path in [OutputPath::Print, OutputPath::DirectScan] {
+                let mut expected = Vec::new();
+                if halation {
+                    expected.push("晕光");
+                }
+                if scatter {
+                    expected.push("乳剂散射");
+                }
+                if dir_diffusion {
+                    expected.push("偶合剂扩散");
+                }
+                if grain {
+                    expected.push("颗粒");
+                }
+                if print_glare && output_path == OutputPath::Print {
+                    expected.push("相纸眩光");
+                }
+                let expected = if expected.is_empty() {
+                    "已关闭".to_string()
+                } else {
+                    expected.join(" · ")
+                };
+                assert_eq!(spatial_status_summary(spatial, output_path), expected);
+            }
+        }
 
-        let all_three = SpatialSettings {
+        let all_five = SpatialSettings {
             halation_enabled: true,
             scatter_enabled: true,
+            dir_diffusion_enabled: true,
             grain_enabled: true,
+            print_glare_enabled: true,
             ..off
         };
-        assert_eq!(spatial_status_summary(all_three), "晕光 · 乳剂散射 · 颗粒");
+        assert_eq!(
+            spatial_status_summary(all_five, OutputPath::Print),
+            "晕光 · 乳剂散射 · 偶合剂扩散 · 颗粒 · 相纸眩光"
+        );
+        assert_eq!(
+            spatial_status_summary(all_five, OutputPath::DirectScan),
+            "晕光 · 乳剂散射 · 偶合剂扩散 · 颗粒"
+        );
 
         let bypassed_with_active = SpatialSettings {
             bypass: true,
-            ..all_three
+            ..all_five
         };
         assert_eq!(
-            spatial_status_summary(bypassed_with_active),
+            spatial_status_summary(bypassed_with_active, OutputPath::Print),
+            "已旁路（保留参数）"
+        );
+        assert_eq!(
+            spatial_status_summary(bypassed_with_active, OutputPath::DirectScan),
             "已旁路（保留参数）"
         );
 
@@ -257,15 +316,72 @@ mod tests {
             halation_amount: 0.0,
             scatter_enabled: true,
             scatter_amount: 0.0,
+            print_glare_enabled: true,
+            print_glare_percent: 0.0,
             ..off
         };
-        assert_eq!(spatial_status_summary(zero_amount), "已关闭");
+        assert_eq!(
+            spatial_status_summary(zero_amount, OutputPath::Print),
+            "已关闭"
+        );
+        assert_eq!(
+            spatial_status_summary(zero_amount, OutputPath::DirectScan),
+            "已关闭"
+        );
 
         let zero_amount_with_grain = SpatialSettings {
             grain_enabled: true,
             ..zero_amount
         };
-        assert_eq!(spatial_status_summary(zero_amount_with_grain), "颗粒");
+        assert_eq!(
+            spatial_status_summary(zero_amount_with_grain, OutputPath::Print),
+            "颗粒"
+        );
+    }
+
+    #[test]
+    fn show_effect_seed_row_depends_on_grain_and_print_glare_output_path() {
+        let base = SpatialSettings::default();
+        let grain_only = SpatialSettings {
+            grain_enabled: true,
+            ..base
+        };
+        let glare_only = SpatialSettings {
+            print_glare_enabled: true,
+            ..base
+        };
+        let both = SpatialSettings {
+            grain_enabled: true,
+            print_glare_enabled: true,
+            ..base
+        };
+
+        assert!(!show_effect_seed_row(base, OutputPath::Print));
+        assert!(!show_effect_seed_row(base, OutputPath::DirectScan));
+
+        assert!(show_effect_seed_row(grain_only, OutputPath::Print));
+        assert!(show_effect_seed_row(grain_only, OutputPath::DirectScan));
+
+        assert!(show_effect_seed_row(glare_only, OutputPath::Print));
+        assert!(!show_effect_seed_row(glare_only, OutputPath::DirectScan));
+
+        assert!(show_effect_seed_row(both, OutputPath::Print));
+        assert!(show_effect_seed_row(both, OutputPath::DirectScan));
+
+        assert!(show_effect_seed_row(
+            SpatialSettings {
+                bypass: true,
+                ..glare_only
+            },
+            OutputPath::Print
+        ));
+        assert!(!show_effect_seed_row(
+            SpatialSettings {
+                bypass: true,
+                ..glare_only
+            },
+            OutputPath::DirectScan
+        ));
     }
 
     #[test]
@@ -279,8 +395,16 @@ mod tests {
             scatter_enabled: true,
             ..base
         };
+        let dir_diffusion = SpatialSettings {
+            dir_diffusion_enabled: true,
+            ..base
+        };
         let grain = SpatialSettings {
             grain_enabled: true,
+            ..base
+        };
+        let print_glare = SpatialSettings {
+            print_glare_enabled: true,
             ..base
         };
         let bypassed = SpatialSettings {
@@ -291,30 +415,149 @@ mod tests {
             bypass: true,
             ..grain
         };
+        let bypassed_glare = SpatialSettings {
+            bypass: true,
+            ..print_glare
+        };
 
-        assert!(!spatial_controls_disabled_transition(base, halation));
-        assert!(!spatial_controls_disabled_transition(base, grain));
-        assert!(!spatial_controls_disabled_transition(bypassed, halation));
-        assert!(!spatial_controls_disabled_transition(bypassed_grain, grain));
-        assert!(spatial_controls_disabled_transition(base, bypassed));
-        assert!(spatial_controls_disabled_transition(halation, bypassed));
-        assert!(spatial_controls_disabled_transition(grain, bypassed_grain));
-        assert!(spatial_controls_disabled_transition(halation, base));
-        assert!(spatial_controls_disabled_transition(scatter, base));
-        assert!(spatial_controls_disabled_transition(grain, base));
+        assert!(!spatial_controls_disabled_transition(
+            base,
+            halation,
+            OutputPath::Print,
+            OutputPath::Print
+        ));
+        assert!(!spatial_controls_disabled_transition(
+            base,
+            dir_diffusion,
+            OutputPath::Print,
+            OutputPath::Print
+        ));
+        assert!(!spatial_controls_disabled_transition(
+            base,
+            grain,
+            OutputPath::Print,
+            OutputPath::Print
+        ));
+        assert!(!spatial_controls_disabled_transition(
+            base,
+            print_glare,
+            OutputPath::Print,
+            OutputPath::Print
+        ));
+        assert!(!spatial_controls_disabled_transition(
+            bypassed,
+            halation,
+            OutputPath::Print,
+            OutputPath::Print
+        ));
+        assert!(!spatial_controls_disabled_transition(
+            bypassed_grain,
+            grain,
+            OutputPath::Print,
+            OutputPath::Print
+        ));
+
+        assert!(spatial_controls_disabled_transition(
+            base,
+            bypassed,
+            OutputPath::Print,
+            OutputPath::Print
+        ));
+        assert!(spatial_controls_disabled_transition(
+            halation,
+            bypassed,
+            OutputPath::Print,
+            OutputPath::Print
+        ));
+        assert!(spatial_controls_disabled_transition(
+            grain,
+            bypassed_grain,
+            OutputPath::Print,
+            OutputPath::Print
+        ));
+        assert!(spatial_controls_disabled_transition(
+            halation,
+            base,
+            OutputPath::Print,
+            OutputPath::Print
+        ));
+        assert!(spatial_controls_disabled_transition(
+            scatter,
+            base,
+            OutputPath::Print,
+            OutputPath::Print
+        ));
+        assert!(spatial_controls_disabled_transition(
+            dir_diffusion,
+            base,
+            OutputPath::Print,
+            OutputPath::Print
+        ));
+        assert!(spatial_controls_disabled_transition(
+            dir_diffusion,
+            base,
+            OutputPath::DirectScan,
+            OutputPath::DirectScan
+        ));
+        assert!(spatial_controls_disabled_transition(
+            grain,
+            base,
+            OutputPath::Print,
+            OutputPath::Print
+        ));
+        assert!(spatial_controls_disabled_transition(
+            print_glare,
+            base,
+            OutputPath::Print,
+            OutputPath::Print
+        ));
+        assert!(spatial_controls_disabled_transition(
+            print_glare,
+            print_glare,
+            OutputPath::Print,
+            OutputPath::DirectScan
+        ));
+        assert!(!spatial_controls_disabled_transition(
+            base,
+            base,
+            OutputPath::Print,
+            OutputPath::DirectScan
+        ));
+        assert!(!spatial_controls_disabled_transition(
+            print_glare,
+            base,
+            OutputPath::DirectScan,
+            OutputPath::DirectScan
+        ));
+        assert!(!spatial_controls_disabled_transition(
+            print_glare,
+            print_glare,
+            OutputPath::DirectScan,
+            OutputPath::Print
+        ));
+        assert!(!spatial_controls_disabled_transition(
+            bypassed_glare,
+            bypassed_glare,
+            OutputPath::Print,
+            OutputPath::DirectScan
+        ));
         assert!(!spatial_controls_disabled_transition(
             bypassed,
             SpatialSettings {
                 bypass: true,
                 ..base
-            }
+            },
+            OutputPath::Print,
+            OutputPath::Print
         ));
         assert!(!spatial_controls_disabled_transition(
             bypassed_grain,
             SpatialSettings {
                 bypass: true,
                 ..base
-            }
+            },
+            OutputPath::Print,
+            OutputPath::Print
         ));
     }
 

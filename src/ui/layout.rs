@@ -26,7 +26,7 @@ use materials::{film_indices, paper_indices};
 use slider::Adjustment;
 use spatial::{
     FilmFormatPreset, custom_film_format_label, film_halation_prior_note, format_effect_seed,
-    spatial_status_summary,
+    show_effect_seed_row, spatial_status_summary,
 };
 
 const FILM_LIST_SCROLL_THRESHOLD: usize = 6;
@@ -945,6 +945,8 @@ impl Darkroom {
         cx: &mut Context<Self>,
     ) -> Div {
         let spatial = self.settings.spatial;
+        let output_path = self.settings.output_path;
+        let printing = output_path == OutputPath::Print;
         let enabled = !spatial.bypass;
         let selected_format = FilmFormatPreset::from_mm(spatial.film_format_mm);
         let custom_format = custom_film_format_label(spatial.film_format_mm);
@@ -1023,12 +1025,17 @@ impl Darkroom {
                 .child(self.adjustment(Adjustment::ScatterScale, enabled, scroll, window, cx));
         }
 
-        let grain_hint = if !spatial.grain_enabled {
-            "颗粒与染料云"
-        } else if spatial.grain_sublayers {
-            "3 亚层 · 染料云"
-        } else {
-            "单层颗粒"
+        let develop_hint = match (
+            spatial.dir_diffusion_enabled,
+            spatial.grain_enabled,
+            spatial.grain_sublayers,
+        ) {
+            (true, true, true) => "DIR 扩散 · 3 亚层",
+            (true, true, false) => "DIR 扩散 · 单层颗粒",
+            (true, false, _) => "DIR 偶合剂扩散",
+            (false, true, true) => "3 亚层 · 染料云",
+            (false, true, false) => "单层颗粒",
+            (false, false, _) => "显影效应与颗粒",
         };
         let mut develop_stage = div()
             .mt_2()
@@ -1059,16 +1066,32 @@ impl Darkroom {
                             .truncate()
                             .text_right()
                             .text_color(rgb(MUTED))
-                            .child(grain_hint),
+                            .child(develop_hint),
                     ),
             )
             .child(toggle_row(
-                "spatial-grain-toggle",
-                "胶片颗粒",
-                spatial.grain_enabled,
+                "spatial-dir-diffusion-toggle",
+                "偶合剂空间扩散",
+                spatial.dir_diffusion_enabled,
                 enabled,
-                cx.listener(|this, _, window, cx| this.toggle_grain(window, cx)),
+                cx.listener(|this, _, window, cx| this.toggle_dir_diffusion(window, cx)),
             ));
+        if spatial.dir_diffusion_enabled {
+            develop_stage = develop_stage.child(self.adjustment(
+                Adjustment::DirDiffusionScale,
+                enabled,
+                scroll,
+                window,
+                cx,
+            ));
+        }
+        develop_stage = develop_stage.child(toggle_row(
+            "spatial-grain-toggle",
+            "胶片颗粒",
+            spatial.grain_enabled,
+            enabled,
+            cx.listener(|this, _, window, cx| this.toggle_grain(window, cx)),
+        ));
         if spatial.grain_enabled {
             develop_stage = develop_stage
                 .child(toggle_row(
@@ -1079,48 +1102,117 @@ impl Darkroom {
                     cx.listener(|this, _, window, cx| this.toggle_grain_sublayers(window, cx)),
                 ))
                 .child(self.adjustment(Adjustment::GrainSize, enabled, scroll, window, cx))
-                .child(self.adjustment(Adjustment::GrainBlur, enabled, scroll, window, cx))
+                .child(self.adjustment(Adjustment::GrainBlur, enabled, scroll, window, cx));
+        }
+
+        let print_enabled = enabled && printing;
+        let mut print_stage = div()
+            .mt_2()
+            .pt_2()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_xs()
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(if print_enabled { TEXT } else { MUTED }))
+                            .child("印相"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_right()
+                            .text_color(rgb(MUTED))
+                            .child(if !printing {
+                                "直扫模式已停用"
+                            } else {
+                                "表面微反射"
+                            }),
+                    ),
+            )
+            .when(!printing, |stage| {
+                stage.child(inspector_note("直扫模式已停用 · 切回印相后恢复"))
+            })
+            .child(toggle_row(
+                "spatial-print-glare-toggle",
+                "相纸眩光",
+                spatial.print_glare_enabled,
+                print_enabled,
+                cx.listener(|this, _, window, cx| this.toggle_print_glare(window, cx)),
+            ));
+        if spatial.print_glare_enabled {
+            print_stage = print_stage
+                .child(self.adjustment(
+                    Adjustment::PrintGlarePercent,
+                    print_enabled,
+                    scroll,
+                    window,
+                    cx,
+                ))
+                .child(self.adjustment(
+                    Adjustment::PrintGlareRoughness,
+                    print_enabled,
+                    scroll,
+                    window,
+                    cx,
+                ));
+        }
+
+        let seed_row = show_effect_seed_row(spatial, output_path).then(|| {
+            div()
+                .mt_2()
+                .pt_2()
+                .border_t_1()
+                .border_color(rgb(LINE))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
                 .child(
                     div()
-                        .mt_1()
+                        .flex_none()
+                        .text_color(rgb(if enabled { SECONDARY } else { MUTED }))
+                        .child("随机种子"),
+                )
+                .child(
+                    div()
                         .flex()
                         .items_center()
-                        .justify_between()
                         .gap_2()
+                        .min_w_0()
                         .child(
                             div()
-                                .flex_none()
-                                .text_color(rgb(if enabled { SECONDARY } else { MUTED }))
-                                .child("随机种子"),
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(format_effect_seed(self.effect_seed)),
                         )
                         .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(rgb(MUTED))
-                                        .child(format_effect_seed(self.effect_seed)),
-                                )
-                                .child(
-                                    button(
-                                        "spatial-randomize-seed",
-                                        "换一组",
-                                        ButtonStyle::Normal,
-                                        enabled,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.randomize_effect_seed(window, cx);
-                                        }),
-                                    )
-                                    .px_2(),
-                                ),
+                            button(
+                                "spatial-randomize-seed",
+                                "换一组",
+                                ButtonStyle::Normal,
+                                enabled,
+                                cx.listener(|this, _, window, cx| {
+                                    this.randomize_effect_seed(window, cx);
+                                }),
+                            )
+                            .px_2(),
                         ),
-                );
-        }
+                )
+        });
 
         group("质感与空间效果")
             .child(
@@ -1136,7 +1228,10 @@ impl Darkroom {
                             .truncate()
                             .text_xs()
                             .text_color(rgb(if enabled { TEXT } else { MUTED }))
-                            .child(format!("当前 · {}", spatial_status_summary(spatial))),
+                            .child(format!(
+                                "当前 · {}",
+                                spatial_status_summary(spatial, output_path)
+                            )),
                     )
                     .child(button(
                         "spatial-bypass",
@@ -1175,6 +1270,8 @@ impl Darkroom {
             .child(div().flex().gap_1().children(format_buttons))
             .child(capture_stage)
             .child(develop_stage)
+            .child(print_stage)
+            .children(seed_row)
     }
 
     fn print_exposure_compensation(&self, enabled: bool, cx: &Context<Self>) -> Div {

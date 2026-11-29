@@ -1,6 +1,12 @@
-//! Filming-stage scatter and halation, following Python spektrafilm 3bb2c2d.
+//! Spatial filters and effects, following Python spektrafilm 3bb2c2d.
 
-use super::{Channels, FilmCalibration, SpatialSettings};
+use rayon::prelude::*;
+use std::ops::Range;
+
+use super::{
+    Channels, FilmCalibration, SpatialOrigin, SpatialSettings,
+    rng::{GLARE_STREAM, Rng},
+};
 
 const FIR_SIGMA_LIMIT: f64 = 3.0;
 const EXPONENTIAL_FIT: [(f64, f64); 3] = [(0.1633, 0.5360), (0.6496, 1.5236), (0.1870, 2.7684)];
@@ -8,19 +14,27 @@ const SCATTER_CORE_UM: Channels = [2.2, 2.0, 1.6];
 const SCATTER_TAIL_UM: Channels = [9.3, 9.7, 9.1];
 const SCATTER_TAIL_WEIGHT: Channels = [0.78, 0.65, 0.67];
 const BOUNCE_WEIGHTS: Channels = [4.0 / 7.0, 2.0 / 7.0, 1.0 / 7.0];
+const DIR_DIFFUSION_SIZE_UM: f64 = 20.0;
+const DIR_DIFFUSION_TAIL_UM: f64 = 200.0;
+const DIR_DIFFUSION_TAIL_WEIGHT: f64 = 0.06;
+const GLARE_BLUR_PX: f64 = 0.5;
 
 fn fir_radius(sigma: f64) -> usize {
     (3.0 * sigma + 0.5).floor() as usize
 }
 
 pub(super) fn filter_padding(sigma: f64) -> u32 {
+    filter_padding_weighted(sigma, 1.0)
+}
+
+fn filter_padding_weighted(sigma: f64, weight: f64) -> u32 {
     if sigma < FIR_SIGMA_LIMIT {
         fir_radius(sigma) as u32
     } else {
-        // The recursive filter's boundary transient decays more slowly than a
-        // Gaussian tail; 12*sigma keeps IIR error well below 16-bit precision
-        // (< 1e-6) even across an HDR edge while keeping 1:1 tiles fast.
-        (12.0 * sigma).ceil() as u32
+        // The recursive boundary transient decays approximately exponentially.
+        // Low-weight components can reach the same error budget in fewer pixels.
+        let k = ((weight.max(1e-6) / 1e-6).ln() / 1.14).clamp(6.0, 12.0);
+        (k * sigma).ceil() as u32
     }
 }
 
@@ -44,6 +58,110 @@ pub(super) fn padding_px(settings: SpatialSettings, film: &FilmCalibration, pixe
         padding = padding.max(channel_padding);
     }
     padding
+}
+
+pub(super) fn dir_diffusion_padding_px(settings: SpatialSettings, pixel_um: f64) -> u32 {
+    if !settings.has_active_dir_diffusion() {
+        return 0;
+    }
+    let scale = settings.dir_diffusion_scale / pixel_um;
+    let core = filter_padding_weighted(
+        DIR_DIFFUSION_SIZE_UM * scale,
+        1.0 - DIR_DIFFUSION_TAIL_WEIGHT,
+    );
+    let tail = DIR_DIFFUSION_TAIL_UM * scale;
+    EXPONENTIAL_FIT
+        .into_iter()
+        .map(|(weight, ratio)| {
+            filter_padding_weighted(tail * ratio, DIR_DIFFUSION_TAIL_WEIGHT * weight)
+        })
+        .fold(core, u32::max)
+}
+
+pub(super) fn diffuse_dir_correction(
+    correction: &mut [f64],
+    width: usize,
+    height: usize,
+    scale: f64,
+) -> Vec<f64> {
+    // Filter deviations around a constant so recursive round-off cannot
+    // accumulate on the constant part of the inhibitor in flat patches.
+    let baseline = correction[0];
+    for value in correction.iter_mut() {
+        *value -= baseline;
+    }
+    let mut core =
+        gaussian_filter_2d_channel(correction, width, height, DIR_DIFFUSION_SIZE_UM * scale);
+    let tail =
+        exponential_filter_2d_channel(correction, width, height, DIR_DIFFUSION_TAIL_UM * scale);
+    let tail_baseline = baseline
+        * EXPONENTIAL_FIT
+            .iter()
+            .map(|(weight, _)| weight)
+            .sum::<f64>();
+    for (core, tail) in core.iter_mut().zip(tail) {
+        *core = (1.0 - DIR_DIFFUSION_TAIL_WEIGHT) * (*core + baseline)
+            + DIR_DIFFUSION_TAIL_WEIGHT * (tail + tail_baseline);
+    }
+    core
+}
+
+pub(crate) struct GlareField {
+    x: u32,
+    y: u32,
+    width: usize,
+    amounts: Vec<f64>,
+}
+
+impl GlareField {
+    pub(super) fn new(
+        settings: SpatialSettings,
+        seed: u64,
+        origin: SpatialOrigin,
+        [grid_width, grid_height]: [u32; 2],
+        x: Range<u32>,
+        y: Range<u32>,
+    ) -> Self {
+        let pad = filter_padding(GLARE_BLUR_PX);
+        let left = x.start.saturating_sub(pad);
+        let top = y.start.saturating_sub(pad);
+        let right = x.end.saturating_add(pad).min(grid_width);
+        let bottom = y.end.saturating_add(pad).min(grid_height);
+        let padded_width = (right - left) as usize;
+        let padded_height = (bottom - top) as usize;
+        let mean = settings.print_glare_percent;
+        let std = settings.print_glare_roughness * mean;
+        let mut samples = Vec::with_capacity(padded_width * padded_height);
+        for sy in top..bottom {
+            let sample_y = origin.y + sy * origin.coord_step;
+            for sx in left..right {
+                let sample_x = origin.x + sx * origin.coord_step;
+                samples.push(
+                    Rng::new(seed, sample_x, sample_y, 0, 0, GLARE_STREAM)
+                        .sample_lognormal_from_mean_std(mean, std),
+                );
+            }
+        }
+        let filtered =
+            gaussian_filter_2d_channel(&samples, padded_width, padded_height, GLARE_BLUR_PX);
+        let width = x.len();
+        let amounts = (y.clone())
+            .flat_map(|row| {
+                let start = (row - top) as usize * padded_width + (x.start - left) as usize;
+                filtered[start..start + width].iter().map(|v| v / 100.0)
+            })
+            .collect();
+        Self {
+            x: x.start,
+            y: y.start,
+            width,
+            amounts,
+        }
+    }
+
+    pub(crate) fn amount(&self, x: u32, y: u32) -> f64 {
+        self.amounts[(y - self.y) as usize * self.width + (x - self.x) as usize]
+    }
 }
 
 pub(super) fn apply(
@@ -180,34 +298,40 @@ fn fir_filter(data: &[f64], width: usize, height: usize, sigma: f64) -> Vec<f64>
 
     // Finish both passes one row at a time. Adjacent vertical samples are
     // contiguous, and the intermediate row stays in cache for the second pass.
-    let mut vertical = vec![0.0; width];
     let mut output = vec![0.0; data.len()];
-    for (y, out) in output.chunks_exact_mut(width).enumerate() {
-        vertical.fill(0.0);
-        for (k, &weight) in kernel.iter().enumerate() {
-            let row = reflect(y as isize + k as isize - radius as isize, height);
-            for (sum, pixel) in vertical.iter_mut().zip(&data[row * width..][..width]) {
-                *sum += pixel * weight;
-            }
-        }
-        for (x, pixel) in out.iter_mut().enumerate() {
-            *pixel = if x >= radius && x + radius < width {
-                vertical[x - radius..]
-                    .iter()
-                    .zip(&kernel)
-                    .map(|(sample, weight)| sample * weight)
-                    .sum()
-            } else {
-                kernel
-                    .iter()
-                    .enumerate()
-                    .map(|(k, weight)| {
-                        vertical[reflect(x as isize + k as isize - radius as isize, width)] * weight
-                    })
-                    .sum()
-            };
-        }
-    }
+    output
+        .par_chunks_exact_mut(width)
+        .enumerate()
+        .for_each_init(
+            || vec![0.0; width],
+            |vertical, (y, out)| {
+                vertical.fill(0.0);
+                for (k, &weight) in kernel.iter().enumerate() {
+                    let row = reflect(y as isize + k as isize - radius as isize, height);
+                    for (sum, pixel) in vertical.iter_mut().zip(&data[row * width..][..width]) {
+                        *sum += pixel * weight;
+                    }
+                }
+                for (x, pixel) in out.iter_mut().enumerate() {
+                    *pixel = if x >= radius && x + radius < width {
+                        vertical[x - radius..]
+                            .iter()
+                            .zip(&kernel)
+                            .map(|(sample, weight)| sample * weight)
+                            .sum()
+                    } else {
+                        kernel
+                            .iter()
+                            .enumerate()
+                            .map(|(k, weight)| {
+                                vertical[reflect(x as isize + k as isize - radius as isize, width)]
+                                    * weight
+                            })
+                            .sum()
+                    };
+                }
+            },
+        );
     output
 }
 
@@ -243,7 +367,7 @@ impl Yvv {
 fn yvv_filter(data: &[f64], width: usize, sigma: f64) -> Vec<f64> {
     let coeffs = Yvv::new(sigma);
     let mut output = data.to_vec();
-    for row in output.chunks_exact_mut(width) {
+    output.par_chunks_exact_mut(width).for_each(|row| {
         let mut state = [row[0]; 3];
         for sample in row.iter_mut() {
             coeffs.step(sample, &mut state);
@@ -252,7 +376,7 @@ fn yvv_filter(data: &[f64], width: usize, sigma: f64) -> Vec<f64> {
         for sample in row.iter_mut().rev() {
             coeffs.step(sample, &mut state);
         }
-    }
+    });
 
     let mut states: Vec<_> = output[..width].iter().map(|&value| [value; 3]).collect();
     for row in output.chunks_exact_mut(width) {

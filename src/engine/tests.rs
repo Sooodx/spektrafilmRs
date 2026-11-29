@@ -2,8 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     Channels, Engine, FILM_CALIBRATIONS, FILM_INFOS, FilmKind, OutputPath, OutputStage,
-    PAPER_CALIBRATIONS, PAPER_INFOS, Printer, Settings, encode_scan, encode_srgb,
+    PAPER_CALIBRATIONS, PAPER_INFOS, Printer, Settings, SpatialOrigin, SpatialSettings,
+    encode_scan, encode_srgb,
     gamut::{ScanGamut, historical_baseline},
+    inhibitor, interpolate, log_exposure, matrix_vector, scan_xyz,
 };
 
 const REFERENCE: &str = include_str!("reference_pixels.csv");
@@ -19,6 +21,248 @@ const BASELINES: [&str; 5] = [
 ];
 const ABS_TOLERANCE: f64 = 1e-6;
 const REL_TOLERANCE: f64 = 1.5e-3;
+
+#[test]
+fn dir_diffusion_matches_python_hdr_edges() {
+    const WIDTH: usize = 151;
+    const HEIGHT: usize = 19;
+    let log_raw: Vec<_> = (0..HEIGHT)
+        .flat_map(|y| {
+            (0..WIDTH).map(move |x| {
+                let level = if x + y / 4 < 76 { 4.0 } else { 0.02 };
+                [1.0, 0.75, 0.5].map(|channel| log_exposure(level * channel))
+            })
+        })
+        .collect();
+    let mut active = None;
+    let mut densities = Vec::new();
+    let mut samples = 0;
+    let mut cases = 0;
+    let mut max_error = 0.0_f64;
+    for row in include_str!("reference_dir_diffusion.csv").lines().skip(1) {
+        let columns: Vec<_> = row.split(',').collect();
+        let [id, pixel_um, scale, x, y, c, m, y_density] = columns[..] else {
+            panic!("Invalid DIR reference row: {row}");
+        };
+        let case = (id, pixel_um, scale);
+        if active != Some(case) {
+            let engine = Engine::new(Settings {
+                film: FILM_INFOS.iter().position(|film| film.id == id).unwrap(),
+                spatial: SpatialSettings {
+                    dir_diffusion_enabled: true,
+                    dir_diffusion_scale: scale.parse().unwrap(),
+                    ..SpatialSettings::default()
+                },
+                ..Settings::default()
+            })
+            .unwrap();
+            densities.clone_from(&log_raw);
+            engine.diffuse_negative_density(
+                &mut densities,
+                WIDTH,
+                HEIGHT,
+                pixel_um.parse().unwrap(),
+            );
+            let edge = 76 - (HEIGHT / 2) / 4 + (HEIGHT / 2) * WIDTH;
+            let local = engine.negative_density(log_raw[edge]);
+            assert!(
+                densities[edge]
+                    .into_iter()
+                    .zip(local)
+                    .any(|(a, b)| (a - b).abs() > 1e-4)
+            );
+            active = Some(case);
+            cases += 1;
+        }
+        let index = y.parse::<usize>().unwrap() * WIDTH + x.parse::<usize>().unwrap();
+        for (a, b) in densities[index].into_iter().zip([c, m, y_density]) {
+            let error = (a - b.parse::<f64>().unwrap()).abs();
+            assert!(error <= 1e-10, "{row}: {error:.16e}");
+            max_error = max_error.max(error);
+            samples += 1;
+        }
+    }
+    assert_eq!((cases, samples), (6, 3150));
+    println!("DIR diffusion Python HDR-edge max error ({samples} components): {max_error:.16e}");
+}
+
+#[test]
+fn dir_diffusion_uniform_patches_match_the_python_kernel_gain() {
+    const SIDE: usize = 97;
+    // Python's rounded exponential fit sums to 0.9999. Verify uniform
+    // midtones against the resulting constant inhibitor, including borders.
+    const KERNEL_GAIN: f64 = 0.94 + 0.06 * (0.1633 + 0.6496 + 0.1870);
+    let mut max_error = 0.0_f64;
+    let mut max_shift = 0.0_f64;
+    let mut max_clamped_shift = 0.0_f64;
+    for film in [0, 4] {
+        let engine = Engine::new(Settings {
+            film,
+            ..Settings::default()
+        })
+        .unwrap();
+        for log in [[-12.0; 3], [-1.4, -1.1, -0.8], [-0.3, 0.0, 0.3], [12.0; 3]] {
+            let silver = engine.silver_density(log);
+            let local = engine.negative_density(log);
+            let expected = interpolate(
+                &engine.film_curve_before_couplers,
+                std::array::from_fn(|c| {
+                    log[c] - KERNEL_GAIN * inhibitor(&engine.film.couplers, silver, c)
+                }),
+            );
+            for pixel_um in [25.0, 4.25] {
+                let mut patch = vec![log; SIDE * SIDE];
+                engine.diffuse_negative_density(&mut patch, SIDE, SIDE, pixel_um);
+                for pixel in patch {
+                    for c in 0..3 {
+                        max_error = max_error.max((pixel[c] - expected[c]).abs());
+                        let shift = (pixel[c] - local[c]).abs();
+                        if log[0].abs() == 12.0 {
+                            max_clamped_shift = max_clamped_shift.max(shift);
+                        } else {
+                            max_shift = max_shift.max(shift);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(max_error <= 1e-12, "{max_error:.16e}");
+    assert!(max_clamped_shift <= 1e-12, "{max_clamped_shift:.16e}");
+    println!(
+        "DIR uniform density max error against kernel gain: {max_error:.16e}; diffusion on/off shift: clamped {max_clamped_shift:.16e}, midtones {max_shift:.16e}"
+    );
+}
+
+fn lag_one(data: &[Channels], channel: usize, side: usize, dx: usize, dy: usize) -> f64 {
+    let mut sums = [0.0; 5];
+    for y in 0..side - dy {
+        for x in 0..side - dx {
+            let a = data[y * side + x][channel];
+            let b = data[(y + dy) * side + x + dx][channel];
+            for (sum, value) in sums.iter_mut().zip([a, b, a * a, b * b, a * b]) {
+                *sum += value;
+            }
+        }
+    }
+    let n = ((side - dx) * (side - dy)) as f64;
+    let [a, b, aa, bb, ab] = sums;
+    (ab - a * b / n) / ((aa - a * a / n) * (bb - b * b / n)).sqrt()
+}
+
+pub(super) fn patch_stats(data: &[Channels], channel: usize, side: usize) -> [f64; 4] {
+    let n = data.len() as f64;
+    let mean = data.iter().map(|pixel| pixel[channel]).sum::<f64>() / n;
+    let variance = data
+        .iter()
+        .map(|pixel| (pixel[channel] - mean).powi(2))
+        .sum::<f64>()
+        / n;
+    [
+        mean,
+        variance.sqrt(),
+        lag_one(data, channel, side, 1, 0),
+        lag_one(data, channel, side, 0, 1),
+    ]
+}
+
+#[test]
+fn print_glare_matches_python_dark_patch_statistics() {
+    let mut active = None;
+    let mut patch = Vec::new();
+    let mut max_error = [0.0_f64; 4];
+    let mut samples = 0;
+    for row in include_str!("reference_glare_stats.csv").lines().skip(1) {
+        let columns: Vec<_> = row.split(',').collect();
+        let [
+            id,
+            percent,
+            roughness,
+            side,
+            channel,
+            mean,
+            std,
+            rho_x,
+            rho_y,
+        ] = columns[..]
+        else {
+            panic!("Invalid glare reference row: {row}");
+        };
+        let side: u32 = side.parse().unwrap();
+        if active != Some(id) {
+            let engine = Engine::new_with_seed(
+                Settings {
+                    paper: PAPER_INFOS.iter().position(|paper| paper.id == id).unwrap(),
+                    print_ev: 4.0,
+                    spatial: SpatialSettings {
+                        print_glare_enabled: true,
+                        print_glare_percent: percent.parse().unwrap(),
+                        print_glare_roughness: roughness.parse().unwrap(),
+                        ..SpatialSettings::default()
+                    },
+                    ..Settings::default()
+                },
+                0x1234_5678_9abc_def0,
+            )
+            .unwrap();
+            let OutputStage::Print { printer, scanner } = &engine.output else {
+                unreachable!()
+            };
+            let negative = engine.develop_negative([0.0; 3]);
+            let base = scan_xyz(
+                scanner,
+                printer.paper_density(printer.print_log_exposure(negative)),
+            );
+            assert!(base[1] < 0.02, "{base:?}");
+            let glare = engine
+                .print_glare_field(SpatialOrigin::default(), [side; 2], 0..side, 0..side)
+                .unwrap();
+            let amount = glare.amount(0, 0);
+            let expected = matrix_vector(
+                &printer.paper.scan_to_srgb,
+                printer.paper.add_glare(base, amount),
+            );
+            assert_eq!(engine.scan_negative(negative, Some(amount)), expected);
+            assert_ne!(
+                engine.print_negative_with_glare(negative, Some(amount)),
+                engine.print_negative(negative)
+            );
+            patch = (0..side)
+                .flat_map(|y| {
+                    let glare = &glare;
+                    (0..side).map(move |x| {
+                        let xyz = printer.paper.add_glare(base, glare.amount(x, y));
+                        std::array::from_fn(|c| xyz[c] - base[c])
+                    })
+                })
+                .collect();
+            active = Some(id);
+        }
+        let actual = patch_stats(&patch, channel.parse().unwrap(), side as usize);
+        let expected = [mean, std, rho_x, rho_y].map(|v| v.parse::<f64>().unwrap());
+        let tolerance = [0.015 * expected[1], 0.02 * expected[1], 0.008, 0.008];
+        for i in 0..4 {
+            let error = (actual[i] - expected[i]).abs();
+            assert!(
+                error <= tolerance[i],
+                "{row}, metric {i}: {} vs {} (error {error:.16e})",
+                actual[i],
+                expected[i]
+            );
+            max_error[i] = max_error[i].max(error);
+        }
+        let [mean, std, rho_x, rho_y] = actual;
+        println!(
+            "Glare Rust XYZ stats {id} channel {channel}: mean {mean:.16e}, std {std:.16e}, rho_x {rho_x:.16e}, rho_y {rho_y:.16e}"
+        );
+        samples += 1;
+    }
+    assert_eq!(samples, 6);
+    let [mean, std, rho_x, rho_y] = max_error;
+    println!(
+        "Glare XYZ maximum Python differences: mean {mean:.16e}, std {std:.16e}, rho_x {rho_x:.16e}, rho_y {rho_y:.16e}"
+    );
+}
 
 #[derive(Default)]
 struct Errors {
@@ -123,9 +367,11 @@ fn reference_stage(engine: &Engine, input: Channels, stage: &str) -> Channels {
     let negative = engine.negative_density(film_log);
     match stage {
         "negative" => negative,
-        "output" => engine.linear_output(negative),
-        "baseline_encoded" => encode_scan(historical_baseline(engine.scan_negative(negative))),
-        "baseline_linear" => historical_baseline(engine.scan_negative(negative)),
+        "output" => engine.linear_output(negative, None),
+        "baseline_encoded" => {
+            encode_scan(historical_baseline(engine.scan_negative(negative, None)))
+        }
+        "baseline_linear" => historical_baseline(engine.scan_negative(negative, None)),
         "print_log" => printer(engine).print_log_exposure(negative),
         "paper" => {
             let printer = printer(engine);

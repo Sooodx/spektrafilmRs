@@ -19,8 +19,11 @@ pub(super) enum Adjustment {
     HalationScale,
     ScatterAmount,
     ScatterScale,
+    DirDiffusionScale,
     GrainSize,
     GrainBlur,
+    PrintGlarePercent,
+    PrintGlareRoughness,
 }
 
 impl Adjustment {
@@ -36,8 +39,11 @@ impl Adjustment {
             Self::HalationScale => "晕光尺度",
             Self::ScatterAmount => "散射强度",
             Self::ScatterScale => "散射尺度",
+            Self::DirDiffusionScale => "扩散尺度",
             Self::GrainSize => "颗粒尺度",
             Self::GrainBlur => "颗粒柔化",
+            Self::PrintGlarePercent => "眩光强度",
+            Self::PrintGlareRoughness => "眩光粗糙度",
         }
     }
 
@@ -52,8 +58,11 @@ impl Adjustment {
             Self::HalationScale => &mut settings.spatial.halation_scale,
             Self::ScatterAmount => &mut settings.spatial.scatter_amount,
             Self::ScatterScale => &mut settings.spatial.scatter_scale,
+            Self::DirDiffusionScale => &mut settings.spatial.dir_diffusion_scale,
             Self::GrainSize => &mut settings.spatial.grain_size,
             Self::GrainBlur => &mut settings.spatial.grain_blur,
+            Self::PrintGlarePercent => &mut settings.spatial.print_glare_percent,
+            Self::PrintGlareRoughness => &mut settings.spatial.print_glare_roughness,
         })
     }
 
@@ -74,8 +83,11 @@ impl Adjustment {
             Self::HalationScale
             | Self::ScatterAmount
             | Self::ScatterScale
+            | Self::DirDiffusionScale
             | Self::GrainSize
-            | Self::GrainBlur => 0.05,
+            | Self::GrainBlur
+            | Self::PrintGlareRoughness => 0.05,
+            Self::PrintGlarePercent => 0.01,
             _ => 1.,
         }
     }
@@ -87,10 +99,10 @@ impl Adjustment {
             Self::Kelvin => (2500., 10000.),
             Self::Tint => (-100., 100.),
             Self::HalationAmount => (0.0, 5.0),
-            Self::HalationScale | Self::ScatterScale => (0.25, 3.0),
-            Self::ScatterAmount => (0.0, 1.0),
+            Self::HalationScale | Self::ScatterScale | Self::DirDiffusionScale => (0.25, 3.0),
+            Self::ScatterAmount | Self::PrintGlarePercent => (0.0, 1.0),
             Self::GrainSize => (0.25, 4.0),
-            Self::GrainBlur => (0.0, 2.0),
+            Self::GrainBlur | Self::PrintGlareRoughness => (0.0, 2.0),
         }
     }
 
@@ -101,8 +113,11 @@ impl Adjustment {
             | Self::HalationScale
             | Self::ScatterAmount
             | Self::ScatterScale
+            | Self::DirDiffusionScale
             | Self::GrainSize => 1.0,
             Self::GrainBlur => 0.65,
+            Self::PrintGlarePercent => 0.03,
+            Self::PrintGlareRoughness => 0.7,
             _ => 0.,
         }
     }
@@ -113,8 +128,11 @@ impl Adjustment {
             Self::HalationScale
             | Self::ScatterAmount
             | Self::ScatterScale
+            | Self::DirDiffusionScale
             | Self::GrainSize
-            | Self::GrainBlur => (value * 100.0).round() / 100.0,
+            | Self::GrainBlur
+            | Self::PrintGlarePercent
+            | Self::PrintGlareRoughness => (value * 100.0).round() / 100.0,
             _ => value,
         };
         if rounded == 0.0 { 0.0 } else { rounded }
@@ -127,9 +145,14 @@ impl Adjustment {
             Self::Kelvin => format!("{value:.0} K"),
             Self::Tint => format!("{value:+.0}"),
             Self::HalationAmount => format!("{value:.1}×"),
-            Self::HalationScale | Self::ScatterScale | Self::GrainSize => format!("{value:.2}×"),
+            Self::HalationScale
+            | Self::ScatterScale
+            | Self::DirDiffusionScale
+            | Self::GrainSize => format!("{value:.2}×"),
             Self::ScatterAmount => format!("{:.0}%", value * 100.0),
             Self::GrainBlur => format!("{value:.2} px"),
+            Self::PrintGlarePercent => format!("{value:.2}%"),
+            Self::PrintGlareRoughness => format!("{value:.2}"),
         }
     }
 }
@@ -518,8 +541,11 @@ mod tests {
             (Adjustment::HalationScale, 0.25, 3.0, 0.05),
             (Adjustment::ScatterAmount, 0.0, 1.0, 0.05),
             (Adjustment::ScatterScale, 0.25, 3.0, 0.05),
+            (Adjustment::DirDiffusionScale, 0.25, 3.0, 0.05),
             (Adjustment::GrainSize, 0.25, 4.0, 0.05),
             (Adjustment::GrainBlur, 0.0, 2.0, 0.05),
+            (Adjustment::PrintGlarePercent, 0.0, 1.0, 0.01),
+            (Adjustment::PrintGlareRoughness, 0.0, 2.0, 0.05),
         ];
         for (adjustment, min, max, step) in adjustments {
             assert_eq!(track.value_at(px(50.), adjustment), min);
@@ -542,7 +568,10 @@ mod tests {
         assert_eq!(Adjustment::HalationScale.format(1.25), "1.25×");
         assert_eq!(Adjustment::ScatterAmount.format(0.35), "35%");
         assert_eq!(Adjustment::ScatterScale.format(0.75), "0.75×");
+        assert_eq!(Adjustment::DirDiffusionScale.format(1.0), "1.00×");
         assert_eq!(Adjustment::GrainSize.format(1.0), "1.00×");
         assert_eq!(Adjustment::GrainBlur.format(0.65), "0.65 px");
+        assert_eq!(Adjustment::PrintGlarePercent.format(0.03), "0.03%");
+        assert_eq!(Adjustment::PrintGlareRoughness.format(0.7), "0.70");
     }
 }

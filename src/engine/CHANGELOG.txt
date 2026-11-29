@@ -30,6 +30,11 @@ Source revision: 3bb2c2d2801ff68b92019cf1dbcbb133d60832bc.
   little-endian float32 table in catalog, curve-point, sublayer, CMY order.
   The grain statistics fixture records Python density means, population
   standard deviations and lag-1 correlations for Portra 400 and Provia 100F.
+- Exported normalized viewing illuminant XYZ for all 8 print stocks. The print
+  scanner adds glare in XYZ before converting to RGB. Added Python DIR
+  diffusion HDR-edge and print glare statistics fixtures at the pinned revision.
+  The DIR fixture keeps the upstream rounded exponential mixture coefficients,
+  whose combined Gaussian and exponential gain is 0.999994.
 
 Rebuild the calibration and current reference fixtures from this project's root using
 the original Python checkout's environment and rustfmt:

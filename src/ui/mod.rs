@@ -843,7 +843,12 @@ impl Darkroom {
     fn set_settings(&mut self, settings: Settings, window: &mut Window) {
         if (self.settings.output_path == OutputPath::Print
             && settings.output_path == OutputPath::DirectScan)
-            || spatial_controls_disabled_transition(self.settings.spatial, settings.spatial)
+            || spatial_controls_disabled_transition(
+                self.settings.spatial,
+                settings.spatial,
+                self.settings.output_path,
+                settings.output_path,
+            )
         {
             window.focus(&self.focus);
         }
@@ -943,6 +948,18 @@ impl Darkroom {
         self.request_preview(window, cx);
     }
 
+    fn toggle_dir_diffusion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.spatial.bypass {
+            return;
+        }
+        self.commit_edit_gesture(cx);
+        let mut settings = self.settings;
+        settings.spatial.dir_diffusion_enabled = !settings.spatial.dir_diffusion_enabled;
+        self.set_settings(settings, window);
+        self.record_history();
+        self.request_preview(window, cx);
+    }
+
     fn toggle_grain(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.spatial.bypass {
             return;
@@ -962,6 +979,18 @@ impl Darkroom {
         self.commit_edit_gesture(cx);
         let mut settings = self.settings;
         settings.spatial.grain_sublayers = !settings.spatial.grain_sublayers;
+        self.set_settings(settings, window);
+        self.record_history();
+        self.request_preview(window, cx);
+    }
+
+    fn toggle_print_glare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.spatial.bypass || self.settings.output_path == OutputPath::DirectScan {
+            return;
+        }
+        self.commit_edit_gesture(cx);
+        let mut settings = self.settings;
+        settings.spatial.print_glare_enabled = !settings.spatial.print_glare_enabled;
         self.set_settings(settings, window);
         self.record_history();
         self.request_preview(window, cx);

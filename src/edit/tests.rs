@@ -952,6 +952,11 @@ fn v1_spatial_settings_round_trip_and_fill_in_missing_fields() {
         scatter_enabled: true,
         scatter_amount: 0.3,
         scatter_scale: 2.75,
+        dir_diffusion_enabled: true,
+        dir_diffusion_scale: 1.6,
+        print_glare_enabled: true,
+        print_glare_percent: 0.18,
+        print_glare_roughness: 1.4,
         ..SpatialSettings::default()
     };
     for spatial in [
@@ -981,23 +986,48 @@ fn v1_spatial_settings_round_trip_and_fill_in_missing_fields() {
         }
     }
 
-    for path in [&record_path, &preset_path] {
-        let mut stored: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-        stored["settings"]["spatial"] = json!({"halation_enabled": true, "scatter_amount": 0.25});
-        fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
-    }
-    let expected = SpatialSettings {
+    let batch_one = SpatialSettings {
         halation_enabled: true,
         scatter_amount: 0.25,
         ..SpatialSettings::default()
     };
-    let parameters = EditRecord::read(&record_path).unwrap().parameters;
-    assert_eq!(parameters.settings.spatial, expected);
-    assert_eq!(parameters.effect_seed, 0);
-    assert_eq!(
-        EditPreset::read(&preset_path).unwrap().settings.spatial,
-        expected
-    );
+    for (saved_spatial, expected) in [
+        (None, SpatialSettings::default()),
+        (
+            Some(json!({"halation_enabled": true, "scatter_amount": 0.25})),
+            batch_one,
+        ),
+        (
+            Some(
+                json!({"halation_enabled": true, "scatter_amount": 0.25, "grain_enabled": true, "grain_size": 2.2}),
+            ),
+            SpatialSettings {
+                grain_enabled: true,
+                grain_size: 2.2,
+                ..batch_one
+            },
+        ),
+    ] {
+        for path in [&record_path, &preset_path] {
+            let mut stored: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            if let Some(spatial) = &saved_spatial {
+                stored["settings"]["spatial"] = spatial.clone();
+            } else {
+                stored["settings"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("spatial");
+            }
+            fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
+        }
+        let parameters = EditRecord::read(&record_path).unwrap().parameters;
+        assert_eq!(parameters.settings.spatial, expected);
+        assert_eq!(parameters.effect_seed, 0);
+        assert_eq!(
+            EditPreset::read(&preset_path).unwrap().settings.spatial,
+            expected
+        );
+    }
 
     for path in [&record_path, &preset_path] {
         let mut stored: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
@@ -1020,6 +1050,11 @@ fn grain_settings_round_trip_and_seed_belongs_to_the_edit_record() {
         grain_sublayers: false,
         grain_size: 1.75,
         grain_blur: 0.4,
+        dir_diffusion_enabled: true,
+        dir_diffusion_scale: 1.75,
+        print_glare_enabled: true,
+        print_glare_percent: 0.2,
+        print_glare_roughness: 1.25,
         ..SpatialSettings::default()
     };
     recipe.write(&record_path, false).unwrap();
@@ -1072,7 +1107,7 @@ fn spatial_bounds_are_shared_by_engine_records_and_presets() {
         f64,
         f64,
     );
-    let fields: [SpatialBounds; 7] = [
+    let fields: [SpatialBounds; 10] = [
         (
             "film_format_mm",
             "画幅长边",
@@ -1110,6 +1145,27 @@ fn spatial_bounds_are_shared_by_engine_records_and_presets() {
         ),
         ("grain_size", "颗粒尺度", |s| &mut s.grain_size, 0.25, 4.0),
         ("grain_blur", "颗粒柔化", |s| &mut s.grain_blur, 0.0, 2.0),
+        (
+            "dir_diffusion_scale",
+            "偶合剂扩散尺度",
+            |s| &mut s.dir_diffusion_scale,
+            0.25,
+            3.0,
+        ),
+        (
+            "print_glare_percent",
+            "相纸眩光强度",
+            |s| &mut s.print_glare_percent,
+            0.0,
+            1.0,
+        ),
+        (
+            "print_glare_roughness",
+            "相纸眩光粗糙度",
+            |s| &mut s.print_glare_roughness,
+            0.0,
+            2.0,
+        ),
     ];
     for (key, label, field, min, max) in fields {
         let above = max + 0.01;

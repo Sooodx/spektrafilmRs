@@ -454,6 +454,11 @@ struct StoredSpatialSettings {
     grain_sublayers: bool,
     grain_size: f64,
     grain_blur: f64,
+    dir_diffusion_enabled: bool,
+    dir_diffusion_scale: f64,
+    print_glare_enabled: bool,
+    print_glare_percent: f64,
+    print_glare_roughness: f64,
 }
 
 impl Default for StoredSpatialSettings {
@@ -477,6 +482,11 @@ impl From<SpatialSettings> for StoredSpatialSettings {
             grain_sublayers: spatial.grain_sublayers,
             grain_size: spatial.grain_size,
             grain_blur: spatial.grain_blur,
+            dir_diffusion_enabled: spatial.dir_diffusion_enabled,
+            dir_diffusion_scale: spatial.dir_diffusion_scale,
+            print_glare_enabled: spatial.print_glare_enabled,
+            print_glare_percent: spatial.print_glare_percent,
+            print_glare_roughness: spatial.print_glare_roughness,
         }
     }
 }
@@ -496,6 +506,11 @@ impl From<StoredSpatialSettings> for SpatialSettings {
             grain_sublayers: spatial.grain_sublayers,
             grain_size: spatial.grain_size,
             grain_blur: spatial.grain_blur,
+            dir_diffusion_enabled: spatial.dir_diffusion_enabled,
+            dir_diffusion_scale: spatial.dir_diffusion_scale,
+            print_glare_enabled: spatial.print_glare_enabled,
+            print_glare_percent: spatial.print_glare_percent,
+            print_glare_roughness: spatial.print_glare_roughness,
         }
     }
 }

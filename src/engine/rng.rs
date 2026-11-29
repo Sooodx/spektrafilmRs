@@ -1,5 +1,7 @@
 //! Independent Philox4x32-10 streams addressed by source sample coordinates.
 
+pub(super) const GLARE_STREAM: u8 = 2;
+
 pub(super) struct Rng {
     key: [u32; 2],
     counter: [u32; 4],

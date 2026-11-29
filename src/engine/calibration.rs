@@ -58694,6 +58694,7 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
 
 pub(super) static PAPER_CALIBRATIONS: [PaperCalibration; 8] = [
     PaperCalibration {
+        illuminant_xyz: [0.9641968612489219, 0.9999999999999997, 0.8251225920040434],
         scan_to_srgb: [
             [3.1425605318301315, -1.632613796187014, -0.48185557645187266],
             [-0.9697409102368956, 1.9022205296210604, 0.03987257349273614],
@@ -61251,6 +61252,7 @@ pub(super) static PAPER_CALIBRATIONS: [PaperCalibration; 8] = [
         ],
     },
     PaperCalibration {
+        illuminant_xyz: [0.9641968612489219, 0.9999999999999997, 0.8251225920040434],
         scan_to_srgb: [
             [3.1425605318301315, -1.632613796187014, -0.48185557645187266],
             [-0.9697409102368956, 1.9022205296210604, 0.03987257349273614],
@@ -63921,6 +63923,7 @@ pub(super) static PAPER_CALIBRATIONS: [PaperCalibration; 8] = [
         ],
     },
     PaperCalibration {
+        illuminant_xyz: [0.9470897881286421, 0.9999999999999998, 1.0571900691589713],
         scan_to_srgb: [
             [3.232236500809162, -1.5349109384947723, -0.49798421014519223],
             [
@@ -66745,6 +66748,7 @@ pub(super) static PAPER_CALIBRATIONS: [PaperCalibration; 8] = [
         ],
     },
     PaperCalibration {
+        illuminant_xyz: [0.9641968612489219, 0.9999999999999997, 0.8251225920040434],
         scan_to_srgb: [
             [3.1425605318301315, -1.632613796187014, -0.48185557645187266],
             [-0.9697409102368956, 1.9022205296210604, 0.03987257349273614],
@@ -69362,6 +69366,7 @@ pub(super) static PAPER_CALIBRATIONS: [PaperCalibration; 8] = [
         ],
     },
     PaperCalibration {
+        illuminant_xyz: [0.9641968612489219, 0.9999999999999997, 0.8251225920040434],
         scan_to_srgb: [
             [3.1425605318301315, -1.632613796187014, -0.48185557645187266],
             [-0.9697409102368956, 1.9022205296210604, 0.03987257349273614],
@@ -71919,6 +71924,7 @@ pub(super) static PAPER_CALIBRATIONS: [PaperCalibration; 8] = [
         ],
     },
     PaperCalibration {
+        illuminant_xyz: [0.9641968612489219, 0.9999999999999997, 0.8251225920040434],
         scan_to_srgb: [
             [3.1425605318301315, -1.632613796187014, -0.48185557645187266],
             [-0.9697409102368956, 1.9022205296210604, 0.03987257349273614],
@@ -74484,6 +74490,7 @@ pub(super) static PAPER_CALIBRATIONS: [PaperCalibration; 8] = [
         ],
     },
     PaperCalibration {
+        illuminant_xyz: [0.9641968612489219, 0.9999999999999997, 0.8251225920040434],
         scan_to_srgb: [
             [3.1425605318301315, -1.632613796187014, -0.48185557645187266],
             [-0.9697409102368956, 1.9022205296210604, 0.03987257349273614],
@@ -77093,6 +77100,7 @@ pub(super) static PAPER_CALIBRATIONS: [PaperCalibration; 8] = [
         ],
     },
     PaperCalibration {
+        illuminant_xyz: [0.9470897881286421, 0.9999999999999998, 1.0571900691589713],
         scan_to_srgb: [
             [3.232236500809162, -1.5349109384947723, -0.49798421014519223],
             [
