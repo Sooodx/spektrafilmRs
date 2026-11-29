@@ -4,6 +4,7 @@ use crate::{
     photo::{InputEncoding, Photo, RawWhiteBalance, is_raw_path},
 };
 use gpui::RenderImage;
+use image::RgbaImage;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -100,12 +101,14 @@ impl LoadRequest {
                 (photo, path, parameters.input, Some(parameters))
             }
         };
-        let original = render_image(photo.preview(PREVIEW_MAX_SIDE, None));
+        let original_srgb = photo.preview(PREVIEW_MAX_SIDE, None);
+        let original = render_image(original_srgb.clone(), None);
         let loaded = LoadedPhoto {
             revision: self.revision,
             path,
             input,
             photo: Arc::new(photo),
+            original_srgb,
             original,
         };
         Ok(LoadOutcome::Photo(loaded, parameters))
@@ -116,6 +119,7 @@ pub(super) struct LoadedPhoto {
     pub(super) revision: u64,
     pub(super) path: PathBuf,
     pub(super) photo: Arc<Photo>,
+    pub(super) original_srgb: RgbaImage,
     pub(super) original: Arc<RenderImage>,
     pub(super) input: EditInput,
 }

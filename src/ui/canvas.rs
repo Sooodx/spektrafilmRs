@@ -285,13 +285,21 @@ struct DetailJob {
     mode: ViewMode,
     input_revision: u64,
     preview_revision: u64,
+    display_profile_revision: u64,
     cancelled: Arc<AtomicBool>,
 }
 
 impl DetailJob {
-    fn is_current(&self, visible: &[Tile], input_revision: u64, preview_revision: u64) -> bool {
+    fn is_current(
+        &self,
+        visible: &[Tile],
+        input_revision: u64,
+        preview_revision: u64,
+        display_profile_revision: u64,
+    ) -> bool {
         !self.cancelled.load(Ordering::Relaxed)
             && self.input_revision == input_revision
+            && self.display_profile_revision == display_profile_revision
             && (self.mode == ViewMode::Original || self.preview_revision == preview_revision)
             && visible.contains(&self.tile)
     }
@@ -645,6 +653,7 @@ impl Darkroom {
             mode,
             input_revision: loaded.revision,
             preview_revision: self.preview_revision,
+            display_profile_revision: self.display_profile_revision,
             cancelled: cancelled.clone(),
         });
         let photo = loaded.photo.clone();
@@ -652,6 +661,7 @@ impl Darkroom {
         let effect_seed = self.effect_seed;
         let rotation = self.active_rotation();
         let crop = self.active_crop();
+        let display_profile = self.display_profile.clone();
         let rect = crop.unwrap_or_else(|| photo.rotated_full_rect(rotation));
         let region = tile.region([rect.width, rect.height]);
         let job = cx.background_executor().spawn(async move {
@@ -666,7 +676,7 @@ impl Darkroom {
             Ok::<_, String>(
                 photo
                     .preview_region(rotation, crop, region, engine.as_ref(), &cancelled)
-                    .map(render_image),
+                    .map(|image| render_image(image, display_profile.as_deref())),
             )
         });
         cx.spawn_in(window, async move |view, cx| {
@@ -679,6 +689,7 @@ impl Darkroom {
                             &this.canvas.visible,
                             loaded.revision,
                             this.preview_revision,
+                            this.display_profile_revision,
                         )
                     }) {
                         match result {
@@ -966,18 +977,21 @@ mod tests {
             mode: ViewMode::Processed,
             input_revision: 3,
             preview_revision: 4,
+            display_profile_revision: 2,
             cancelled: Arc::new(AtomicBool::new(false)),
         };
-        assert!(job.is_current(&[tile], 3, 4));
-        assert!(!job.is_current(&[tile], 3, 5));
-        assert!(!job.is_current(&[tile], 4, 4));
-        assert!(!job.is_current(&[], 3, 4));
-        assert!(!job.is_current(&[Tile { stride: 2, ..tile }], 3, 4));
+        assert!(job.is_current(&[tile], 3, 4, 2));
+        assert!(!job.is_current(&[tile], 3, 5, 2));
+        assert!(!job.is_current(&[tile], 4, 4, 2));
+        assert!(!job.is_current(&[tile], 3, 4, 3));
+        assert!(!job.is_current(&[], 3, 4, 2));
+        assert!(!job.is_current(&[Tile { stride: 2, ..tile }], 3, 4, 2));
         job.mode = ViewMode::Original;
-        assert!(job.is_current(&[tile], 3, 5));
-        assert!(!job.is_current(&[tile], 4, 4));
+        assert!(job.is_current(&[tile], 3, 5, 2));
+        assert!(!job.is_current(&[tile], 4, 4, 2));
+        assert!(!job.is_current(&[tile], 3, 5, 3));
         job.cancelled.store(true, Ordering::Relaxed);
-        assert!(!job.is_current(&[tile], 3, 4));
+        assert!(!job.is_current(&[tile], 3, 4, 2));
     }
 
     #[test]

@@ -17,7 +17,7 @@ use crate::{
     edit::EditInput,
     engine::{FILM_INFOS, FilmInfo, FilmKind, OutputColorSpace, OutputPath, PAPER_INFOS},
     photo::{
-        CropRect, InputEncoding, MeteringMethod, RawWhiteBalance, Rotation,
+        CropRect, DisplayProfile, InputEncoding, MeteringMethod, RawWhiteBalance, Rotation,
         clamp_camera_ev_for_auto_exposure,
     },
 };
@@ -32,6 +32,7 @@ use spatial::{
     FilmFormatPreset, custom_film_format_label, film_halation_prior_note, format_effect_seed,
     show_effect_seed_row, spatial_status_summary,
 };
+use std::path::Path;
 
 const FILM_LIST_SCROLL_THRESHOLD: usize = 6;
 const FILM_LIST_MAX_HEIGHT: f32 = 216.;
@@ -992,6 +993,8 @@ impl Darkroom {
             .child(spatial)
             .child(rule())
             .child(self.export_controls(cx))
+            .child(rule())
+            .child(self.display_profile_controls(cx))
     }
 
     fn input_controls(
@@ -1045,6 +1048,12 @@ impl Darkroom {
                         .text_color(rgb(SECONDARY))
                         .child(format!("{model} · {}", loaded.photo.input_color.label())),
                 )
+                .children(
+                    loaded
+                        .photo
+                        .exif_summary()
+                        .map(|summary| div().text_xs().text_color(rgb(MUTED)).child(summary)),
+                )
                 .child(div().text_xs().child(format!("当前白平衡 · {effective}")))
                 .child(div().mt_1().flex().gap_1().children(options));
             if enabled && matches!(selected, RawWhiteBalance::Custom { .. }) {
@@ -1081,7 +1090,15 @@ impl Darkroom {
             .w_full()
             .justify_start()
         });
-        group("无 ICC 时的输入色彩").children(encodings)
+        let exif_summary = self
+            .photo
+            .as_ref()
+            .and_then(|loaded| loaded.photo.exif_summary());
+        group("无 ICC 时的输入色彩")
+            .children(
+                exif_summary.map(|summary| div().text_xs().text_color(rgb(MUTED)).child(summary)),
+            )
+            .children(encodings)
     }
 
     fn preset_summary(&self) -> String {
@@ -1614,6 +1631,63 @@ impl Darkroom {
             )
     }
 
+    fn display_profile_controls(&self, cx: &Context<Self>) -> Div {
+        let status_color = if self.display_profile_loading {
+            ACCENT
+        } else if self.display_profile.is_some() {
+            TEXT
+        } else {
+            SECONDARY
+        };
+        group("显示器色彩")
+            .child(
+                div()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(status_color))
+                    .child(display_profile_status(
+                        self.display_profile.as_deref(),
+                        self.display_profile_loading,
+                    )),
+            )
+            .child(
+                div()
+                    .mt_1()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        button(
+                            "choose-display-icc",
+                            "选择 ICC…",
+                            ButtonStyle::Normal,
+                            !self.dialog_open && !self.display_profile_loading,
+                            cx.listener(|this, _, window, cx| {
+                                this.choose_display_profile(window, cx)
+                            }),
+                        )
+                        .flex_1(),
+                    )
+                    .child(
+                        button(
+                            "reset-display-icc",
+                            "恢复默认",
+                            ButtonStyle::Normal,
+                            !self.dialog_open && self.display_profile.is_some(),
+                            cx.listener(|this, _, window, cx| {
+                                this.reset_display_profile(window, cx)
+                            }),
+                        )
+                        .flex_1(),
+                    ),
+            )
+            .child(inspector_note("仅影响画布显示，不改变导出像素").mt_1())
+            .children(
+                self.display_profile_error
+                    .as_ref()
+                    .map(|error| div().text_xs().text_color(rgb(ERROR)).child(error.clone())),
+            )
+    }
+
     fn print_exposure_compensation(&self, enabled: bool, cx: &Context<Self>) -> Div {
         toggle_row(
             "print-exposure-compensation",
@@ -2103,6 +2177,22 @@ fn is_metered_ev_muted(metered_ev: Option<f64>, camera_ev: f64) -> bool {
     }
 }
 
+pub(super) fn is_icc_profile_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("icc") || ext.eq_ignore_ascii_case("icm"))
+}
+
+fn display_profile_status(profile: Option<&DisplayProfile>, loading: bool) -> String {
+    if loading {
+        "正在加载显示器 ICC…".into()
+    } else if let Some(profile) = profile {
+        profile.name().to_owned()
+    } else {
+        "默认 sRGB".into()
+    }
+}
+
 fn crop_tab_label(has_crop: bool, rotation: Rotation) -> &'static str {
     if has_crop || rotation != Rotation::None {
         "裁切 •"
@@ -2321,5 +2411,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn icc_profile_path_accepts_icc_and_icm_case_insensitively() {
+        assert!(is_icc_profile_path(Path::new("display.icc")));
+        assert!(is_icc_profile_path(Path::new("display.icm")));
+        assert!(is_icc_profile_path(Path::new("STUDIO.ICC")));
+        assert!(is_icc_profile_path(Path::new("Monitor.ICM")));
+        assert!(is_icc_profile_path(Path::new("/profiles/sRGB.Icc")));
+        assert!(!is_icc_profile_path(Path::new("photo.tiff")));
+        assert!(!is_icc_profile_path(Path::new("edit.spektrafilm.json")));
+        assert!(!is_icc_profile_path(Path::new("profile_without_extension")));
+        assert!(!is_icc_profile_path(Path::new(".icc")));
+    }
+
+    #[test]
+    fn display_profile_status_formats_loading_default_and_loaded_profile() {
+        assert_eq!(display_profile_status(None, false), "默认 sRGB");
+        assert_eq!(display_profile_status(None, true), "正在加载显示器 ICC…");
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("Studio P3.icc");
+        let mut icc = moxcms::ColorProfile::new_display_p3();
+        icc.description = Some(moxcms::ProfileText::PlainString("Studio P3".into()));
+        std::fs::write(&path, icc.encode().unwrap()).unwrap();
+        let profile = DisplayProfile::load(&path).unwrap();
+
+        assert_eq!(
+            display_profile_status(Some(&profile), true),
+            "正在加载显示器 ICC…"
+        );
+        assert_eq!(
+            display_profile_status(Some(&profile), false),
+            profile.name()
+        );
+        assert_eq!(display_profile_status(Some(&profile), false), "Studio P3");
     }
 }

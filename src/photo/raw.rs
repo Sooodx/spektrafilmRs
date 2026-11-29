@@ -1,5 +1,6 @@
 mod color;
 
+use super::exif::{PhotoExif, trim_text};
 use image::Rgb32FImage;
 use rayon::prelude::*;
 use std::{
@@ -92,8 +93,76 @@ struct DecodedRaw {
     pixels: *const u16,
     width: u32,
     height: u32,
+    make: [c_char; 64],
     model: [c_char; 64],
+    artist: [c_char; 64],
+    description: [c_char; 512],
+    lens_make: [c_char; 128],
+    lens_model: [c_char; 128],
+    date_time_original: [c_char; 20],
+    iso_speed: f32,
+    shutter: f32,
+    aperture: f32,
+    focal_length: f32,
+    focal_length_35mm: u16,
     camera_wb_fallback: bool,
+}
+
+impl DecodedRaw {
+    fn exif(&self) -> PhotoExif {
+        PhotoExif {
+            make: bridge_text(&self.make),
+            model: bridge_text(&self.model),
+            artist: bridge_text(&self.artist),
+            image_description: bridge_text(&self.description),
+            iso: positive_rounded(f64::from(self.iso_speed)),
+            exposure_time: exposure_rational(self.shutter),
+            f_number: tenths_rational(self.aperture),
+            focal_length: tenths_rational(self.focal_length),
+            lens_make: bridge_text(&self.lens_make),
+            lens_model: bridge_text(&self.lens_model),
+            focal_length_35mm: (self.focal_length_35mm > 0).then_some(self.focal_length_35mm),
+            date_time_original: bridge_text(&self.date_time_original),
+            ..PhotoExif::default()
+        }
+    }
+}
+
+fn bridge_text(text: &[c_char]) -> Option<String> {
+    // Each array is NUL-terminated by the bridge before it transfers the bitmap.
+    let text = unsafe { CStr::from_ptr(text.as_ptr()) }.to_string_lossy();
+    trim_text(&text)
+}
+
+fn positive_rounded(value: f64) -> Option<u32> {
+    let rounded = value.round();
+    (1.0..=f64::from(u32::MAX))
+        .contains(&rounded)
+        .then_some(rounded as u32)
+}
+
+fn tenths_rational(value: f32) -> Option<(u32, u32)> {
+    Some((positive_rounded(f64::from(value) * 10.0)?, 10))
+}
+
+fn exposure_rational(value: f32) -> Option<(u32, u32)> {
+    let value = f64::from(value);
+    if !value.is_finite() || value <= 0.0 {
+        return None;
+    }
+    let reciprocal = value.recip();
+    if let Some(denominator) = positive_rounded(reciprocal)
+        && (reciprocal - f64::from(denominator)).abs() <= reciprocal * f64::from(f32::EPSILON)
+    {
+        return Some((1, denominator));
+    }
+    let denominator = 1_000_000;
+    let numerator = positive_rounded(value * f64::from(denominator))?;
+    let (mut a, mut b) = (numerator, denominator);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    Some((numerator / a, denominator / a))
 }
 
 unsafe extern "C" {
@@ -116,7 +185,7 @@ impl Drop for DecodedRaw {
 pub(super) fn decode(
     path: &Path,
     white_balance: RawWhiteBalance,
-) -> Result<(Rgb32FImage, RawMetadata), String> {
+) -> Result<(Rgb32FImage, RawMetadata, PhotoExif), String> {
     let matrix = color::working_transform(white_balance)?;
     let format =
         RawFormat::from_path(path).ok_or("仅支持 DNG、Canon CR2 和 Panasonic RW2 RAW 文件")?;
@@ -142,13 +211,9 @@ pub(super) fn decode(
         decoded.assume_init()
     };
 
+    let exif = decoded.exif();
     let metadata = RawMetadata {
-        // The model is copied and NUL-terminated by the bridge.
-        camera_model: {
-            let model = unsafe { CStr::from_ptr(decoded.model.as_ptr()) }.to_string_lossy();
-            let model = model.trim();
-            (!model.is_empty()).then(|| model.to_owned())
-        },
+        camera_model: exif.model.clone(),
         camera_wb_fallback: decoded.camera_wb_fallback,
     };
     let (width, height) = (decoded.width, decoded.height);
@@ -165,5 +230,5 @@ pub(super) fn decode(
         .collect();
     let image =
         Rgb32FImage::from_raw(width, height, linear.into_flattened()).ok_or("RAW 图像尺寸无效")?;
-    Ok((image, metadata))
+    Ok((image, metadata, exif))
 }

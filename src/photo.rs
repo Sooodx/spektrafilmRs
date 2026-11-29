@@ -4,12 +4,12 @@ use crate::engine::{
 };
 use image::{
     DynamicImage, ImageBuffer, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Rgb,
-    Rgb32FImage, RgbaImage,
-    codecs::{jpeg::JpegEncoder, tiff::TiffEncoder},
+    Rgb32FImage, RgbaImage, codecs::jpeg::JpegEncoder, metadata::Orientation,
 };
 use moxcms::{ColorProfile, DataColorSpace, Layout, ProfileText, ToneReprCurve, TransformOptions};
 use rayon::prelude::*;
 use std::{
+    io::Cursor,
     path::Path,
     sync::{
         Arc, Mutex,
@@ -17,7 +17,13 @@ use std::{
     },
 };
 use tempfile::NamedTempFile;
+use tiff::encoder::colortype::{RGB16, RGB32Float};
 
+mod display;
+mod exif;
+#[allow(unused_imports)] // Used by the canvas UI.
+pub use display::DisplayProfile;
+use exif::{ExportExif, PhotoExif};
 mod meter;
 mod openexr;
 pub use meter::{MeteringMethod, measure_auto_exposure_ev};
@@ -228,6 +234,7 @@ pub struct Photo {
     thumbnail: Mutex<Option<Thumbnail>>,
     preview_negatives: Mutex<PreviewNegativeCache>,
     raw_metadata: Option<RawMetadata>,
+    exif: PhotoExif,
     pub input_color: InputColor,
     pub bits_per_channel: u8,
 }
@@ -549,6 +556,20 @@ fn output_profile(color_space: OutputColorSpace, linear: bool) -> ColorProfile {
     profile
 }
 
+fn profile_name(description: Option<ProfileText>) -> Option<String> {
+    let text = match description? {
+        ProfileText::PlainString(text) => text,
+        ProfileText::Description(text) => text.ascii_string,
+        ProfileText::Localizable(text) => {
+            text.into_iter()
+                .find(|text| !text.value.trim().is_empty())?
+                .value
+        }
+    };
+    let name = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!name.is_empty()).then_some(name)
+}
+
 fn convert_input(
     rgb: &mut Rgb32FImage,
     encoding: InputEncoding,
@@ -596,14 +617,7 @@ fn convert_input(
                 Some(ToneReprCurve::Lut(values)) => matches!(values.as_slice(), [] | [0x0100]),
                 None => false,
             });
-        let name = match profile.description {
-            Some(ProfileText::PlainString(text)) => Some(text),
-            Some(ProfileText::Description(text)) => Some(text.ascii_string),
-            Some(ProfileText::Localizable(text)) => text.into_iter().next().map(|text| text.value),
-            None => None,
-        }
-        .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|text| !text.is_empty());
+        let name = profile_name(profile.description);
         InputColor::Embedded { name, linear }
     } else {
         match encoding {
@@ -642,12 +656,13 @@ impl Photo {
         white_balance: RawWhiteBalance,
     ) -> Result<Self, String> {
         if is_raw_path(path) {
-            let (linear, metadata) = raw::decode(path, white_balance)?;
+            let (linear, metadata, exif) = raw::decode(path, white_balance)?;
             return Ok(Self {
                 linear,
                 thumbnail: Mutex::new(None),
                 preview_negatives: Mutex::default(),
                 raw_metadata: Some(metadata),
+                exif,
                 input_color: InputColor::RawAces,
                 bits_per_channel: 16,
             });
@@ -662,14 +677,26 @@ impl Photo {
         }
         // Read TIFF metadata before image 0.25 narrows the decoder's allocation
         // limit to the pixel buffer size. A small TIFF can have a larger ICC tag.
-        let mut decoder: Box<dyn ImageDecoder> = if reader.format() == Some(ImageFormat::Tiff) {
-            Box::new(
-                image::codecs::tiff::TiffDecoder::new(reader.into_inner())
-                    .map_err(|e| e.to_string())?,
-            )
-        } else {
-            Box::new(reader.into_decoder().map_err(|e| e.to_string())?)
-        };
+        let (mut decoder, exif, orientation): (Box<dyn ImageDecoder>, _, _) =
+            if reader.format() == Some(ImageFormat::Tiff) {
+                let mut file = reader.into_inner();
+                let exif = PhotoExif::read(&mut file);
+                // The decoder expects the TIFF header at the start of the reader.
+                std::io::Seek::rewind(&mut file).map_err(|e| e.to_string())?;
+                let mut decoder =
+                    image::codecs::tiff::TiffDecoder::new(file).map_err(|e| e.to_string())?;
+                let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+                (Box::new(decoder), exif, orientation)
+            } else {
+                let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+                let bytes = decoder.exif_metadata().ok().flatten();
+                let orientation = bytes
+                    .as_deref()
+                    .and_then(Orientation::from_exif_chunk)
+                    .unwrap_or(Orientation::NoTransforms);
+                let exif = bytes.and_then(|bytes| PhotoExif::read(Cursor::new(bytes)));
+                (Box::new(decoder), exif, orientation)
+            };
         let (width, height) = decoder.dimensions();
         if width == 0 || height == 0 {
             return Err("照片没有可读取的像素".into());
@@ -678,7 +705,6 @@ impl Photo {
         let bits_per_channel =
             decoded_color.bits_per_pixel() / u16::from(decoded_color.channel_count());
         let icc = decoder.icc_profile().map_err(|e| e.to_string())?;
-        let orientation = decoder.orientation().map_err(|e| e.to_string())?;
         let mut limits = image::Limits::default();
         limits
             .reserve(decoder.total_bytes())
@@ -706,11 +732,9 @@ impl Photo {
         }
         let mut linear = image.into_rgb32f();
         let input_color = convert_input(&mut linear, encoding, icc.as_deref())?;
-        Ok(Self::from_raster(
-            linear,
-            input_color,
-            bits_per_channel as u8,
-        ))
+        let mut photo = Self::from_raster(linear, input_color, bits_per_channel as u8);
+        photo.exif = exif.unwrap_or_default();
+        Ok(photo)
     }
 
     fn from_raster(linear: Rgb32FImage, input_color: InputColor, bits_per_channel: u8) -> Self {
@@ -719,6 +743,7 @@ impl Photo {
             thumbnail: Mutex::new(None),
             preview_negatives: Mutex::default(),
             raw_metadata: None,
+            exif: PhotoExif::default(),
             input_color,
             bits_per_channel,
         }
@@ -726,6 +751,11 @@ impl Photo {
 
     pub(crate) fn raw_metadata(&self) -> Option<&RawMetadata> {
         self.raw_metadata.as_ref()
+    }
+
+    #[allow(dead_code)] // Used by the photo inspector.
+    pub fn exif_summary(&self) -> Option<String> {
+        self.exif.summary()
     }
 
     pub fn width(&self) -> u32 {
@@ -1172,28 +1202,26 @@ impl Photo {
                 .encode()
                 .map_err(|e| e.to_string())
         };
+        let exif = ExportExif::new(
+            &self.exif,
+            rect.width,
+            rect.height,
+            color_space == OutputColorSpace::Srgb && !format.is_linear(),
+        );
         match format {
-            ExportFormat::Tiff16 | ExportFormat::Tiff32F => {
-                let image = if format.is_linear() {
-                    let rgb =
-                        self.render_export(rotation, rect, engine, &transform, progress, |v| {
-                            v as f32
-                        })?;
-                    validate_float_export(&rgb)?;
-                    DynamicImage::ImageRgb32F(rgb)
-                } else {
-                    let rgb =
-                        self.render_export(rotation, rect, engine, &transform, progress, |v| {
-                            (65535. * v.clamp(0., 1.)).round() as u16
-                        })?;
-                    DynamicImage::ImageRgb16(rgb)
-                };
-                let mut encoder = TiffEncoder::new(output.as_file_mut());
-                encoder
-                    .set_icc_profile(profile()?)
+            ExportFormat::Tiff16 => {
+                let rgb =
+                    self.render_export(rotation, rect, engine, &transform, progress, |v| {
+                        (65535. * v.clamp(0., 1.)).round() as u16
+                    })?;
+                exif.write_tiff::<RGB16>(output.as_file_mut(), &profile()?, rgb.as_raw())
                     .map_err(|e| e.to_string())?;
-                image
-                    .write_with_encoder(encoder)
+            }
+            ExportFormat::Tiff32F => {
+                let rgb =
+                    self.render_export(rotation, rect, engine, &transform, progress, |v| v as f32)?;
+                validate_float_export(&rgb)?;
+                exif.write_tiff::<RGB32Float>(output.as_file_mut(), &profile()?, rgb.as_raw())
                     .map_err(|e| e.to_string())?;
             }
             ExportFormat::Exr => {
@@ -1210,6 +1238,9 @@ impl Photo {
                 let mut encoder = JpegEncoder::new_with_quality(output.as_file_mut(), 95);
                 encoder
                     .set_icc_profile(profile()?)
+                    .map_err(|e| e.to_string())?;
+                encoder
+                    .set_exif_metadata(exif.jpeg_metadata()?)
                     .map_err(|e| e.to_string())?;
                 encoder.encode_image(&rgb).map_err(|e| e.to_string())?;
             }

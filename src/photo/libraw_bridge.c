@@ -1,9 +1,14 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <libraw.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <time.h>
 
 // Matches RawFormat in raw.rs.
 enum raw_format {
@@ -18,9 +23,58 @@ struct decoded_raw {
     const uint16_t *pixels;
     uint32_t width;
     uint32_t height;
+    char make[64];
     char model[64];
+    char artist[64];
+    char description[512];
+    char lens_make[128];
+    char lens_model[128];
+    char date_time_original[20];
+    float iso_speed;
+    float shutter;
+    float aperture;
+    float focal_length;
+    uint16_t focal_length_35mm;
     bool camera_wb_fallback;
 };
+
+static void copy_text(char *out, size_t capacity, const char *source, size_t source_size)
+{
+    size_t length = source_size < capacity ? source_size : capacity - 1;
+    memcpy(out, source, length);
+    out[length] = '\0';
+}
+
+static void copy_metadata(struct decoded_raw *out, const libraw_data_t *raw)
+{
+    copy_text(out->make, sizeof(out->make), raw->idata.make, sizeof(raw->idata.make));
+    copy_text(out->model, sizeof(out->model), raw->idata.model, sizeof(raw->idata.model));
+    copy_text(out->artist, sizeof(out->artist), raw->other.artist, sizeof(raw->other.artist));
+    copy_text(out->description, sizeof(out->description), raw->other.desc, sizeof(raw->other.desc));
+    copy_text(out->lens_make, sizeof(out->lens_make), raw->lens.LensMake, sizeof(raw->lens.LensMake));
+    if (raw->lens.Lens[0] != '\0')
+        copy_text(out->lens_model, sizeof(out->lens_model), raw->lens.Lens, sizeof(raw->lens.Lens));
+    else
+        copy_text(out->lens_model, sizeof(out->lens_model), raw->lens.makernotes.Lens,
+                  sizeof(raw->lens.makernotes.Lens));
+    out->iso_speed = raw->other.iso_speed;
+    out->shutter = raw->other.shutter;
+    out->aperture = raw->other.aperture;
+    out->focal_length = raw->other.focal_len;
+    out->focal_length_35mm = raw->lens.FocalLengthIn35mmFormat;
+
+    if (raw->other.timestamp != 0) {
+        struct tm utc;
+#ifdef _WIN32
+        bool valid = gmtime_s(&utc, &raw->other.timestamp) == 0;
+#else
+        bool valid = gmtime_r(&raw->other.timestamp, &utc) != NULL;
+#endif
+        if (valid && strftime(out->date_time_original, sizeof(out->date_time_original),
+                              "%Y:%m:%d %H:%M:%S", &utc) != 19)
+            out->date_time_original[0] = '\0';
+    }
+}
 
 static bool is_bayer(libraw_data_t *raw)
 {
@@ -121,12 +175,12 @@ const char *spektrafilm_decode_raw(const char *path, enum raw_format format, boo
         goto done;
     }
 
+    memset(out, 0, sizeof(*out));
     out->image = image;
     out->pixels = (const uint16_t *)image->data;
     out->width = image->width;
     out->height = image->height;
-    memcpy(out->model, raw->idata.model, sizeof(out->model));
-    out->model[sizeof(out->model) - 1] = '\0';
+    copy_metadata(out, raw);
     out->camera_wb_fallback = camera_wb && !raw->params.use_camera_wb;
     image = NULL;
     goto done;

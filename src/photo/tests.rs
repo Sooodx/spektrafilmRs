@@ -1,6 +1,9 @@
 use super::*;
 use crate::engine::{OutputPath, Settings, SpatialSettings};
-use image::{ExtendedColorType, codecs::png::PngEncoder};
+use image::{
+    ExtendedColorType,
+    codecs::{png::PngEncoder, tiff::TiffEncoder},
+};
 
 fn preview_photo() -> Photo {
     Photo {
@@ -14,6 +17,7 @@ fn preview_photo() -> Photo {
         thumbnail: Mutex::new(None),
         preview_negatives: Mutex::default(),
         raw_metadata: None,
+        exif: PhotoExif::default(),
         input_color: InputColor::Assumed(InputEncoding::LinearSrgb),
         bits_per_channel: 16,
     }
@@ -606,6 +610,7 @@ fn native_region_matches_full_render_including_source_edges() {
         thumbnail: Mutex::new(None),
         preview_negatives: Mutex::default(),
         raw_metadata: None,
+        exif: PhotoExif::default(),
         input_color: InputColor::Assumed(InputEncoding::LinearSrgb),
         bits_per_channel: 16,
     };
@@ -678,6 +683,7 @@ fn subnative_region_averages_linear_pixels_and_repeats_partial_edges() {
         thumbnail: Mutex::new(None),
         preview_negatives: Mutex::default(),
         raw_metadata: None,
+        exif: PhotoExif::default(),
         input_color: InputColor::Assumed(InputEncoding::LinearSrgb),
         bits_per_channel: 16,
     };
@@ -1917,6 +1923,7 @@ fn full_resolution_export_agrees_with_preview_and_can_be_reopened() {
         thumbnail: Mutex::new(None),
         preview_negatives: Mutex::default(),
         raw_metadata: None,
+        exif: PhotoExif::default(),
         input_color: InputColor::Assumed(InputEncoding::LinearSrgb),
         bits_per_channel: 16,
     };

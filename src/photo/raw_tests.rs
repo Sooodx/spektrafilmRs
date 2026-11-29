@@ -137,6 +137,7 @@ fn assert_raw_reference(
             let metadata = photo.raw_metadata().unwrap();
             assert_eq!(metadata.camera_model.as_deref(), Some(model));
             assert!(!metadata.camera_wb_fallback);
+            assert_raw_exif(&photo, name, model);
 
             let export = (balance == RawWhiteBalance::Camera).then(|| {
                 let progress = ExportProgress::default();
@@ -153,6 +154,11 @@ fn assert_raw_reference(
                     )
                     .unwrap();
                 assert_eq!(progress.rows(), size.1);
+                assert_eq!(
+                    PhotoExif::read(std::io::BufReader::new(fs::File::open(&tiff).unwrap()))
+                        .as_ref(),
+                    Some(&photo.exif),
+                );
                 let mut decoder = image::codecs::tiff::TiffDecoder::new(std::io::BufReader::new(
                     fs::File::open(&tiff).unwrap(),
                 ))
@@ -202,6 +208,38 @@ fn assert_raw_reference(
             }
             assert!(count > 0, "missing reference for {name} {mode}");
         }
+    }
+}
+
+fn assert_raw_exif(photo: &Photo, name: &str, model: &str) {
+    let (make, iso, shutter, aperture, focal_length) = match name {
+        "color-target.CR2" => ("Canon", 100, 1.6, 80, 500),
+        "ricoh-portrait.DNG" => ("Ricoh", 100, 1.0 / 217.0, 63, 153),
+        "dmc-gx80.RW2" => ("Panasonic", 200, 1.0 / 500.0, 35, 140),
+        "dc-s5.Rw2" => ("Panasonic", 640, 1.0 / 20.0, 80, 600),
+        "dmc-fz70.rw2" => ("Panasonic", 100, 1.0 / 100.0, 71, 95),
+        _ => panic!("unexpected RAW fixture {name}"),
+    };
+    let exif = &photo.exif;
+    assert_eq!(exif.make.as_deref(), Some(make));
+    assert_eq!(exif.model.as_deref(), Some(model));
+    assert_eq!(exif.iso, Some(iso));
+    assert_eq!(exif.f_number, Some((aperture, 10)));
+    assert_eq!(exif.focal_length, Some((focal_length, 10)));
+    let (n, d) = exif.exposure_time.unwrap();
+    assert!((f64::from(n) / f64::from(d) - shutter).abs() < 2e-6);
+    let date = exif.date_time_original.as_deref().unwrap();
+    assert_eq!(date.len(), 19);
+    assert_eq!(&date[4..5], ":");
+    assert_eq!(&date[10..11], " ");
+    assert!(
+        photo
+            .exif_summary()
+            .unwrap()
+            .contains(&format!("ISO {iso}"))
+    );
+    if name == "color-target.CR2" {
+        assert_eq!(exif.lens_model.as_deref(), Some("EF 50mm f/1.8 STM"));
     }
 }
 

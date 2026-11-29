@@ -10,8 +10,8 @@ use crate::{
     },
     engine::{Engine, FILM_INFOS, OutputColorSpace, OutputPath, PAPER_INFOS, Settings},
     photo::{
-        CropRect, ExportFormat, ExportProgress, InputColor, InputEncoding, MeteringMethod, Photo,
-        RawWhiteBalance, Rotation, clamp_camera_ev_for_auto_exposure,
+        CropRect, DisplayProfile, ExportFormat, ExportProgress, InputColor, InputEncoding,
+        MeteringMethod, Photo, RawWhiteBalance, Rotation, clamp_camera_ev_for_auto_exposure,
     },
 };
 use canvas::CanvasState;
@@ -19,8 +19,8 @@ use crop::CropEditor;
 use gpui::{Context, FocusHandle, PathPromptOptions, Point, RenderImage, ScrollHandle, Window};
 use image::{Frame, RgbaImage};
 use layout::{
-    FilmCategory, PaperCategory, next_effect_seed, spatial_controls_disabled_transition,
-    sync_film_category, sync_paper_category,
+    FilmCategory, PaperCategory, is_icc_profile_path, next_effect_seed,
+    spatial_controls_disabled_transition, sync_film_category, sync_paper_category,
 };
 use load::{LoadInput, LoadOutcome, LoadQueue, LoadRequest, LoadedPhoto};
 use std::{
@@ -65,6 +65,10 @@ pub(crate) struct Darkroom {
     metered_ev: Option<f64>,
     export_format: ExportFormat,
     export_color_space: OutputColorSpace,
+    display_profile: Option<Arc<DisplayProfile>>,
+    display_profile_loading: bool,
+    display_profile_error: Option<String>,
+    display_profile_revision: u64,
     dialog_open: bool,
 
     loads: LoadQueue,
@@ -167,6 +171,10 @@ impl Darkroom {
             metered_ev: None,
             export_format: ExportFormat::Tiff16,
             export_color_space: OutputColorSpace::Srgb,
+            display_profile: None,
+            display_profile_loading: false,
+            display_profile_error: None,
+            display_profile_revision: 0,
             dialog_open: false,
             loads: LoadQueue::default(),
             load_running: false,
@@ -711,6 +719,8 @@ impl Darkroom {
         };
         let photo = loaded.photo.clone();
         let revision = loaded.revision;
+        let display_profile = self.display_profile.clone();
+        let profile_revision = self.display_profile_revision;
         let job = cx.background_executor().spawn(async move {
             photo
                 .preview_cancellable(
@@ -720,7 +730,7 @@ impl Darkroom {
                     None,
                     &AtomicBool::new(false),
                 )
-                .map(render_image)
+                .map(|image| render_image(image, display_profile.as_deref()))
         });
         cx.spawn_in(window, async move |view, cx| {
             let overview = job.await;
@@ -728,6 +738,7 @@ impl Darkroom {
                 view.update(cx, |this, cx| {
                     if this.active_rotation() == rotation
                         && this.active_crop() == crop
+                        && this.display_profile_revision == profile_revision
                         && this
                             .photo
                             .as_ref()
@@ -862,7 +873,7 @@ impl Darkroom {
 
     fn apply_photo(
         &mut self,
-        photo: LoadedPhoto,
+        mut photo: LoadedPhoto,
         request: LoadInput,
         parameters: Option<EditParameters>,
         window: &mut Window,
@@ -913,6 +924,10 @@ impl Darkroom {
                 crop: self.crop,
                 effect_seed: self.effect_seed,
             });
+        }
+        if self.display_profile.is_some() {
+            photo.original =
+                render_image(photo.original_srgb.clone(), self.display_profile.as_deref());
         }
         self.canvas.invalidate(true, window);
         if let Some(old) = self.photo.replace(photo) {
@@ -1188,6 +1203,7 @@ impl Darkroom {
         let photo = loaded.photo.clone();
         let settings = self.settings;
         let effect_seed = self.effect_seed;
+        let display_profile = self.display_profile.clone();
         let job = cx.background_executor().spawn(async move {
             let engine = Engine::new_with_seed(settings, effect_seed)?;
             Ok::<_, String>(
@@ -1199,7 +1215,7 @@ impl Darkroom {
                         Some(&engine),
                         &cancelled,
                     )
-                    .map(render_image),
+                    .map(|image| render_image(image, display_profile.as_deref())),
             )
         });
         cx.spawn_in(window, async move |view, cx| {
@@ -1634,9 +1650,128 @@ impl Darkroom {
             cx.notify();
         }
     }
+
+    fn choose_display_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_open || self.display_profile_loading {
+            return;
+        }
+        self.commit_edit_gesture(cx);
+        self.dialog_open = true;
+        self.display_profile_error = None;
+        cx.notify();
+
+        let revision = self.display_profile_revision;
+        let selection = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择显示器 ICC 配置".into()),
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = match selection.await {
+                Ok(Ok(paths)) => Ok(paths.and_then(|paths| paths.into_iter().next())),
+                Ok(Err(error)) => Err(format!("无法打开文件选择器：{error}")),
+                Err(_) => Err("文件选择器意外关闭".into()),
+            };
+            let _ = cx.update(|window, cx| {
+                view.update(cx, |this, cx| {
+                    this.dialog_open = false;
+                    if this.display_profile_revision == revision {
+                        match result {
+                            Ok(Some(path)) => {
+                                if !is_icc_profile_path(&path) {
+                                    this.display_profile_error =
+                                        Some("请选择 .icc 或 .icm 显示器配置文件".into());
+                                } else {
+                                    this.load_display_profile(path, window, cx);
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(error) => this.display_profile_error = Some(error),
+                        }
+                    }
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+    }
+
+    fn load_display_profile(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let revision = self.display_profile_revision;
+        self.display_profile_loading = true;
+        self.display_profile_error = None;
+        cx.notify();
+
+        let job = cx
+            .background_executor()
+            .spawn(async move { DisplayProfile::load(&path) });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = job.await;
+            let _ = cx.update(|window, cx| {
+                view.update(cx, |this, cx| {
+                    if this.display_profile_revision != revision {
+                        return;
+                    }
+                    this.display_profile_loading = false;
+                    match result {
+                        Ok(profile) => {
+                            this.display_profile = Some(profile);
+                            this.display_profile_error = None;
+                            this.display_profile_revision += 1;
+                            this.refresh_display_profile(window, cx);
+                        }
+                        Err(error) => {
+                            this.display_profile_error = Some(error);
+                            cx.notify();
+                        }
+                    }
+                })
+            });
+        })
+        .detach();
+    }
+
+    fn reset_display_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_open {
+            return;
+        }
+        let had_profile = self.display_profile.take().is_some();
+        let had_error = self.display_profile_error.take().is_some();
+        let was_loading = std::mem::replace(&mut self.display_profile_loading, false);
+        if had_profile || had_error || was_loading {
+            self.display_profile_revision += 1;
+            if had_profile {
+                self.refresh_display_profile(window, cx);
+            } else {
+                cx.notify();
+            }
+        }
+    }
+
+    fn refresh_display_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(loaded) = &mut self.photo {
+            let next = render_image(
+                loaded.original_srgb.clone(),
+                self.display_profile.as_deref(),
+            );
+            let old = std::mem::replace(&mut loaded.original, next);
+            let _ = window.drop_image(old);
+        }
+        self.refresh_cropped_original(window, cx);
+        self.canvas.invalidate(true, window);
+        self.request_preview(window, cx);
+        self.start_detail(window, cx);
+    }
 }
 
-fn render_image(mut image: RgbaImage) -> Arc<RenderImage> {
+pub(super) fn render_image(
+    mut image: RgbaImage,
+    display_profile: Option<&DisplayProfile>,
+) -> Arc<RenderImage> {
+    if let Some(profile) = display_profile {
+        profile.apply_rgba(&mut image);
+    }
     for pixel in image.pixels_mut() {
         pixel.0.swap(0, 2);
     }
