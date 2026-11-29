@@ -1,6 +1,6 @@
 use crate::engine::{
     Engine, GlareField, NegativeKey, OutputColorSpace, OutputTransform, SpatialOrigin,
-    check_cancelled, encode_srgb,
+    apply_unsharp_mask_cancellable, check_cancelled, crop_channels, encode_scan, encode_srgb,
 };
 use image::{
     DynamicImage, ImageBuffer, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Rgb,
@@ -220,6 +220,23 @@ impl CropRect {
         let height = (f64::from(self.height) * scale).round().max(1.) as u32;
         (width, height)
     }
+
+    fn padded(self, pad: u32, (width, height): (u32, u32)) -> Self {
+        let x = self.x.saturating_sub(pad);
+        let y = self.y.saturating_sub(pad);
+        let right = (self.x + self.width).saturating_add(pad).min(width);
+        let bottom = (self.y + self.height).saturating_add(pad).min(height);
+        Self {
+            x,
+            y,
+            width: right - x,
+            height: bottom - y,
+        }
+    }
+
+    fn pixel_index(self, x: u32, y: u32) -> usize {
+        (y - self.y) as usize * self.width as usize + (x - self.x) as usize
+    }
 }
 
 struct Thumbnail {
@@ -359,12 +376,15 @@ struct SpatialTile {
     glare: Option<GlareField>,
 }
 
+enum ExportTile {
+    Unsharpened(SpatialTile),
+    Sharpened(Vec<[f64; 3]>),
+}
+
 impl SpatialTile {
     fn pixel(&self, x: u32, y: u32) -> ([f64; 3], Option<f64>) {
-        let index =
-            (y - self.rect.y) as usize * self.rect.width as usize + (x - self.rect.x) as usize;
         (
-            self.densities[index],
+            self.densities[self.rect.pixel_index(x, y)],
             self.glare.as_ref().map(|field| field.amount(x, y)),
         )
     }
@@ -372,6 +392,49 @@ impl SpatialTile {
     fn render(&self, engine: &Engine, x: u32, y: u32) -> [f64; 3] {
         let (density, glare) = self.pixel(x, y);
         engine.print_negative_with_glare(density, glare)
+    }
+
+    fn sharpen(
+        self,
+        interior: CropRect,
+        (sigma, amount): (f64, f64),
+        cancelled: &AtomicBool,
+        linear_rgb: impl Fn([f64; 3], Option<f64>) -> [f64; 3] + Sync,
+    ) -> Option<Vec<[f64; 3]>> {
+        let Self {
+            rect,
+            densities: mut pixels,
+            glare,
+        } = self;
+        pixels
+            .par_chunks_exact_mut(rect.width as usize)
+            .enumerate()
+            .try_for_each(|(row, pixels)| {
+                check_cancelled(cancelled)?;
+                let y = rect.y + row as u32;
+                for (pixel, x) in pixels.iter_mut().zip(rect.x..rect.x + rect.width) {
+                    *pixel = linear_rgb(*pixel, glare.as_ref().map(|field| field.amount(x, y)));
+                }
+                Ok::<_, ()>(())
+            })
+            .ok()?;
+        apply_unsharp_mask_cancellable(
+            &mut pixels,
+            rect.width as usize,
+            rect.height as usize,
+            sigma,
+            amount,
+            cancelled,
+        )?;
+        crop_channels(
+            pixels,
+            rect.width as usize,
+            (interior.x - rect.x) as usize,
+            (interior.y - rect.y) as usize,
+            interior.width as usize,
+            interior.height as usize,
+            cancelled,
+        )
     }
 }
 
@@ -1027,7 +1090,8 @@ impl Photo {
         let max_side = max_side.max(1);
         let spatial = engine.is_some_and(Engine::has_spatial_effects);
         let longest_side = rect.width.max(rect.height);
-        if !spatial && longest_side <= max_side {
+        let unsharp = engine.and_then(Engine::unsharp_mask).is_some();
+        if !spatial && !unsharp && longest_side <= max_side {
             return render_linear_display(rect.width, rect.height, engine, cancelled, |x, y| {
                 linear_pixel(&self.linear, rotation, rect.x + x, rect.y + y).map(f64::from)
             });
@@ -1042,7 +1106,7 @@ impl Photo {
                     engine, rect, width, height, &densities, cancelled,
                 );
             }
-            if spatial {
+            if spatial || unsharp {
                 let densities = self
                     .spatial_preview_densities(max_side, rotation, crop, rect, engine, cancelled)?;
                 return render_preview_densities(
@@ -1087,7 +1151,12 @@ impl Photo {
         };
         let sample_x = |x| sample_coordinate(region.x, x, width);
         let sample_y = |y| sample_coordinate(region.y, y, height);
-        if let Some(engine) = engine.filter(|engine| engine.has_spatial_effects()) {
+        let unsharp = engine
+            .and_then(Engine::unsharp_mask)
+            .map(|(sigma, amount)| (sigma / f64::from(region.stride), amount));
+        if let Some(engine) =
+            engine.filter(|engine| engine.has_spatial_effects() || unsharp.is_some())
+        {
             let pixel_um = self.full_pixel_size_um(engine) * f64::from(region.stride);
             let x = sample_x(0);
             let y = sample_y(0);
@@ -1098,6 +1167,17 @@ impl Photo {
                 height: sample_y(region.height - 1) - y + 1,
             };
             let pad = engine.spatial_padding_px(pixel_um);
+            if let Some(mask @ (sigma, _)) = unsharp {
+                let expanded = interior.padded(engine.unsharp_padding_px(sigma), (width, height));
+                let tile =
+                    self.develop_spatial_tile(grid, expanded, pad, pixel_um, engine, cancelled)?;
+                let pixels = tile.sharpen(interior, mask, cancelled, |density, glare| {
+                    engine.linear_output(density, glare)
+                })?;
+                return render_display(region.width, region.height, cancelled, |x, y| {
+                    encode_scan(pixels[interior.pixel_index(sample_x(x), sample_y(y))])
+                });
+            }
             let tile =
                 self.develop_spatial_tile(grid, interior, pad, pixel_um, engine, cancelled)?;
             return render_display(region.width, region.height, cancelled, |x, y| {
@@ -1140,19 +1220,7 @@ impl Photo {
         engine: &Engine,
         cancelled: &AtomicBool,
     ) -> Option<SpatialTile> {
-        let (width, height) = grid.dimensions();
-        let x = interior.x.saturating_sub(pad);
-        let y = interior.y.saturating_sub(pad);
-        let right = (interior.x + interior.width).saturating_add(pad).min(width);
-        let bottom = (interior.y + interior.height)
-            .saturating_add(pad)
-            .min(height);
-        let rect = CropRect {
-            x,
-            y,
-            width: right - x,
-            height: bottom - y,
-        };
+        let rect = interior.padded(pad, grid.dimensions());
         let densities = self.sample_grid(grid, rect, cancelled)?;
         let densities = engine.develop_negative_tile_cancellable(
             densities,
@@ -1275,7 +1343,7 @@ impl Photo {
             stride: 1,
         };
         let output_samples: &mut [T] = output.as_mut();
-        if engine.has_spatial_effects() {
+        if engine.has_spatial_effects() || engine.unsharp_mask().is_some() {
             self.render_spatial_export(
                 grid,
                 engine,
@@ -1319,9 +1387,12 @@ impl Photo {
         let crop = grid.crop;
         let pixel_um = self.full_pixel_size_um(engine);
         let pad = engine.spatial_padding_px(pixel_um);
-        let base = (pad.saturating_mul(2)).clamp(512, 2048);
+        let unsharp = engine.unsharp_mask();
+        let scan_pad = unsharp.map_or(0, |(sigma, _)| engine.unsharp_padding_px(sigma));
+        let total_pad = pad.saturating_add(scan_pad);
+        let base = (total_pad.saturating_mul(2)).clamp(512, 2048);
         let tile_side = |size: u32| {
-            if pad >= size.saturating_sub(base) {
+            if total_pad >= size.saturating_sub(base) {
                 // When padding reaches almost across an axis, render that axis
                 // in one pass to avoid nearly identical padded buffers.
                 size
@@ -1368,10 +1439,15 @@ impl Photo {
 
         // Developed pixels, DIR silver densities, and filter scratch. Limit
         // concurrent tiles according to their padded footprint.
-        let padded_side = |tile: u32, size| tile.saturating_add(pad.saturating_mul(2)).min(size);
+        let padded_side =
+            |tile: u32, size| tile.saturating_add(total_pad.saturating_mul(2)).min(size);
         let padded_pixels = u64::from(padded_side(tile_width, crop.width))
             * u64::from(padded_side(tile_height, crop.height));
-        let tile_bytes = padded_pixels.saturating_mul(engine.spatial_tile_bytes_per_pixel());
+        // The unsharp pass holds RGB and up to three input/output channel pairs.
+        let bytes_per_pixel = engine
+            .spatial_tile_bytes_per_pixel()
+            .max(if unsharp.is_some() { 72 } else { 0 });
+        let tile_bytes = padded_pixels.saturating_mul(bytes_per_pixel);
         let workers = (SCRATCH_BUDGET_BYTES / tile_bytes).max(1) as usize;
         for batch in tiles.chunks_mut(workers) {
             batch.par_iter_mut().try_for_each(|(interior, rows)| {
@@ -1379,13 +1455,23 @@ impl Photo {
                 let tile = self
                     .develop_spatial_tile(
                         grid,
-                        *interior,
+                        interior.padded(scan_pad, grid.dimensions()),
                         pad,
                         pixel_um,
                         engine,
                         &progress.cancelled,
                     )
                     .ok_or_else(|| CANCELLED.to_owned())?;
+                let tile = if let Some(mask) = unsharp {
+                    let pixels = tile
+                        .sharpen(*interior, mask, &progress.cancelled, |density, glare| {
+                            engine.linear_output_in(density, glare, transform)
+                        })
+                        .ok_or_else(|| CANCELLED.to_owned())?;
+                    ExportTile::Sharpened(pixels)
+                } else {
+                    ExportTile::Unsharpened(tile)
+                };
                 rows.par_iter_mut()
                     .zip((interior.y..interior.y + interior.height).into_par_iter())
                     .try_for_each(|(row, y)| {
@@ -1393,9 +1479,15 @@ impl Photo {
                         for (x, dst) in
                             (interior.x..interior.x + interior.width).zip(row.chunks_exact_mut(3))
                         {
-                            let (density, glare) = tile.pixel(x, y);
-                            let samples =
-                                engine.print_negative_with_output(density, glare, transform);
+                            let samples = match &tile {
+                                ExportTile::Sharpened(pixels) => {
+                                    transform.encode_rgb(pixels[interior.pixel_index(x, y)])
+                                }
+                                ExportTile::Unsharpened(tile) => {
+                                    let (density, glare) = tile.pixel(x, y);
+                                    engine.print_negative_with_output(density, glare, transform)
+                                }
+                            };
                             dst.copy_from_slice(&samples.map(quantize));
                         }
                         Ok::<_, String>(())
@@ -1441,6 +1533,24 @@ fn render_preview_densities(
         0..height,
         cancelled,
     )?;
+    if let Some((sigma, amount)) = engine.unsharp_mask() {
+        let scale = f64::from(width.max(height)) / f64::from(crop.width.max(crop.height));
+        let rect = CropRect::full(width, height);
+        let tile = SpatialTile {
+            rect,
+            densities: densities.to_vec(),
+            glare,
+        };
+        let pixels = tile.sharpen(
+            rect,
+            (sigma * scale, amount),
+            cancelled,
+            |density, glare| engine.linear_output(density, glare),
+        )?;
+        return render_display(width, height, cancelled, |x, y| {
+            encode_scan(pixels[rect.pixel_index(x, y)])
+        });
+    }
     render_display(width, height, cancelled, |x, y| {
         engine.print_negative_with_glare(
             densities[y as usize * width as usize + x as usize],

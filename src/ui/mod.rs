@@ -20,8 +20,9 @@ use gpui::{Context, FocusHandle, PathPromptOptions, Point, RenderImage, ScrollHa
 use image::{Frame, RgbaImage};
 use layout::{
     FilmCategory, PaperCategory, is_icc_profile_path, next_effect_seed,
-    print_advanced_controls_disabled_transition, spatial_controls_disabled_transition,
-    sync_film_category, sync_paper_category,
+    print_advanced_controls_disabled_transition, scanner_bw_applicable,
+    scanner_controls_disabled_transition, spatial_controls_disabled_transition, sync_film_category,
+    sync_paper_category,
 };
 use load::{LoadInput, LoadOutcome, LoadQueue, LoadRequest, LoadedPhoto};
 use std::{
@@ -63,6 +64,7 @@ pub(crate) struct Darkroom {
     print_advanced_expanded: bool,
     print_rgb_gamma_expanded: bool,
     spatial_expanded: bool,
+    scanner_expanded: bool,
     metering_method: MeteringMethod,
     metering_picker_open: bool,
     metered_ev: Option<f64>,
@@ -170,6 +172,7 @@ impl Darkroom {
             print_advanced_expanded: false,
             print_rgb_gamma_expanded: false,
             spatial_expanded: false,
+            scanner_expanded: false,
             metering_method: MeteringMethod::CenterWeighted,
             metering_picker_open: false,
             metered_ev: None,
@@ -554,6 +557,15 @@ impl Darkroom {
         self.commit_edit_gesture(cx);
         self.spatial_expanded = !self.spatial_expanded;
         if !self.spatial_expanded {
+            window.focus(&self.focus);
+        }
+        cx.notify();
+    }
+
+    fn toggle_scanner_expanded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit_gesture(cx);
+        self.scanner_expanded = !self.scanner_expanded;
+        if !self.scanner_expanded {
             window.focus(&self.focus);
         }
         cx.notify();
@@ -1047,6 +1059,7 @@ impl Darkroom {
                 self.settings.output_path,
                 settings.output_path,
             )
+            || scanner_controls_disabled_transition(self.settings, settings)
         {
             window.focus(&self.focus);
         }
@@ -1192,6 +1205,45 @@ impl Darkroom {
         }
         self.commit_edit_gesture(cx);
         self.effect_seed = next_effect_seed(self.effect_seed);
+        self.record_history();
+        self.request_preview(window, cx);
+    }
+
+    fn toggle_white_correction(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !scanner_bw_applicable(
+            self.settings.output_path,
+            FILM_INFOS[self.settings.film].kind,
+        ) {
+            return;
+        }
+        self.commit_edit_gesture(cx);
+        let mut settings = self.settings;
+        settings.scanner.white_correction = !settings.scanner.white_correction;
+        self.set_settings(settings, window);
+        self.record_history();
+        self.request_preview(window, cx);
+    }
+
+    fn toggle_black_correction(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !scanner_bw_applicable(
+            self.settings.output_path,
+            FILM_INFOS[self.settings.film].kind,
+        ) {
+            return;
+        }
+        self.commit_edit_gesture(cx);
+        let mut settings = self.settings;
+        settings.scanner.black_correction = !settings.scanner.black_correction;
+        self.set_settings(settings, window);
+        self.record_history();
+        self.request_preview(window, cx);
+    }
+
+    fn toggle_unsharp_mask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit_gesture(cx);
+        let mut settings = self.settings;
+        settings.scanner.unsharp_enabled = !settings.scanner.unsharp_enabled;
+        self.set_settings(settings, window);
         self.record_history();
         self.request_preview(window, cx);
     }
@@ -1881,6 +1933,13 @@ fn reset_settings_for_path(mut settings: Settings) -> Settings {
         settings.print_curve_morph = defaults.print_curve_morph;
     }
     settings.spatial = defaults.spatial;
+    if scanner_bw_applicable(settings.output_path, FILM_INFOS[settings.film].kind) {
+        settings.scanner = defaults.scanner;
+    } else {
+        settings.scanner.unsharp_enabled = defaults.scanner.unsharp_enabled;
+        settings.scanner.unsharp_sigma = defaults.scanner.unsharp_sigma;
+        settings.scanner.unsharp_amount = defaults.scanner.unsharp_amount;
+    }
     settings
 }
 
@@ -1968,7 +2027,9 @@ mod tests {
 
     #[test]
     fn reset_settings_resets_print_advanced_in_print_mode_and_preserves_it_in_direct_scan() {
-        use crate::engine::{PreflashSettings, PrintCurveMorphSettings, SpatialSettings};
+        use crate::engine::{
+            FilmKind, PreflashSettings, PrintCurveMorphSettings, ScannerSettings, SpatialSettings,
+        };
 
         let custom_preflash = PreflashSettings {
             exposure: 0.045,
@@ -1988,6 +2049,15 @@ mod tests {
             halation_enabled: true,
             ..SpatialSettings::default()
         };
+        let custom_scanner = ScannerSettings {
+            white_correction: true,
+            black_correction: true,
+            white_level: 0.92,
+            black_level: 0.05,
+            unsharp_enabled: true,
+            unsharp_sigma: 1.4,
+            unsharp_amount: 1.1,
+        };
 
         let print_edited = Settings {
             film: 2,
@@ -2001,7 +2071,9 @@ mod tests {
             preflash: custom_preflash,
             print_curve_morph: custom_morph,
             spatial: custom_spatial,
+            scanner: custom_scanner,
         };
+        assert_eq!(FILM_INFOS[print_edited.film].kind, FilmKind::Negative);
         let print_reset = reset_settings_for_path(print_edited);
         assert_eq!(print_reset.film, 2);
         assert_eq!(print_reset.paper, 3);
@@ -2017,7 +2089,9 @@ mod tests {
             PrintCurveMorphSettings::default()
         );
         assert_eq!(print_reset.spatial, SpatialSettings::default());
+        assert_eq!(print_reset.scanner, ScannerSettings::default());
 
+        // Negative DirectScan preserves inactive print and B/W scanner fields, while resetting USM.
         let scan_edited = Settings {
             output_path: OutputPath::DirectScan,
             ..print_edited
@@ -2032,5 +2106,35 @@ mod tests {
         assert_eq!(scan_reset.preflash, custom_preflash);
         assert_eq!(scan_reset.print_curve_morph, custom_morph);
         assert_eq!(scan_reset.spatial, SpatialSettings::default());
+        assert_eq!(
+            scan_reset.scanner,
+            ScannerSettings {
+                white_correction: true,
+                black_correction: true,
+                white_level: 0.92,
+                black_level: 0.05,
+                ..ScannerSettings::default()
+            }
+        );
+
+        // Positive DirectScan resets all scanner fields (both B/W and USM) while preserving print fields.
+        let positive_film = FILM_INFOS
+            .iter()
+            .position(|film| film.kind == FilmKind::Positive)
+            .unwrap();
+        let positive_scan_edited = Settings {
+            film: positive_film,
+            output_path: OutputPath::DirectScan,
+            ..print_edited
+        };
+        let positive_scan_reset = reset_settings_for_path(positive_scan_edited);
+        assert_eq!(positive_scan_reset.film, positive_film);
+        assert_eq!(positive_scan_reset.output_path, OutputPath::DirectScan);
+        assert_eq!(positive_scan_reset.camera_ev, 0.0);
+        assert_eq!(positive_scan_reset.print_ev, -0.75);
+        assert_eq!(positive_scan_reset.preflash, custom_preflash);
+        assert_eq!(positive_scan_reset.print_curve_morph, custom_morph);
+        assert_eq!(positive_scan_reset.spatial, SpatialSettings::default());
+        assert_eq!(positive_scan_reset.scanner, ScannerSettings::default());
     }
 }

@@ -1340,6 +1340,147 @@ fn grain_settings_round_trip_and_seed_belongs_to_the_edit_record() {
 }
 
 #[test]
+fn scanner_settings_round_trip_in_v1_records_and_presets() {
+    let directory = tempdir().unwrap();
+    let record_path = directory.path().join(RECORD_NAME);
+    let preset_path = directory.path().join(PRESET_NAME);
+    let mut recipe = record(directory.path().join("source.tif"));
+    let active = ScannerSettings {
+        white_correction: true,
+        black_correction: true,
+        white_level: 0.96,
+        black_level: 0.02,
+        unsharp_enabled: true,
+        unsharp_sigma: 3.5,
+        unsharp_amount: 1.2,
+    };
+    for (path, scanner) in [
+        (OutputPath::Print, ScannerSettings::default()),
+        (OutputPath::Print, active),
+        (OutputPath::DirectScan, active),
+    ] {
+        recipe.parameters.settings.output_path = path;
+        recipe.parameters.settings.scanner = scanner;
+        let preset = EditPreset::from_parameters(recipe.parameters);
+        recipe.write(&record_path, true).unwrap();
+        preset.write(&preset_path, None, true).unwrap();
+        assert_eq!(
+            EditRecord::read(&record_path).unwrap().parameters,
+            recipe.parameters
+        );
+        assert_eq!(EditPreset::read(&preset_path).unwrap(), preset);
+        for file in [&record_path, &preset_path] {
+            let stored: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+            assert_eq!(stored["version"], 1);
+            assert_eq!(
+                stored["settings"].get("scanner").is_none(),
+                scanner.is_default()
+            );
+        }
+    }
+
+    for file in [&record_path, &preset_path] {
+        let bytes = fs::read(file).unwrap();
+        let mut stored: Value = serde_json::from_slice(&bytes).unwrap();
+        stored["settings"]["scanner"] = json!({"unsharp_enabled": true});
+        fs::write(file, serde_json::to_vec(&stored).unwrap()).unwrap();
+    }
+    let expected = ScannerSettings {
+        unsharp_enabled: true,
+        ..ScannerSettings::default()
+    };
+    assert_eq!(
+        EditRecord::read(&record_path)
+            .unwrap()
+            .parameters
+            .settings
+            .scanner,
+        expected
+    );
+    assert_eq!(
+        EditPreset::read(&preset_path).unwrap().settings.scanner,
+        expected
+    );
+
+    for invalid in [
+        json!({"white_level": -0.01}),
+        json!({"black_level": 1.01}),
+        json!({"unsharp_sigma": 5.01}),
+        json!({"unsharp_amount": -0.01}),
+        json!({"white_correction": true, "black_correction": true, "white_level": 0.02, "black_level": 0.02}),
+        json!({"scanner_sigma_typo": 0.7}),
+    ] {
+        for file in [&record_path, &preset_path] {
+            let mut stored: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+            stored["settings"]["scanner"] = invalid.clone();
+            fs::write(file, serde_json::to_vec(&stored).unwrap()).unwrap();
+        }
+        assert!(EditRecord::read(&record_path).is_err(), "{invalid}");
+        assert!(EditPreset::read(&preset_path).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn scanner_engine_rejects_invalid_levels_and_sharpening_ranges() {
+    use crate::engine::Engine;
+
+    for scanner in [
+        ScannerSettings {
+            white_level: f64::NAN,
+            ..ScannerSettings::default()
+        },
+        ScannerSettings {
+            black_level: -0.01,
+            ..ScannerSettings::default()
+        },
+        ScannerSettings {
+            unsharp_sigma: 5.01,
+            ..ScannerSettings::default()
+        },
+        ScannerSettings {
+            unsharp_amount: f64::INFINITY,
+            ..ScannerSettings::default()
+        },
+        ScannerSettings {
+            white_correction: true,
+            white_level: 0.0,
+            ..ScannerSettings::default()
+        },
+    ] {
+        assert!(
+            Engine::new(Settings {
+                scanner,
+                ..Settings::default()
+            })
+            .is_err()
+        );
+    }
+    for white_level in [0.02, 0.01] {
+        let scanner = ScannerSettings {
+            white_correction: true,
+            black_correction: true,
+            white_level,
+            black_level: 0.02,
+            ..ScannerSettings::default()
+        };
+        let positive = Settings {
+            film: 4,
+            output_path: OutputPath::DirectScan,
+            scanner,
+            ..Settings::default()
+        };
+        assert!(Engine::new(positive).is_err_and(|error| error.contains("扫描白位必须大于黑位")));
+        assert!(
+            Engine::new(Settings {
+                film: 0,
+                ..positive
+            })
+            .is_ok()
+        );
+    }
+}
+
+#[test]
 fn spatial_bounds_are_shared_by_engine_records_and_presets() {
     let directory = tempdir().unwrap();
     let record_path = directory.path().join(RECORD_NAME);

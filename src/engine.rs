@@ -1,6 +1,7 @@
 //! Deterministic simulation of film development, optical printing, and scanning.
 
 mod calibration;
+mod color_ref;
 mod gamut;
 mod grain;
 mod morph;
@@ -17,6 +18,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) use spatial::GlareField;
+pub(crate) use spatial::apply_unsharp_mask_cancellable;
 
 use calibration::{
     ENLARGER, FILM_CALIBRATIONS, NEUTRAL_FILTERS, OUTPUT_CALIBRATIONS, PAPER_CALIBRATIONS,
@@ -517,6 +519,68 @@ impl PrintCurveMorphSettings {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScannerSettings {
+    pub white_correction: bool,
+    pub black_correction: bool,
+    pub white_level: f64,
+    pub black_level: f64,
+    pub unsharp_enabled: bool,
+    pub unsharp_sigma: f64,
+    pub unsharp_amount: f64,
+}
+
+impl Default for ScannerSettings {
+    fn default() -> Self {
+        Self {
+            white_correction: false,
+            black_correction: false,
+            white_level: 0.98,
+            black_level: 0.01,
+            unsharp_enabled: false,
+            unsharp_sigma: 0.7,
+            unsharp_amount: 0.7,
+        }
+    }
+}
+
+impl ScannerSettings {
+    pub fn is_default(self) -> bool {
+        self == Self::default()
+    }
+
+    pub fn has_black_white_correction(self) -> bool {
+        self.white_correction || self.black_correction
+    }
+
+    pub fn is_unsharp_active(self) -> bool {
+        self.unsharp_enabled && self.unsharp_sigma > 0.0 && self.unsharp_amount > 0.0
+    }
+}
+
+impl ScannerSettings {
+    pub(crate) fn validate(self, check_level_order: bool) -> Result<(), String> {
+        for (name, value, max) in [
+            ("扫描白位", self.white_level, 1.0),
+            ("扫描黑位", self.black_level, 1.0),
+            ("扫描锐化半径", self.unsharp_sigma, 5.0),
+            ("扫描锐化强度", self.unsharp_amount, 3.0),
+        ] {
+            if !(0.0..=max).contains(&value) {
+                return Err(format!("{name}必须在 0–{max} 范围内"));
+            }
+        }
+        if check_level_order
+            && self.white_correction
+            && self.black_correction
+            && self.white_level <= self.black_level
+        {
+            return Err("扫描白位必须大于黑位".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     pub film: usize,
     pub paper: usize,
@@ -532,6 +596,7 @@ pub struct Settings {
     pub preflash: PreflashSettings,
     pub print_curve_morph: PrintCurveMorphSettings,
     pub spatial: SpatialSettings,
+    pub scanner: ScannerSettings,
 }
 
 impl Default for Settings {
@@ -548,6 +613,7 @@ impl Default for Settings {
             preflash: Default::default(),
             print_curve_morph: Default::default(),
             spatial: SpatialSettings::default(),
+            scanner: ScannerSettings::default(),
         }
     }
 }
@@ -642,8 +708,7 @@ impl OutputTransform {
         self.gamut.compress(rgb)
     }
 
-    fn apply(&self, xyz: Channels, illuminant: ViewingIlluminant) -> Channels {
-        let linear = self.to_linear_rgb(xyz, illuminant);
+    pub(crate) fn encode_rgb(&self, linear: Channels) -> Channels {
         if let Some(encode) = self.encode {
             // The reference encodes with RGB_to_RGB, which composes the
             // published forward and inverse matrices before applying the CCTF.
@@ -666,6 +731,7 @@ struct FilmCalibration {
     density_curves_layers: &'static [u8; LAYER_CURVE_BYTES],
     dyes: &'static [(usize, [f64; 4])],
     base_density: &'static [(usize, f64)],
+    base_density_mean: f64,
     couplers: Matrix,
     halation_first_sigma_um: Channels,
     halation_strength: Channels,
@@ -678,6 +744,8 @@ struct PaperCalibration {
     illuminant_xyz: Channels,
     viewing_illuminant: ViewingIlluminant,
     curve: &'static Curve,
+    raw_curve: &'static [[f64; 3]],
+    base_density_mean: f64,
     curve_model: PaperCurveModel,
     sensitivity: &'static [Channels; 81],
     scan_bands: &'static [([f64; 4], Channels)],
@@ -698,6 +766,7 @@ struct SpectralBand {
 pub(crate) struct NegativeKey {
     film: usize,
     camera_scale_bits: u64,
+    filming_bw_scale_bits: u64,
     spatial: Option<SpatialNegativeKey>,
 }
 
@@ -740,6 +809,9 @@ pub struct Engine {
     film_index: usize,
     film: &'static FilmCalibration,
     camera_scale: f64,
+    filming_bw_scale: f64,
+    scanner: ScannerSettings,
+    color_reference: Option<color_ref::Correction>,
     spatial: SpatialSettings,
     effect_seed: u64,
     grain: Option<grain::Grain>,
@@ -766,6 +838,7 @@ struct Printer {
     paper: &'static PaperCalibration,
     paper_curve: Cow<'static, [[f64; 4]]>,
     print_scale: f64,
+    bw_print_scale: f64,
     print_normalization: f64,
     enlarger: Vec<SpectralBand>,
     raw_preflash: Channels,
@@ -783,12 +856,14 @@ impl Engine {
         let film = FILM_CALIBRATIONS
             .get(settings.film)
             .ok_or_else(|| format!("Unknown film index {}", settings.film))?;
+        let bw_applicable = settings.output_path == OutputPath::Print || film.positive;
+        settings.scanner.validate(bw_applicable)?;
         let camera_scale = settings.camera_ev.exp2();
         if !camera_scale.is_finite() || camera_scale <= 0.0 {
             return Err("Camera exposure is outside the supported range".into());
         }
 
-        let (output, viewing_illuminant) = match settings.output_path {
+        let (mut output, viewing_illuminant) = match settings.output_path {
             OutputPath::Print => {
                 let printer = Printer::new(settings, film, camera_scale)?;
                 let scanner = build_scanner(printer.paper.scan_bands);
@@ -802,6 +877,18 @@ impl Engine {
                 film.viewing_illuminant,
             ),
         };
+        let mut filming_bw_scale = 1.0;
+        let color_reference = if bw_applicable && settings.scanner.has_black_white_correction() {
+            let (correction, exposure_scale) =
+                color_ref::calculate(settings.scanner, film, &output)?;
+            match &mut output {
+                OutputStage::Print { printer, .. } => printer.bw_print_scale = exposure_scale,
+                OutputStage::DirectScan { .. } => filming_bw_scale = exposure_scale,
+            }
+            Some(correction)
+        } else {
+            None
+        };
         let (film_curve, film_curve_before_couplers, film_maxima) =
             film_curves(film.curve, &film.couplers, film.positive);
         let grain = settings
@@ -813,6 +900,9 @@ impl Engine {
             film_index: settings.film,
             film,
             camera_scale,
+            filming_bw_scale,
+            scanner: settings.scanner,
+            color_reference,
             spatial: settings.spatial,
             effect_seed,
             grain,
@@ -875,6 +965,17 @@ impl Engine {
         self.has_active_film_spatial_effects() || self.has_active_print_glare()
     }
 
+    /// Scanner sharpening at full image resolution.
+    pub(crate) fn unsharp_mask(&self) -> Option<(f64, f64)> {
+        self.scanner
+            .is_unsharp_active()
+            .then_some((self.scanner.unsharp_sigma, self.scanner.unsharp_amount))
+    }
+
+    pub(crate) fn unsharp_padding_px(&self, sigma: f64) -> u32 {
+        spatial::unsharp_padding_px(sigma)
+    }
+
     pub fn film_format_mm(&self) -> f64 {
         self.spatial.film_format_mm
     }
@@ -910,6 +1011,7 @@ impl Engine {
         NegativeKey {
             film: self.film_index,
             camera_scale_bits: self.camera_scale.to_bits(),
+            filming_bw_scale_bits: self.filming_bw_scale.to_bits(),
             spatial: spatial
                 .has_active_film_effects()
                 .then(|| SpatialNegativeKey {
@@ -1002,7 +1104,7 @@ impl Engine {
             cancelled,
         )?;
         if self.spatial.has_active_dir_diffusion() {
-            map_pixels(pixels, cancelled, |pixel| pixel.map(log_exposure))?;
+            map_pixels(pixels, cancelled, |pixel| self.film_raw_to_log(pixel))?;
             self.diffuse_negative_density_cancellable(
                 pixels,
                 width,
@@ -1012,7 +1114,7 @@ impl Engine {
             )?;
         } else {
             map_pixels(pixels, cancelled, |pixel| {
-                self.negative_density(pixel.map(log_exposure))
+                self.negative_density(self.film_raw_to_log(pixel))
             })?;
         }
         if let Some(grain) = &self.grain {
@@ -1110,7 +1212,7 @@ impl Engine {
 
         // Stage 2: log exposure + DIR coupler development (point-wise or diffused).
         if self.spatial.has_active_dir_diffusion() {
-            map_pixels(&mut pixels, cancelled, |pixel| pixel.map(log_exposure))?;
+            map_pixels(&mut pixels, cancelled, |pixel| self.film_raw_to_log(pixel))?;
             self.diffuse_negative_density_cancellable(
                 &mut pixels,
                 rw as usize,
@@ -1124,7 +1226,7 @@ impl Engine {
             // Shrink to the grain halo before point-wise development and grain.
             pixels = shrink(pixels, &mut rx, &mut ry, &mut rw, &mut rh, grain_pad)?;
             map_pixels(&mut pixels, cancelled, |pixel| {
-                self.negative_density(pixel.map(log_exposure))
+                self.negative_density(self.film_raw_to_log(pixel))
             })?;
         }
 
@@ -1192,7 +1294,11 @@ impl Engine {
         encode_scan(self.linear_output(film_density, glare_amount))
     }
 
-    fn linear_output(&self, film_density: Channels, glare_amount: Option<f64>) -> Channels {
+    pub(crate) fn linear_output(
+        &self,
+        film_density: Channels,
+        glare_amount: Option<f64>,
+    ) -> Channels {
         self.preview_gamut
             .compress(self.scan_negative(film_density, glare_amount))
     }
@@ -1203,7 +1309,16 @@ impl Engine {
         glare_amount: Option<f64>,
         output: &OutputTransform,
     ) -> [f64; 3] {
-        output.apply(
+        output.encode_rgb(self.linear_output_in(film_density, glare_amount, output))
+    }
+
+    pub(crate) fn linear_output_in(
+        &self,
+        film_density: Channels,
+        glare_amount: Option<f64>,
+        output: &OutputTransform,
+    ) -> Channels {
+        output.to_linear_rgb(
             self.scan_negative_xyz(film_density, glare_amount),
             self.viewing_illuminant,
         )
@@ -1217,23 +1332,33 @@ impl Engine {
     }
 
     fn scan_negative_xyz(&self, film_density: Channels, glare_amount: Option<f64>) -> Channels {
+        let correct = |xyz| {
+            self.color_reference
+                .map_or(xyz, |correction| correction.apply(xyz))
+        };
         match &self.output {
             OutputStage::Print { printer, scanner } => {
                 let print_log = printer.print_log_exposure(film_density);
-                let mut xyz = scan_xyz(scanner, printer.paper_density(print_log));
+                let mut xyz = correct(scan_xyz(scanner, printer.paper_density(print_log)));
                 if let Some(amount) = glare_amount {
                     xyz = printer.paper.add_glare(xyz, amount);
                 }
                 xyz
             }
-            OutputStage::DirectScan { scanner } => scan_xyz(scanner, film_density),
+            OutputStage::DirectScan { scanner } => correct(scan_xyz(scanner, film_density)),
         }
     }
 
     fn film_log_exposure(&self, linear_srgb: Channels) -> Channels {
-        self.film
-            .raw(linear_srgb)
-            .map(|raw| log_exposure(raw * self.camera_scale))
+        self.film_raw_to_log(
+            self.film
+                .raw(linear_srgb)
+                .map(|raw| raw * self.camera_scale),
+        )
+    }
+
+    fn film_raw_to_log(&self, raw: Channels) -> Channels {
+        raw.map(|value| log_exposure(value * self.filming_bw_scale))
     }
 
     fn negative_density(&self, film_log: Channels) -> Channels {
@@ -1337,7 +1462,7 @@ fn map_pixels(
     check_cancelled(cancelled).ok()
 }
 
-fn crop_channels(
+pub(crate) fn crop_channels(
     pixels: Vec<Channels>,
     width: usize,
     offset_x: usize,
@@ -1423,19 +1548,28 @@ impl Printer {
             paper,
             paper_curve,
             print_scale,
+            bw_print_scale: 1.0,
             print_normalization,
             enlarger,
             raw_preflash: raw_preflash(settings.preflash, film, paper, neutral),
         })
     }
 
-    fn print_log_exposure(&self, negative: Channels) -> Channels {
+    fn enlarger_raw(&self, negative: Channels) -> Channels {
         let raw = integrate(&self.enlarger, negative);
         array::from_fn(|c| {
             let preflashed = raw[c] * self.print_normalization + self.raw_preflash[c];
-            let normalized = preflashed.max(0.0) + EXPOSURE_FLOOR;
-            log_exposure(normalized * self.print_scale)
+            preflashed.max(0.0) + EXPOSURE_FLOOR
         })
+    }
+
+    fn enlarger_log_raw(&self, negative: Channels) -> Channels {
+        self.enlarger_raw(negative).map(f64::log10)
+    }
+
+    fn print_log_exposure(&self, negative: Channels) -> Channels {
+        self.enlarger_raw(negative)
+            .map(|normalized| log_exposure(normalized * self.print_scale * self.bw_print_scale))
     }
 
     fn paper_density(&self, print_log: Channels) -> Channels {
@@ -1652,7 +1786,7 @@ fn read_f32(table: &[u8], index: usize) -> f64 {
     f32::from_le_bytes(table[start..start + size_of::<f32>()].try_into().unwrap()) as f64
 }
 
-fn encode_scan(linear: Channels) -> Channels {
+pub(crate) fn encode_scan(linear: Channels) -> Channels {
     // The reference encodes through its published sRGB matrices, whose rounded
     // coefficients compose to a near-identity matrix.
     matrix_vector(&OUTPUT_CALIBRATIONS[0].encoding_matrix, linear).map(encode_srgb)

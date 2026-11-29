@@ -6,8 +6,8 @@ use std::{
 use super::{
     Channels, Engine, FILM_CALIBRATIONS, FILM_INFOS, FilmKind, OUTPUT_CALIBRATIONS,
     OutputColorSpace, OutputPath, OutputStage, PAPER_CALIBRATIONS, PAPER_INFOS, PreflashSettings,
-    PrintCurveMorphSettings, Printer, Settings, SpatialOrigin, SpatialSettings, encode_scan,
-    encode_srgb,
+    PrintCurveMorphSettings, Printer, ScannerSettings, Settings, SpatialOrigin, SpatialSettings,
+    apply_unsharp_mask_cancellable, encode_scan, encode_srgb,
     gamut::{ScanGamut, historical_baseline},
     inhibitor, interpolate, log_exposure, matrix_vector, scan_xyz,
 };
@@ -26,6 +26,131 @@ const BASELINES: [&str; 5] = [
 ];
 const ABS_TOLERANCE: f64 = 1e-6;
 const REL_TOLERANCE: f64 = 1.5e-3;
+
+#[test]
+fn scanner_black_white_matches_python() {
+    let mut active = None;
+    let mut engines = None;
+    let mut max_error = 0.0_f64;
+    let fixture = include_str!("reference_scanner_bw.csv");
+    for row in fixture.lines().skip(1) {
+        let columns: Vec<_> = row.split(',').collect();
+        let case = &columns[..12];
+        let number = |i: usize| columns[i].parse::<f64>().unwrap();
+        if active.as_deref() != Some(case) {
+            let settings = Settings {
+                film: columns[0].parse().unwrap(),
+                paper: columns[1].parse().unwrap(),
+                output_path: if columns[2] == "1" {
+                    OutputPath::DirectScan
+                } else {
+                    OutputPath::Print
+                },
+                camera_ev: number(3),
+                print_ev: number(4),
+                preflash: PreflashSettings {
+                    exposure: number(5),
+                    yellow: number(6),
+                    magenta: number(7),
+                },
+                scanner: ScannerSettings {
+                    white_correction: columns[8] == "1",
+                    black_correction: columns[9] == "1",
+                    white_level: number(10),
+                    black_level: number(11),
+                    ..ScannerSettings::default()
+                },
+                ..Settings::default()
+            };
+            let baseline = (settings.output_path == OutputPath::DirectScan && settings.film == 0)
+                .then(|| {
+                    Engine::new(Settings {
+                        scanner: ScannerSettings::default(),
+                        ..settings
+                    })
+                    .unwrap()
+                });
+            engines = Some((Engine::new(settings).unwrap(), baseline));
+            active = Some(case.to_vec());
+        }
+        let input = [number(13), number(14), number(15)];
+        let sample = |engine: &Engine| match columns[12] {
+            "film_log" => engine.film_log_exposure(input),
+            "print_log" => {
+                let OutputStage::Print { printer, .. } = &engine.output else {
+                    panic!("Expected a printer");
+                };
+                printer.print_log_exposure(engine.develop_negative(input))
+            }
+            "linear" => engine.linear_output(engine.develop_negative(input), None),
+            stage => panic!("Unknown stage {stage}"),
+        };
+        let (engine, baseline) = engines.as_ref().unwrap();
+        let actual = sample(engine);
+        if let Some(baseline) = baseline {
+            assert_eq!(actual.map(f64::to_bits), sample(baseline).map(f64::to_bits));
+        }
+        for (i, value) in actual.into_iter().enumerate() {
+            let error = (value - number(16 + i)).abs();
+            assert!(error <= 1e-6, "{row}: {actual:?} error {error:.16e}");
+            max_error = max_error.max(error);
+        }
+    }
+    assert_eq!(fixture.lines().count() - 1, 512);
+    println!("Scanner black/white Python max error {max_error:.16e}");
+}
+
+#[test]
+fn scanner_unsharp_matches_python_in_linear_and_encoded_output_spaces() {
+    const WIDTH: usize = 13;
+    const HEIGHT: usize = 9;
+    let fixture = include_str!("reference_unsharp.csv");
+    let rows: Vec<_> = fixture.lines().skip(1).collect();
+    let mut max_error = 0.0_f64;
+    assert_eq!(rows.len(), 4 * WIDTH * HEIGHT);
+    for case in rows.chunks_exact(WIDTH * HEIGHT) {
+        let samples: Vec<Vec<_>> = case.iter().map(|row| row.split(',').collect()).collect();
+        let [space, sigma, amount] = &samples[0][..3] else {
+            unreachable!();
+        };
+        let space = OutputColorSpace::ALL
+            .into_iter()
+            .find(|color_space| color_space.id() == *space)
+            .unwrap();
+        let mut pixels: Vec<Channels> = samples
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                assert_eq!(&row[..3], &samples[0][..3]);
+                assert_eq!(row[3].parse::<usize>().unwrap(), i % WIDTH);
+                assert_eq!(row[4].parse::<usize>().unwrap(), i / WIDTH);
+                std::array::from_fn(|c| row[5 + c].parse().unwrap())
+            })
+            .collect();
+        apply_unsharp_mask_cancellable(
+            &mut pixels,
+            WIDTH,
+            HEIGHT,
+            sigma.parse().unwrap(),
+            amount.parse().unwrap(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let output = super::OutputTransform::new(space, true);
+        for (linear, row) in pixels.into_iter().zip(samples) {
+            for (i, value) in linear
+                .into_iter()
+                .chain(output.encode_rgb(linear))
+                .enumerate()
+            {
+                let error = (value - row[8 + i].parse::<f64>().unwrap()).abs();
+                assert!(error <= 1e-10, "{row:?}: {error:.16e}");
+                max_error = max_error.max(error);
+            }
+        }
+    }
+    println!("Scanner unsharp Python max error {max_error:.16e}");
+}
 
 #[test]
 fn dir_diffusion_matches_python_hdr_edges() {

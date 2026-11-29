@@ -1,6 +1,7 @@
 use super::*;
 use crate::engine::{
-    OutputPath, PreflashSettings, PrintCurveMorphSettings, Settings, SpatialSettings,
+    OutputPath, PreflashSettings, PrintCurveMorphSettings, ScannerSettings, Settings,
+    SpatialSettings,
 };
 use image::{
     ExtendedColorType,
@@ -532,6 +533,160 @@ fn whole_preview_reuses_film_density_across_output_paths() {
 }
 
 #[test]
+fn scanner_adjustments_only_invalidate_preview_negatives_when_filming_changes() {
+    let mut photo = preview_photo();
+    photo.linear = Rgb32FImage::from_fn(960, 17, |x, y| {
+        let red = if x % 25 < 6 { 0.04 } else { 0.6 };
+        Rgb([red, 0.06 + y as f32 * 0.02, 0.29])
+    });
+    let bw = ScannerSettings {
+        white_correction: true,
+        black_correction: true,
+        white_level: 0.96,
+        black_level: 0.02,
+        ..ScannerSettings::default()
+    };
+    let baseline = Settings::default();
+    let render = |settings| photo.preview(800, Some(&Engine::new(settings).unwrap()));
+    let original = render(baseline);
+    let cached = cached_negatives(&photo);
+    assert_eq!(original.width(), 800);
+    let corrected = render(Settings {
+        scanner: bw,
+        ..baseline
+    });
+    assert_ne!(corrected, original);
+    assert!(Arc::ptr_eq(&cached, &cached_negatives(&photo)));
+
+    let unsharp = ScannerSettings {
+        unsharp_enabled: true,
+        ..bw
+    };
+    let mut previous = corrected;
+    for scanner in [
+        unsharp,
+        ScannerSettings {
+            unsharp_sigma: 1.4,
+            ..unsharp
+        },
+        ScannerSettings {
+            unsharp_sigma: 1.4,
+            unsharp_amount: 1.2,
+            ..unsharp
+        },
+        bw,
+    ] {
+        let rendered = render(Settings {
+            scanner,
+            ..baseline
+        });
+        assert_ne!(rendered, previous);
+        assert!(Arc::ptr_eq(&cached, &cached_negatives(&photo)));
+        previous = rendered;
+    }
+
+    let positive = Settings {
+        film: 4,
+        output_path: OutputPath::DirectScan,
+        ..baseline
+    };
+    let scan = render(positive);
+    let cached = cached_negatives(&photo);
+    assert_ne!(
+        render(Settings {
+            scanner: bw,
+            ..positive
+        }),
+        scan
+    );
+    assert!(!Arc::ptr_eq(&cached, &cached_negatives(&photo)));
+}
+
+#[test]
+fn scanner_unsharp_uses_the_overview_and_stride_sampling_scales() {
+    let photo = preview_photo();
+    let rotation = Rotation::Cw270;
+    let crop = CropRect {
+        x: 3,
+        y: 4,
+        width: 23,
+        height: 33,
+    };
+    let cancelled = AtomicBool::new(false);
+    let engine = Engine::new(Settings {
+        scanner: ScannerSettings {
+            unsharp_enabled: true,
+            unsharp_sigma: 3.5,
+            unsharp_amount: 1.2,
+            ..ScannerSettings::default()
+        },
+        ..Settings::default()
+    })
+    .unwrap();
+    let expected = |width, height, sigma, source: Vec<[f64; 3]>| {
+        let mut pixels: Vec<_> = source
+            .into_iter()
+            .map(|input| engine.linear_output(engine.develop_negative(input), None))
+            .collect();
+        apply_unsharp_mask_cancellable(
+            &mut pixels,
+            width as usize,
+            height as usize,
+            sigma,
+            1.2,
+            &cancelled,
+        )
+        .unwrap();
+        render_display(width, height, &cancelled, |x, y| {
+            encode_scan(pixels[(y * width + x) as usize])
+        })
+        .unwrap()
+    };
+    let max_side = 23;
+    let overview = photo
+        .preview_cancellable(max_side, rotation, Some(crop), Some(&engine), &cancelled)
+        .unwrap();
+    let thumbnail = photo
+        .downsample_uncached(max_side, rotation, crop, &cancelled)
+        .unwrap();
+    assert_eq!(
+        overview,
+        expected(
+            thumbnail.width(),
+            thumbnail.height(),
+            3.5 * (23.0 / 33.0),
+            thumbnail.pixels().map(|rgb| rgb.0.map(f64::from)).collect(),
+        )
+    );
+
+    let grid = SampleGrid {
+        rotation,
+        crop,
+        stride: 3,
+    };
+    let (width, height) = grid.dimensions();
+    let source = photo
+        .sample_grid(grid, CropRect::full(width, height), &cancelled)
+        .unwrap();
+    let strided = expected(width, height, 3.5 / 3.0, source);
+    let region = PreviewRegion {
+        x: -2,
+        y: 3,
+        width: 10,
+        height: 8,
+        stride: 3,
+    };
+    let preview = photo
+        .preview_region(rotation, Some(crop), region, Some(&engine), &cancelled)
+        .unwrap();
+    for (x, y, pixel) in preview.enumerate_pixels() {
+        let sx = x.saturating_sub(2).min(width - 1);
+        let sy = (y + 3).min(height - 1);
+        assert_eq!(pixel, strided.get_pixel(sx, sy));
+    }
+}
+
+#[test]
 fn whole_preview_rebuilds_for_film_camera_exposure_and_size() {
     let photo = preview_photo();
     let mut settings = Settings::default();
@@ -973,6 +1128,189 @@ fn check_spatial_hdr_tiles(
     println!(
         "{case}, {pixel_um:.6} µm/px, padding {pad} px, {compared} RGB samples: TIFF 8-bit max error {max_8bit_error}, untiled max error {full_frame_error:.16e}"
     );
+}
+
+#[test]
+fn scanner_unsharp_tiles_and_float_files_match_rotated_untiled_frames() {
+    use exr::prelude::read_first_rgba_layer_from_file;
+
+    let cancelled = AtomicBool::new(false);
+    let directory = tempfile::tempdir().unwrap();
+    let rotation = Rotation::Cw90;
+    for (spatial, width, height) in [(false, 1040, 27), (true, 27, 1040)] {
+        let crop = CropRect {
+            x: 3,
+            y: 5,
+            width,
+            height,
+        };
+        let mut photo = preview_photo();
+        photo.linear = Rgb32FImage::from_fn(height + 9, width + 8, |x, y| {
+            let (along, across) = if spatial { (x, y) } else { (width + 7 - y, x) };
+            let edge = if across % 11 < 5 { 259 } else { 514 };
+            if along < edge + across % 5 {
+                Rgb([1.1, 0.7, 0.22])
+            } else {
+                Rgb([0.02, 0.027, 0.013])
+            }
+        });
+        let sigma = if spatial { 3.5 } else { 5.0 };
+        let amount = if spatial { 1.2 } else { 3.0 };
+        let engine = Engine::new(Settings {
+            film: if spatial { 4 } else { 0 },
+            output_path: if spatial {
+                OutputPath::DirectScan
+            } else {
+                OutputPath::Print
+            },
+            scanner: ScannerSettings {
+                white_correction: spatial,
+                black_correction: spatial,
+                unsharp_enabled: true,
+                unsharp_sigma: sigma,
+                unsharp_amount: amount,
+                ..ScannerSettings::default()
+            },
+            spatial: SpatialSettings {
+                halation_enabled: spatial,
+                film_format_mm: 65.0,
+                ..SpatialSettings::default()
+            },
+            ..Settings::default()
+        })
+        .unwrap();
+        let pixel_um = photo.full_pixel_size_um(&engine);
+        let pad = engine.spatial_padding_px(pixel_um);
+        assert_eq!(pad > 0, spatial);
+        assert!(pad + engine.unsharp_padding_px(sigma) < 256);
+
+        let grid = SampleGrid {
+            rotation,
+            crop,
+            stride: 1,
+        };
+        let rect = CropRect::full(width, height);
+        let source = photo.sample_grid(grid, rect, &cancelled).unwrap();
+        let densities = engine.develop_negative_buffer_at(
+            &source,
+            width as usize,
+            height as usize,
+            pixel_um,
+            grid.origin(0, 0),
+        );
+        let sharpen = |mut pixels: Vec<[f64; 3]>| {
+            apply_unsharp_mask_cancellable(
+                &mut pixels,
+                width as usize,
+                height as usize,
+                sigma,
+                amount,
+                &cancelled,
+            )
+            .unwrap();
+            pixels
+        };
+        let srgb = sharpen(
+            densities
+                .iter()
+                .map(|&density| engine.linear_output(density, None))
+                .collect(),
+        );
+        let preview = photo
+            .preview_cancellable(1040, rotation, Some(crop), Some(&engine), &cancelled)
+            .unwrap();
+        for y in (0..height).step_by(256) {
+            for x in (0..width).step_by(256) {
+                let region = PreviewRegion {
+                    x: i64::from(x),
+                    y: i64::from(y),
+                    width: 256.min(width - x),
+                    height: 256.min(height - y),
+                    stride: 1,
+                };
+                let tile = photo
+                    .preview_region(rotation, Some(crop), region, Some(&engine), &cancelled)
+                    .unwrap();
+                for (tx, ty, pixel) in tile.enumerate_pixels() {
+                    let rgb = encode_scan(srgb[rect.pixel_index(x + tx, y + ty)])
+                        .map(|v| (255.0 * v.clamp(0.0, 1.0)).round() as u8);
+                    assert_eq!(pixel.0, [rgb[0], rgb[1], rgb[2], 255]);
+                    assert_eq!(pixel, preview.get_pixel(x + tx, y + ty));
+                }
+            }
+        }
+
+        let space = OutputColorSpace::DisplayP3;
+        let transform = engine.output_transform(space, false);
+        let expected: Vec<_> = sharpen(
+            densities
+                .iter()
+                .map(|&density| engine.linear_output_in(density, None, &transform))
+                .collect(),
+        )
+        .into_iter()
+        .flatten()
+        .collect();
+        let mut tiled = vec![0.0; expected.len()];
+        photo
+            .render_spatial_export(
+                grid,
+                &engine,
+                &transform,
+                &ExportProgress::default(),
+                &|v| v,
+                &mut tiled,
+            )
+            .unwrap();
+        let error = tiled
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(error < 1e-11, "spatial={spatial}: {error:.16e}");
+        println!("Scanner unsharp 512 px tiles, spatial={spatial}, max error {error:.16e}");
+
+        for format in [ExportFormat::Tiff32F, ExportFormat::Exr] {
+            let path = directory
+                .path()
+                .join(format!("{spatial}.{}", format.extension()));
+            photo
+                .export(
+                    &path,
+                    &engine,
+                    format,
+                    space,
+                    rotation,
+                    Some(crop),
+                    false,
+                    &ExportProgress::default(),
+                )
+                .unwrap();
+            let decoded = if format == ExportFormat::Exr {
+                read_first_rgba_layer_from_file(
+                    &path,
+                    |size, _| Rgb32FImage::new(size.width() as u32, size.height() as u32),
+                    |image, pos, (r, g, b, _): (f32, f32, f32, f32)| {
+                        image.put_pixel(pos.x() as u32, pos.y() as u32, Rgb([r, g, b]));
+                    },
+                )
+                .unwrap()
+                .layer_data
+                .channel_data
+                .pixels
+            } else {
+                image::open(path).unwrap().into_rgb32f()
+            };
+            assert_eq!(decoded.dimensions(), (width, height));
+            assert!(
+                decoded
+                    .as_raw()
+                    .iter()
+                    .zip(&expected)
+                    .all(|(&a, &b)| a == b as f32)
+            );
+        }
+    }
 }
 
 #[test]
@@ -2082,7 +2420,7 @@ fn all_export_formats_and_spaces_round_trip_a_rotated_crop() {
     let cancelled = AtomicBool::new(false);
     let source = photo.sample_grid(grid, grid_rect, &cancelled).unwrap();
     let directory = tempfile::tempdir().unwrap();
-    for spatial in [false, true] {
+    for (spatial, unsharp) in [(false, false), (true, false), (true, true)] {
         let engine = Engine::new_with_seed(
             Settings {
                 spatial: SpatialSettings {
@@ -2090,6 +2428,10 @@ fn all_export_formats_and_spaces_round_trip_a_rotated_crop() {
                     print_glare_enabled: spatial,
                     print_glare_percent: 0.5,
                     ..SpatialSettings::default()
+                },
+                scanner: ScannerSettings {
+                    unsharp_enabled: unsharp,
+                    ..ScannerSettings::default()
                 },
                 ..Settings::default()
             },
@@ -2105,15 +2447,42 @@ fn all_export_formats_and_spaces_round_trip_a_rotated_crop() {
         );
         let glare = grid.print_glare(&engine, grid_rect, &cancelled).unwrap();
         for space in OutputColorSpace::ALL {
+            let sharpened = engine.unsharp_mask().map(|(sigma, amount)| {
+                let transform = engine.output_transform(space, false);
+                let mut pixels: Vec<_> = densities
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &density)| {
+                        let x = i as u32 % crop.width;
+                        let y = i as u32 / crop.width;
+                        let glare = glare.as_ref().map(|g| g.amount(x, y));
+                        engine.linear_output_in(density, glare, &transform)
+                    })
+                    .collect();
+                apply_unsharp_mask_cancellable(
+                    &mut pixels,
+                    crop.width as usize,
+                    crop.height as usize,
+                    sigma,
+                    amount,
+                    &cancelled,
+                )
+                .unwrap();
+                pixels
+            });
             let expected = |x, y, output: &OutputTransform| {
-                let density = densities[(y * crop.width + x) as usize];
+                let index = (y * crop.width + x) as usize;
+                if let Some(pixels) = &sharpened {
+                    return output.encode_rgb(pixels[index]);
+                }
+                let density = densities[index];
                 let glare = glare.as_ref().map(|g| g.amount(x, y));
                 engine.print_negative_with_output(density, glare, output)
             };
             let mut round_trips = Vec::new();
             for format in ExportFormat::ALL {
                 let path = directory.path().join(format!(
-                    "{}-{}-{spatial}.{}",
+                    "{}-{}-{spatial}-{unsharp}.{}",
                     space.id(),
                     format.id(),
                     format.extension(),
@@ -2251,13 +2620,14 @@ fn all_export_formats_and_spaces_round_trip_a_rotated_crop() {
                     .map(|(a, b)| (a - b).abs())
                     .fold(0.0_f32, f32::max);
                 let limit = match format {
+                    ExportFormat::Jpeg if unsharp => 0.04,
                     ExportFormat::Jpeg => 0.028,
                     ExportFormat::Tiff16 | ExportFormat::Exr => 2e-4,
                     ExportFormat::Tiff32F => 0.0,
                 };
                 assert!(
                     error <= limit,
-                    "{space:?} {format:?}, spatial={spatial}: {error:e}"
+                    "{space:?} {format:?}, spatial={spatial}, unsharp={unsharp}: {error:e}"
                 );
             }
         }

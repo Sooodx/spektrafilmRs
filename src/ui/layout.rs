@@ -1,10 +1,12 @@
 mod materials;
 mod print_advanced;
+mod scanner;
 mod slider;
 mod spatial;
 
 pub(super) use materials::{FilmCategory, PaperCategory, sync_film_category, sync_paper_category};
 pub(super) use print_advanced::print_advanced_controls_disabled_transition;
+pub(super) use scanner::{scanner_bw_applicable, scanner_controls_disabled_transition};
 pub(super) use spatial::{next_effect_seed, spatial_controls_disabled_transition};
 
 use super::{
@@ -30,6 +32,7 @@ use gpui::{
 };
 use materials::{film_indices, paper_indices};
 use print_advanced::{print_advanced_status_summary, print_rgb_gamma_status};
+use scanner::scanner_status_summary;
 use slider::Adjustment;
 use spatial::{
     FilmFormatPreset, custom_film_format_label, film_halation_prior_note, format_effect_seed,
@@ -930,6 +933,7 @@ impl Darkroom {
             .collect();
         let print_advanced = self.print_advanced_controls(scroll, window, cx);
         let spatial = self.spatial_controls(active_film, scroll, window, cx);
+        let scanner = self.scanner_controls(active_film, scroll, window, cx);
 
         div()
             .flex()
@@ -997,6 +1001,8 @@ impl Darkroom {
             .child(print_advanced)
             .child(rule())
             .child(spatial)
+            .child(rule())
+            .child(scanner)
             .child(rule())
             .child(self.export_controls(cx))
             .child(rule())
@@ -1653,6 +1659,169 @@ impl Darkroom {
             .child(develop_stage)
             .child(print_stage)
             .children(seed_row)
+    }
+
+    fn scanner_controls(
+        &self,
+        active_film: &FilmInfo,
+        scroll: &ScrollHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let scanner = self.settings.scanner;
+        let output_path = self.settings.output_path;
+        let film_kind = active_film.kind;
+        let summary = scanner_status_summary(scanner, output_path, film_kind);
+        let header = collapsible_group(
+            "toggle-scanner-group",
+            "扫描与锐化",
+            self.scanner_expanded,
+            summary,
+            cx.listener(|this, _, window, cx| this.toggle_scanner_expanded(window, cx)),
+        );
+        if !self.scanner_expanded {
+            return header;
+        }
+
+        let bw_applicable = scanner_bw_applicable(output_path, film_kind);
+        let bw_hint = if !bw_applicable {
+            "负片直扫已停用"
+        } else {
+            match (scanner.white_correction, scanner.black_correction) {
+                (true, true) => "黑白点已启用",
+                (true, false) => "白点已启用",
+                (false, true) => "黑点已启用",
+                (false, false) => "参考灰阶映射",
+            }
+        };
+        let bw_block = div()
+            .mt_1()
+            .pt_2()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_xs()
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(if bw_applicable { TEXT } else { MUTED }))
+                            .child("黑白点参考校正"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_right()
+                            .text_color(rgb(MUTED))
+                            .child(bw_hint),
+                    ),
+            )
+            .when(!bw_applicable, |block| {
+                block.child(inspector_note(
+                    "负片直扫不适用黑白点校正 · 切回印相或反转片后生效",
+                ))
+            })
+            .child(toggle_row(
+                "scanner-white-correction-toggle",
+                "白点校正",
+                scanner.white_correction,
+                bw_applicable,
+                cx.listener(|this, _, window, cx| this.toggle_white_correction(window, cx)),
+            ))
+            .child(self.adjustment(
+                Adjustment::ScannerWhiteLevel,
+                bw_applicable && scanner.white_correction,
+                scroll,
+                window,
+                cx,
+            ))
+            .child(toggle_row(
+                "scanner-black-correction-toggle",
+                "黑点校正",
+                scanner.black_correction,
+                bw_applicable,
+                cx.listener(|this, _, window, cx| this.toggle_black_correction(window, cx)),
+            ))
+            .child(self.adjustment(
+                Adjustment::ScannerBlackLevel,
+                bw_applicable && scanner.black_correction,
+                scroll,
+                window,
+                cx,
+            ));
+
+        let usm_hint = if scanner.is_unsharp_active() {
+            "已启用"
+        } else if scanner.unsharp_enabled {
+            "参数为 0 时关闭"
+        } else {
+            "已关闭"
+        };
+        let usm_block = div()
+            .mt_2()
+            .pt_2()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_xs()
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT))
+                            .child("扫描仪锐化（USM）"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_right()
+                            .text_color(rgb(MUTED))
+                            .child(usm_hint),
+                    ),
+            )
+            .child(toggle_row(
+                "scanner-unsharp-toggle",
+                "启用 USM 锐化",
+                scanner.unsharp_enabled,
+                true,
+                cx.listener(|this, _, window, cx| this.toggle_unsharp_mask(window, cx)),
+            ))
+            .child(self.adjustment(
+                Adjustment::ScannerUnsharpSigma,
+                scanner.unsharp_enabled,
+                scroll,
+                window,
+                cx,
+            ))
+            .child(self.adjustment(
+                Adjustment::ScannerUnsharpAmount,
+                scanner.unsharp_enabled,
+                scroll,
+                window,
+                cx,
+            ));
+
+        header.child(bw_block).child(usm_block)
     }
 
     fn light_meter_controls(&self, cx: &Context<Self>) -> Div {

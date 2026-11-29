@@ -34,6 +34,10 @@ pub(super) enum Adjustment {
     GrainBlur,
     PrintGlarePercent,
     PrintGlareRoughness,
+    ScannerWhiteLevel,
+    ScannerBlackLevel,
+    ScannerUnsharpSigma,
+    ScannerUnsharpAmount,
 }
 
 impl Adjustment {
@@ -64,6 +68,10 @@ impl Adjustment {
             Self::GrainBlur => "颗粒柔化",
             Self::PrintGlarePercent => "眩光强度",
             Self::PrintGlareRoughness => "眩光粗糙度",
+            Self::ScannerWhiteLevel => "白点目标",
+            Self::ScannerBlackLevel => "黑点目标",
+            Self::ScannerUnsharpSigma => "锐化半径",
+            Self::ScannerUnsharpAmount => "锐化强度",
         }
     }
 
@@ -93,6 +101,10 @@ impl Adjustment {
             Self::GrainBlur => &mut settings.spatial.grain_blur,
             Self::PrintGlarePercent => &mut settings.spatial.print_glare_percent,
             Self::PrintGlareRoughness => &mut settings.spatial.print_glare_roughness,
+            Self::ScannerWhiteLevel => &mut settings.scanner.white_level,
+            Self::ScannerBlackLevel => &mut settings.scanner.black_level,
+            Self::ScannerUnsharpSigma => &mut settings.scanner.unsharp_sigma,
+            Self::ScannerUnsharpAmount => &mut settings.scanner.unsharp_amount,
         })
     }
 
@@ -108,7 +120,7 @@ impl Adjustment {
     fn step(self) -> f64 {
         match self {
             Self::Camera | Self::Print => 0.25,
-            Self::PreflashExposure => 0.005,
+            Self::PreflashExposure | Self::ScannerWhiteLevel | Self::ScannerBlackLevel => 0.005,
             Self::PrintGamma | Self::PrintGammaFast | Self::PrintGammaSlow => 0.05,
             Self::PrintDeveloperExhaustion
             | Self::PrintGammaRed
@@ -122,7 +134,9 @@ impl Adjustment {
             | Self::DirDiffusionScale
             | Self::GrainSize
             | Self::GrainBlur
-            | Self::PrintGlareRoughness => 0.05,
+            | Self::PrintGlareRoughness
+            | Self::ScannerUnsharpSigma
+            | Self::ScannerUnsharpAmount => 0.05,
             Self::PrintGlarePercent => 0.01,
             _ => 1.,
         }
@@ -143,11 +157,14 @@ impl Adjustment {
             Self::PrintDeveloperExhaustion => (0.0, 1.0),
             Self::Kelvin => (2500., 10000.),
             Self::Tint => (-100., 100.),
-            Self::HalationAmount => (0.0, 5.0),
+            Self::HalationAmount | Self::ScannerUnsharpSigma => (0.0, 5.0),
             Self::HalationScale | Self::ScatterScale | Self::DirDiffusionScale => (0.25, 3.0),
             Self::ScatterAmount | Self::PrintGlarePercent => (0.0, 1.0),
             Self::GrainSize => (0.25, 4.0),
             Self::GrainBlur | Self::PrintGlareRoughness => (0.0, 2.0),
+            Self::ScannerWhiteLevel => (0.55, 1.0),
+            Self::ScannerBlackLevel => (0.0, 0.45),
+            Self::ScannerUnsharpAmount => (0.0, 3.0),
         }
     }
 
@@ -168,14 +185,20 @@ impl Adjustment {
             | Self::GrainSize => 1.0,
             Self::GrainBlur => 0.65,
             Self::PrintGlarePercent => 0.03,
-            Self::PrintGlareRoughness => 0.7,
+            Self::PrintGlareRoughness | Self::ScannerUnsharpSigma | Self::ScannerUnsharpAmount => {
+                0.7
+            }
+            Self::ScannerWhiteLevel => 0.98,
+            Self::ScannerBlackLevel => 0.01,
             _ => 0.,
         }
     }
 
     fn clean(self, value: f64) -> f64 {
         let rounded = match self {
-            Self::PreflashExposure => (value * 1000.0).round() / 1000.0,
+            Self::PreflashExposure | Self::ScannerWhiteLevel | Self::ScannerBlackLevel => {
+                (value * 1000.0).round() / 1000.0
+            }
             Self::HalationAmount => (value * 10.0).round() / 10.0,
             Self::PrintGamma
             | Self::PrintGammaFast
@@ -191,7 +214,9 @@ impl Adjustment {
             | Self::GrainSize
             | Self::GrainBlur
             | Self::PrintGlarePercent
-            | Self::PrintGlareRoughness => (value * 100.0).round() / 100.0,
+            | Self::PrintGlareRoughness
+            | Self::ScannerUnsharpSigma
+            | Self::ScannerUnsharpAmount => (value * 100.0).round() / 100.0,
             _ => value,
         };
         if rounded == 0.0 { 0.0 } else { rounded }
@@ -203,7 +228,9 @@ impl Adjustment {
             Self::Yellow | Self::Magenta | Self::PreflashYellow | Self::PreflashMagenta => {
                 format!("{value:+.0} CC")
             }
-            Self::PreflashExposure => format!("{value:.3}"),
+            Self::PreflashExposure | Self::ScannerWhiteLevel | Self::ScannerBlackLevel => {
+                format!("{value:.3}")
+            }
             Self::PrintGamma
             | Self::PrintGammaFast
             | Self::PrintGammaSlow
@@ -219,9 +246,9 @@ impl Adjustment {
             | Self::DirDiffusionScale
             | Self::GrainSize => format!("{value:.2}×"),
             Self::ScatterAmount => format!("{:.0}%", value * 100.0),
-            Self::GrainBlur => format!("{value:.2} px"),
+            Self::GrainBlur | Self::ScannerUnsharpSigma => format!("{value:.2} px"),
             Self::PrintGlarePercent => format!("{value:.2}%"),
-            Self::PrintGlareRoughness => format!("{value:.2}"),
+            Self::PrintGlareRoughness | Self::ScannerUnsharpAmount => format!("{value:.2}"),
         }
     }
 }
@@ -681,6 +708,10 @@ mod tests {
             (Adjustment::GrainBlur, 0.0, 2.0, 0.05),
             (Adjustment::PrintGlarePercent, 0.0, 1.0, 0.01),
             (Adjustment::PrintGlareRoughness, 0.0, 2.0, 0.05),
+            (Adjustment::ScannerWhiteLevel, 0.55, 1.0, 0.005),
+            (Adjustment::ScannerBlackLevel, 0.0, 0.45, 0.005),
+            (Adjustment::ScannerUnsharpSigma, 0.0, 5.0, 0.05),
+            (Adjustment::ScannerUnsharpAmount, 0.0, 3.0, 0.05),
         ];
         for (adjustment, min, max, step) in adjustments {
             assert_eq!(track.value_at(px(50.), adjustment), min);
@@ -738,5 +769,22 @@ mod tests {
         assert_eq!(Adjustment::GrainBlur.format(0.65), "0.65 px");
         assert_eq!(Adjustment::PrintGlarePercent.format(0.03), "0.03%");
         assert_eq!(Adjustment::PrintGlareRoughness.format(0.7), "0.70");
+
+        assert_eq!(Adjustment::ScannerWhiteLevel.reference(), 0.98);
+        assert_eq!(Adjustment::ScannerBlackLevel.reference(), 0.01);
+        assert_eq!(Adjustment::ScannerUnsharpSigma.reference(), 0.7);
+        assert_eq!(Adjustment::ScannerUnsharpAmount.reference(), 0.7);
+        assert_eq!(Adjustment::ScannerWhiteLevel.format(0.55), "0.550");
+        assert_eq!(Adjustment::ScannerWhiteLevel.format(0.98), "0.980");
+        assert_eq!(Adjustment::ScannerWhiteLevel.format(1.0), "1.000");
+        assert_eq!(Adjustment::ScannerBlackLevel.format(0.0), "0.000");
+        assert_eq!(Adjustment::ScannerBlackLevel.format(0.01), "0.010");
+        assert_eq!(Adjustment::ScannerBlackLevel.format(0.45), "0.450");
+        assert_eq!(Adjustment::ScannerUnsharpSigma.format(0.0), "0.00 px");
+        assert_eq!(Adjustment::ScannerUnsharpSigma.format(0.7), "0.70 px");
+        assert_eq!(Adjustment::ScannerUnsharpSigma.format(5.0), "5.00 px");
+        assert_eq!(Adjustment::ScannerUnsharpAmount.format(0.0), "0.00");
+        assert_eq!(Adjustment::ScannerUnsharpAmount.format(0.7), "0.70");
+        assert_eq!(Adjustment::ScannerUnsharpAmount.format(3.0), "3.00");
     }
 }

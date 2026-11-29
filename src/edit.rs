@@ -2,8 +2,8 @@
 
 use crate::{
     engine::{
-        FILM_INFOS, OutputPath, PAPER_INFOS, PreflashSettings, PrintCurveMorphSettings, Settings,
-        SpatialSettings,
+        FILM_INFOS, OutputPath, PAPER_INFOS, PreflashSettings, PrintCurveMorphSettings,
+        ScannerSettings, Settings, SpatialSettings,
     },
     photo::{CropRect, InputEncoding, RawWhiteBalance, Rotation},
 };
@@ -322,6 +322,10 @@ fn validate_adjustments(
         .spatial
         .validate()
         .map_err(|error| format!("{label}的{error}"))?;
+    settings
+        .scanner
+        .validate(true)
+        .map_err(|error| format!("{label}的{error}"))?;
     Ok(())
 }
 
@@ -457,6 +461,72 @@ struct StoredSettings {
     print_curve_morph: Option<StoredPrintCurveMorphSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     spatial: Option<StoredSpatialSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scanner: Option<StoredScannerSettings>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct StoredScannerSettings {
+    white_correction: bool,
+    black_correction: bool,
+    white_level: f64,
+    black_level: f64,
+    unsharp_enabled: bool,
+    unsharp_sigma: f64,
+    unsharp_amount: f64,
+}
+
+impl Default for StoredScannerSettings {
+    fn default() -> Self {
+        ScannerSettings::default().into()
+    }
+}
+
+impl From<ScannerSettings> for StoredScannerSettings {
+    fn from(settings: ScannerSettings) -> Self {
+        let ScannerSettings {
+            white_correction,
+            black_correction,
+            white_level,
+            black_level,
+            unsharp_enabled,
+            unsharp_sigma,
+            unsharp_amount,
+        } = settings;
+        Self {
+            white_correction,
+            black_correction,
+            white_level,
+            black_level,
+            unsharp_enabled,
+            unsharp_sigma,
+            unsharp_amount,
+        }
+    }
+}
+
+impl From<StoredScannerSettings> for ScannerSettings {
+    fn from(settings: StoredScannerSettings) -> Self {
+        let StoredScannerSettings {
+            white_correction,
+            black_correction,
+            white_level,
+            black_level,
+            unsharp_enabled,
+            unsharp_sigma,
+            unsharp_amount,
+        } = settings;
+        Self {
+            white_correction,
+            black_correction,
+            white_level,
+            black_level,
+            unsharp_enabled,
+            unsharp_sigma,
+            unsharp_amount,
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -648,6 +718,7 @@ impl StoredSettings {
             print_curve_morph: (!settings.print_curve_morph.is_default())
                 .then(|| settings.print_curve_morph.into()),
             spatial: (!settings.spatial.is_default()).then(|| settings.spatial.into()),
+            scanner: (!settings.scanner.is_default()).then(|| settings.scanner.into()),
         })
     }
 
@@ -673,6 +744,7 @@ impl StoredSettings {
             preflash: self.preflash.map(Into::into).unwrap_or_default(),
             print_curve_morph: self.print_curve_morph.map(Into::into).unwrap_or_default(),
             spatial: self.spatial.map(Into::into).unwrap_or_default(),
+            scanner: self.scanner.map(Into::into).unwrap_or_default(),
         })
     }
 }

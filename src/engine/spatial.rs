@@ -27,6 +27,16 @@ pub(super) fn filter_padding(sigma: f64) -> u32 {
     filter_padding_weighted(sigma, 1.0)
 }
 
+pub(super) fn unsharp_padding_px(sigma: f64) -> u32 {
+    if sigma < FIR_SIGMA_LIMIT {
+        fir_radius(sigma) as u32
+    } else {
+        // Give the YVV boundary transient enough room to decay below 1e-11
+        // even at the largest scanner sigma and sharpening amount.
+        (32.0 * sigma).ceil() as u32
+    }
+}
+
 fn filter_padding_weighted(sigma: f64, weight: f64) -> u32 {
     if sigma < FIR_SIGMA_LIMIT {
         fir_radius(sigma) as u32
@@ -343,6 +353,46 @@ pub(super) fn gaussian_filter_2d_channel_cancellable(
     } else {
         yvv_filter_cancellable(data, width, sigma, cancelled)
     }
+}
+
+pub(crate) fn apply_unsharp_mask_cancellable(
+    pixels: &mut [Channels],
+    width: usize,
+    height: usize,
+    sigma: f64,
+    amount: f64,
+    cancelled: &AtomicBool,
+) -> Option<()> {
+    check_cancelled(cancelled).ok()?;
+    assert_eq!(width.checked_mul(height), Some(pixels.len()));
+    if pixels.is_empty() || sigma <= 0.0 || amount <= 0.0 || unsharp_padding_px(sigma) == 0 {
+        return Some(());
+    }
+    let blurred = (0..3)
+        .into_par_iter()
+        .map(|c| {
+            let mut channel = Vec::with_capacity(pixels.len());
+            for chunk in pixels.chunks(4096) {
+                check_cancelled(cancelled).ok()?;
+                channel.extend(chunk.iter().map(|pixel| pixel[c]));
+            }
+            gaussian_filter_2d_channel_cancellable(&channel, width, height, sigma, cancelled)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    pixels
+        .par_chunks_mut(4096)
+        .enumerate()
+        .try_for_each(|(chunk_index, chunk)| {
+            check_cancelled(cancelled)?;
+            for (index, pixel) in chunk.iter_mut().enumerate() {
+                for c in 0..3 {
+                    pixel[c] += amount * (pixel[c] - blurred[c][chunk_index * 4096 + index]);
+                }
+            }
+            Ok::<_, ()>(())
+        })
+        .ok()?;
+    check_cancelled(cancelled).ok()
 }
 
 fn reflect(i: isize, n: usize) -> usize {
