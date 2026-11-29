@@ -132,6 +132,7 @@ mod tests {
             },
             input: EditInput::Raster(InputEncoding::Srgb),
             crop: None,
+            effect_seed: 0,
         }
     }
 

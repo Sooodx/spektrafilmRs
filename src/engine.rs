@@ -2,6 +2,8 @@
 
 mod calibration;
 mod gamut;
+mod grain;
+mod rng;
 mod spatial;
 #[cfg(test)]
 mod tests;
@@ -291,6 +293,13 @@ pub struct SpatialSettings {
     pub scatter_enabled: bool,
     pub scatter_amount: f64,
     pub scatter_scale: f64,
+    pub grain_enabled: bool,
+    /// Enable 3-sublayer dye-cloud and micro-structure model.
+    pub grain_sublayers: bool,
+    /// Multiplier on reference particle area (0.2 um^2), range 0.25..=4.0, default 1.0.
+    pub grain_size: f64,
+    /// Final grain blur in pixels, range 0.0..=2.0, default 0.65.
+    pub grain_blur: f64,
 }
 
 impl Default for SpatialSettings {
@@ -304,6 +313,10 @@ impl Default for SpatialSettings {
             scatter_enabled: false,
             scatter_amount: 1.0,
             scatter_scale: 1.0,
+            grain_enabled: false,
+            grain_sublayers: true,
+            grain_size: 1.0,
+            grain_blur: 0.65,
         }
     }
 }
@@ -321,8 +334,12 @@ impl SpatialSettings {
         !self.bypass && self.scatter_enabled && self.scatter_amount > 0.0
     }
 
+    pub fn has_active_grain(self) -> bool {
+        !self.bypass && self.grain_enabled
+    }
+
     pub fn has_active_effects(self) -> bool {
-        self.has_active_halation() || self.has_active_scatter()
+        self.has_active_halation() || self.has_active_scatter() || self.has_active_grain()
     }
 }
 
@@ -334,6 +351,8 @@ impl SpatialSettings {
             ("晕光尺度", self.halation_scale, 0.25, 3.0),
             ("乳剂散射强度", self.scatter_amount, 0.0, 1.0),
             ("乳剂散射尺度", self.scatter_scale, 0.25, 3.0),
+            ("颗粒尺度", self.grain_size, 0.25, 4.0),
+            ("颗粒柔化", self.grain_blur, 0.0, 2.0),
         ] {
             if !(min..=max).contains(&value) {
                 return Err(format!("{name}必须在 {min}–{max} 范围内"));
@@ -405,12 +424,14 @@ type Curve = [[f64; 4]; 256];
 
 const TC_SIZE: usize = 192;
 const TC_BYTES: usize = TC_SIZE * TC_SIZE * 3 * size_of::<f32>();
+const LAYER_CURVE_BYTES: usize = 256 * 3 * 3 * size_of::<f32>();
 const EXPOSURE_FLOOR: f64 = 1e-10;
 
 struct FilmCalibration {
     tc_lut: &'static [u8; TC_BYTES],
     input_to_xyz: Matrix,
     curve: &'static Curve,
+    density_curves_layers: &'static [u8; LAYER_CURVE_BYTES],
     dyes: &'static [(usize, [f64; 4])],
     couplers: Matrix,
     halation_first_sigma_um: Channels,
@@ -444,6 +465,33 @@ struct SpatialNegativeKey {
     film_format_bits: u64,
     halation: Option<[u64; 2]>,
     scatter: Option<[u64; 2]>,
+    grain: Option<GrainNegativeKey>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GrainNegativeKey {
+    sublayers: bool,
+    size_bits: u64,
+    blur_bits: u64,
+    effect_seed: u64,
+}
+
+/// Source coordinates of a developed buffer's top-left sample and grid spacing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SpatialOrigin {
+    pub x: u32,
+    pub y: u32,
+    pub coord_step: u32,
+}
+
+impl Default for SpatialOrigin {
+    fn default() -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            coord_step: 1,
+        }
+    }
 }
 
 pub struct Engine {
@@ -451,6 +499,8 @@ pub struct Engine {
     film: &'static FilmCalibration,
     camera_scale: f64,
     spatial: SpatialSettings,
+    effect_seed: u64,
+    grain: Option<grain::Grain>,
     film_curve: Curve,
     film_curve_before_couplers: Curve,
     film_maxima: Channels,
@@ -477,7 +527,13 @@ struct Printer {
 }
 
 impl Engine {
+    /// Create an engine with the default effect seed.
+    #[allow(dead_code)]
     pub fn new(settings: Settings) -> Result<Self, String> {
+        Self::new_with_seed(settings, 0)
+    }
+
+    pub fn new_with_seed(settings: Settings, effect_seed: u64) -> Result<Self, String> {
         settings.spatial.validate()?;
         let film = FILM_CALIBRATIONS
             .get(settings.film)
@@ -500,18 +556,28 @@ impl Engine {
         };
         let (film_curve, film_curve_before_couplers, film_maxima) =
             film_curves(film.curve, &film.couplers, film.positive);
+        let grain = settings
+            .spatial
+            .has_active_grain()
+            .then(|| grain::Grain::new(settings.spatial, film, &film_curve, film_maxima));
 
         Ok(Self {
             film_index: settings.film,
             film,
             camera_scale,
             spatial: settings.spatial,
+            effect_seed,
+            grain,
             film_curve,
             film_curve_before_couplers,
             film_maxima,
             output,
             scan_gamut: ScanGamut::new(),
         })
+    }
+
+    pub fn effect_seed(&self) -> u64 {
+        self.effect_seed
     }
 
     /// Process linear sRGB primaries and return unquantized sRGB-encoded components.
@@ -532,7 +598,12 @@ impl Engine {
             return 0;
         }
         assert!(pixel_size_um.is_finite() && pixel_size_um > 0.0);
-        spatial::padding_px(self.spatial, self.film, pixel_size_um)
+        let filming_pad = spatial::padding_px(self.spatial, self.film, pixel_size_um);
+        let grain_pad = self
+            .grain
+            .as_ref()
+            .map_or(0, |grain| grain.padding_px(pixel_size_um));
+        filming_pad.saturating_add(grain_pad)
     }
 
     pub(crate) fn negative_key(&self) -> NegativeKey {
@@ -548,6 +619,12 @@ impl Engine {
                 scatter: spatial
                     .has_active_scatter()
                     .then(|| [spatial.scatter_amount, spatial.scatter_scale].map(f64::to_bits)),
+                grain: spatial.has_active_grain().then(|| GrainNegativeKey {
+                    sublayers: spatial.grain_sublayers,
+                    size_bits: spatial.grain_size.to_bits(),
+                    blur_bits: spatial.grain_blur.to_bits(),
+                    effect_seed: self.effect_seed(),
+                }),
             }),
         }
     }
@@ -560,8 +637,26 @@ impl Engine {
         height: usize,
         pixel_size_um: f64,
     ) -> Vec<[f64; 3]> {
+        self.develop_negative_buffer_at(
+            linear_srgb,
+            width,
+            height,
+            pixel_size_um,
+            SpatialOrigin::default(),
+        )
+    }
+
+    /// Develop row-major linear sRGB pixels on a named source sampling grid.
+    pub fn develop_negative_buffer_at(
+        &self,
+        linear_srgb: &[[f64; 3]],
+        width: usize,
+        height: usize,
+        pixel_size_um: f64,
+        origin: SpatialOrigin,
+    ) -> Vec<[f64; 3]> {
         let mut pixels = linear_srgb.to_vec();
-        self.develop_negative_in_place(&mut pixels, width, height, pixel_size_um);
+        self.develop_negative_in_place(&mut pixels, width, height, pixel_size_um, origin);
         pixels
     }
 
@@ -571,6 +666,7 @@ impl Engine {
         width: usize,
         height: usize,
         pixel_size_um: f64,
+        origin: SpatialOrigin,
     ) {
         assert_eq!(width.checked_mul(height), Some(pixels.len()));
         if pixels.is_empty() || !self.has_spatial_effects() {
@@ -591,8 +687,18 @@ impl Engine {
             self.film,
             pixel_size_um,
         );
-        for pixel in pixels {
+        for pixel in &mut *pixels {
             *pixel = self.negative_density(pixel.map(log_exposure));
+        }
+        if let Some(grain) = &self.grain {
+            grain.apply(
+                pixels,
+                width,
+                height,
+                pixel_size_um,
+                origin,
+                self.effect_seed(),
+            );
         }
     }
 

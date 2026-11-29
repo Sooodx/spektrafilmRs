@@ -26,8 +26,12 @@ Source revision: 3bb2c2d2801ff68b92019cf1dbcbb133d60832bc.
 - Exported `halation_first_sigma_um` and `halation_strength` for all 20 film
   stocks. Checked both fields against the digested Python presets. The spatial
   reference fixture samples the filming-stage effects on an HDR edge.
+- Exported all 20 digested film profiles' `density_curves_layers` to a
+  little-endian float32 table in catalog, curve-point, sublayer, CMY order.
+  The grain statistics fixture records Python density means, population
+  standard deviations and lag-1 correlations for Portra 400 and Provia 100F.
 
-Rebuild the calibration and catalog fixture from this project's root using
+Rebuild the calibration and current reference fixtures from this project's root using
 the original Python checkout's environment and rustfmt:
 
   ../spektrafilm/.venv/bin/python scripts/calibrate_engine.py ../spektrafilm

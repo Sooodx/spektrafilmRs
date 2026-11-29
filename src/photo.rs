@@ -1,4 +1,4 @@
-use crate::engine::{Engine, NegativeKey, encode_srgb};
+use crate::engine::{Engine, NegativeKey, SpatialOrigin, encode_srgb};
 use image::{
     DynamicImage, ImageBuffer, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Rgb,
     Rgb32FImage, RgbaImage,
@@ -564,8 +564,22 @@ impl Photo {
         }
         let pixel_um = self.full_pixel_size_um(engine)
             * (f64::from(longest_side) / f64::from(width.max(height)));
-        let densities =
-            engine.develop_negative_buffer(&linear, width as usize, height as usize, pixel_um);
+        let origin = SpatialOrigin {
+            x: rect.x,
+            y: rect.y,
+            coord_step: 1,
+        };
+        let densities = if origin == SpatialOrigin::default() {
+            engine.develop_negative_buffer(&linear, width as usize, height as usize, pixel_um)
+        } else {
+            engine.develop_negative_buffer_at(
+                &linear,
+                width as usize,
+                height as usize,
+                pixel_um,
+                origin,
+            )
+        };
         (!cancelled.load(Ordering::Relaxed)).then_some(densities)
     }
 
@@ -761,6 +775,11 @@ impl Photo {
             rect.width as usize,
             rect.height as usize,
             pixel_um,
+            SpatialOrigin {
+                x: grid.crop.x + rect.x * grid.stride,
+                y: grid.crop.y + rect.y * grid.stride,
+                coord_step: grid.stride,
+            },
         );
         SpatialTile { rect, densities }
     }
@@ -1407,8 +1426,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn spatial_hdr_tiles_match_cropped_full_frame_and_tiff_export() {
+    fn spatial_hdr_photo(source_width: u32) -> (Photo, CropRect) {
         let mut photo = preview_photo();
         let crop = CropRect {
             x: 11,
@@ -1416,7 +1434,7 @@ mod tests {
             width: 1040,
             height: 25,
         };
-        photo.linear = Rgb32FImage::from_fn(1080, 35, |x, y| {
+        photo.linear = Rgb32FImage::from_fn(source_width, 35, |x, y| {
             if !(crop.x..crop.x + crop.width).contains(&x)
                 || !(crop.y..crop.y + crop.height).contains(&y)
             {
@@ -1429,11 +1447,94 @@ mod tests {
                 Rgb([0.02, 0.027, 0.013])
             }
         });
+        (photo, crop)
+    }
+
+    fn check_spatial_hdr_tiles(photo: &Photo, crop: CropRect, engine: &Engine, case: &str) {
         let grid = SampleGrid { crop, stride: 1 };
         let grid_rect = CropRect::full(crop.width, crop.height);
         let source = photo.sample_grid(grid, grid_rect);
         let cancelled = AtomicBool::new(false);
         let directory = tempfile::tempdir().unwrap();
+        let pixel_um = photo.full_pixel_size_um(engine);
+        let pad = engine.spatial_padding_px(pixel_um);
+        assert!((1..crop.width - 512).contains(&pad), "{pad}");
+        let densities = engine.develop_negative_buffer_at(
+            &source,
+            crop.width as usize,
+            crop.height as usize,
+            pixel_um,
+            SpatialOrigin {
+                x: crop.x,
+                y: crop.y,
+                coord_step: 1,
+            },
+        );
+        let mut unquantized = vec![0.0; source.len() * 3];
+        let progress = ExportProgress::default();
+        photo
+            .render_spatial_export(crop, engine, &progress, &|value| value, &mut unquantized)
+            .unwrap();
+        assert_eq!(progress.rows(), crop.height);
+        let full_frame_error = densities
+            .iter()
+            .flat_map(|&density| engine.print_negative(density))
+            .zip(unquantized)
+            .map(|(full, tiled)| (full.clamp(0.0, 1.0) - tiled).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(full_frame_error <= 1e-6, "{full_frame_error:e}");
+
+        let path = directory.path().join("edge.tif");
+        let progress = ExportProgress::default();
+        photo
+            .export(
+                &path,
+                engine,
+                ExportFormat::Tiff,
+                Some(crop),
+                true,
+                &progress,
+            )
+            .unwrap();
+        assert_eq!(progress.rows(), crop.height);
+        let tiff = image::open(path).unwrap().into_rgb16();
+        let overview = photo
+            .preview_cancellable(crop.width, Some(crop), Some(engine), &cancelled)
+            .unwrap();
+        let mut compared = 0;
+        let mut max_8bit_error = 0;
+        for x in (0..crop.width).step_by(256) {
+            let width = 256.min(crop.width - x);
+            let region = PreviewRegion {
+                x: i64::from(x) - 1,
+                y: -1,
+                width: width + 2,
+                height: crop.height + 2,
+                stride: 1,
+            };
+            let tile = photo
+                .preview_region(Some(crop), region, Some(engine), &cancelled)
+                .unwrap();
+            for (tx, ty, pixel) in tile.enumerate_pixels() {
+                let px = (x + tx).saturating_sub(1).min(crop.width - 1);
+                let py = ty.saturating_sub(1).min(crop.height - 1);
+                let exported = tiff[(px, py)].0.map(|v| ((u32::from(v) + 128) / 257) as u8);
+                assert_eq!(pixel, overview.get_pixel(px, py));
+                for (tile, output) in pixel.0.into_iter().zip(exported) {
+                    max_8bit_error = max_8bit_error.max(tile.abs_diff(output));
+                    compared += 1;
+                }
+            }
+        }
+        assert_eq!(max_8bit_error, 0);
+        println!(
+            "{case}, {pixel_um:.6} µm/px, padding {pad} px, {compared} RGB samples: TIFF 8-bit max error {max_8bit_error}, untiled max error {full_frame_error:.16e}"
+        );
+    }
+
+    #[test]
+    fn spatial_hdr_tiles_match_cropped_full_frame_and_tiff_export() {
+        let (photo, crop) = spatial_hdr_photo(1080);
         for (film_format_mm, halation_scale) in [(120.0, 2.0), (20.0, 1.3)] {
             let engine = Engine::new(Settings {
                 film: 10,
@@ -1451,76 +1552,95 @@ mod tests {
                 ..Settings::default()
             })
             .unwrap();
-            let pixel_um = photo.full_pixel_size_um(&engine);
-            let pad = engine.spatial_padding_px(pixel_um);
-            assert!((1..crop.width - 512).contains(&pad), "{pad}");
-            let densities = engine.develop_negative_buffer(
-                &source,
-                crop.width as usize,
-                crop.height as usize,
-                pixel_um,
-            );
-            let mut unquantized = vec![0.0; source.len() * 3];
-            let progress = ExportProgress::default();
-            photo
-                .render_spatial_export(crop, &engine, &progress, &|value| value, &mut unquantized)
-                .unwrap();
-            assert_eq!(progress.rows(), crop.height);
-            let full_frame_error = densities
-                .iter()
-                .flat_map(|&density| engine.print_negative(density))
-                .zip(unquantized)
-                .map(|(full, tiled)| (full.clamp(0.0, 1.0) - tiled).abs())
-                .fold(0.0_f64, f64::max);
-            assert!(full_frame_error <= 1e-6, "{full_frame_error:e}");
-
-            let path = directory.path().join("edge.tif");
-            let progress = ExportProgress::default();
-            photo
-                .export(
-                    &path,
-                    &engine,
-                    ExportFormat::Tiff,
-                    Some(crop),
-                    true,
-                    &progress,
-                )
-                .unwrap();
-            assert_eq!(progress.rows(), crop.height);
-            let tiff = image::open(path).unwrap().into_rgb16();
-            let overview = photo
-                .preview_cancellable(crop.width, Some(crop), Some(&engine), &cancelled)
-                .unwrap();
-            let mut compared = 0;
-            let mut max_8bit_error = 0;
-            for x in (0..crop.width).step_by(256) {
-                let width = 256.min(crop.width - x);
-                let region = PreviewRegion {
-                    x: i64::from(x) - 1,
-                    y: -1,
-                    width: width + 2,
-                    height: crop.height + 2,
-                    stride: 1,
-                };
-                let tile = photo
-                    .preview_region(Some(crop), region, Some(&engine), &cancelled)
-                    .unwrap();
-                for (tx, ty, pixel) in tile.enumerate_pixels() {
-                    let px = (x + tx).saturating_sub(1).min(crop.width - 1);
-                    let py = ty.saturating_sub(1).min(crop.height - 1);
-                    let exported = tiff[(px, py)].0.map(|v| ((u32::from(v) + 128) / 257) as u8);
-                    assert_eq!(pixel, overview.get_pixel(px, py));
-                    for (tile, output) in pixel.0.into_iter().zip(exported) {
-                        max_8bit_error = max_8bit_error.max(tile.abs_diff(output));
-                        compared += 1;
-                    }
-                }
-            }
-            assert_eq!(max_8bit_error, 0);
-            println!(
-                "HDR tiles, {film_format_mm} mm, padding {pad} px, {compared} RGB samples: TIFF 8-bit max error {max_8bit_error}, untiled max error {full_frame_error:.16e}"
-            );
+            check_spatial_hdr_tiles(&photo, crop, &engine, "HDR filming effects");
         }
+    }
+
+    #[test]
+    fn grain_hdr_tiles_match_cropped_full_frame_and_tiff_export() {
+        for (source_width, film_format_mm, grain_sublayers, filming, case) in [
+            (1080, 35.0, false, false, "Single-layer grain"),
+            (20_000, 8.0, true, false, "Dye clouds and micro-structure"),
+            (1080, 20.0, true, true, "Dye clouds, halation and scatter"),
+        ] {
+            let (photo, crop) = spatial_hdr_photo(source_width);
+            let engine = Engine::new_with_seed(
+                Settings {
+                    film: 10,
+                    camera_ev: 0.4,
+                    spatial: SpatialSettings {
+                        film_format_mm,
+                        halation_enabled: filming,
+                        halation_amount: 4.0,
+                        halation_scale: 1.3,
+                        scatter_enabled: filming,
+                        scatter_amount: 0.8,
+                        scatter_scale: 3.0,
+                        grain_enabled: true,
+                        grain_sublayers,
+                        ..SpatialSettings::default()
+                    },
+                    ..Settings::default()
+                },
+                0x1234_5678_9abc_def0,
+            )
+            .unwrap();
+            check_spatial_hdr_tiles(&photo, crop, &engine, case);
+        }
+    }
+
+    #[test]
+    fn grain_export_is_bit_exact_across_runs_and_thread_counts() {
+        let (photo, crop) = spatial_hdr_photo(1080);
+        let spatial = SpatialSettings {
+            grain_enabled: true,
+            halation_enabled: true,
+            scatter_enabled: true,
+            ..SpatialSettings::default()
+        };
+        let settings = Settings {
+            spatial,
+            ..Settings::default()
+        };
+        let one = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let four = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let render = |pool: &rayon::ThreadPool, engine: &Engine| {
+            pool.install(|| {
+                photo
+                    .render_export(crop, engine, &ExportProgress::default(), f64::to_bits)
+                    .unwrap()
+            })
+        };
+        let engine = Engine::new_with_seed(settings, 41).unwrap();
+        let reference = render(&one, &engine);
+        assert_eq!(reference, render(&one, &engine));
+        assert_eq!(reference, render(&four, &engine));
+        assert_ne!(
+            reference,
+            render(&four, &Engine::new_with_seed(settings, 42).unwrap())
+        );
+
+        let settings = Settings {
+            spatial: SpatialSettings {
+                grain_enabled: false,
+                ..spatial
+            },
+            ..settings
+        };
+        let baseline = Engine::new(settings).unwrap();
+        let inactive = Engine::new_with_seed(settings, u64::MAX).unwrap();
+        assert!(baseline.negative_key() == inactive.negative_key());
+        assert_eq!(render(&one, &baseline), render(&four, &inactive));
+        println!(
+            "Grain determinism: {} unquantized RGB components per render",
+            reference.len()
+        );
     }
 
     #[test]
@@ -1541,6 +1661,7 @@ mod tests {
                 halation_scale: 3.0,
                 scatter_enabled: true,
                 scatter_scale: 3.0,
+                grain_enabled: true,
                 ..SpatialSettings::default()
             },
             ..Settings::default()
@@ -1554,11 +1675,17 @@ mod tests {
             .pixels()
             .map(|pixel| pixel.0.map(f64::from))
             .collect();
-        let expected = engine.develop_negative_buffer(
+        let origin = SpatialOrigin {
+            x: crop.x,
+            y: crop.y,
+            coord_step: 1,
+        };
+        let expected = engine.develop_negative_buffer_at(
             &linear,
             width as usize,
             height as usize,
             full_um * (29.0 / 19.0),
+            origin,
         );
         photo
             .preview_cancellable(19, Some(crop), Some(&engine), &cancelled)
@@ -1568,8 +1695,16 @@ mod tests {
         let grid = SampleGrid { crop, stride: 2 };
         let (width, height) = grid.dimensions();
         let source = photo.sample_grid(grid, CropRect::full(width, height));
-        let densities =
-            engine.develop_negative_buffer(&source, width as usize, height as usize, full_um * 2.0);
+        let densities = engine.develop_negative_buffer_at(
+            &source,
+            width as usize,
+            height as usize,
+            full_um * 2.0,
+            SpatialOrigin {
+                coord_step: grid.stride,
+                ..origin
+            },
+        );
         let region = PreviewRegion {
             x: -1,
             y: 3,
@@ -1597,13 +1732,15 @@ mod tests {
         let spatial = SpatialSettings {
             halation_enabled: true,
             scatter_enabled: true,
+            grain_enabled: true,
             ..SpatialSettings::default()
         };
         let base = Settings {
             spatial,
             ..Settings::default()
         };
-        let original = Engine::new(base).unwrap();
+        let seed = 12;
+        let original = Engine::new_with_seed(base, seed).unwrap();
         for max_side in [23, 43] {
             photo.preview(max_side, Some(&original));
             let densities = cached_negatives(&photo);
@@ -1618,7 +1755,10 @@ mod tests {
                     ..base
                 },
             ] {
-                photo.preview(max_side, Some(&Engine::new(settings).unwrap()));
+                photo.preview(
+                    max_side,
+                    Some(&Engine::new_with_seed(settings, seed).unwrap()),
+                );
                 assert!(Arc::ptr_eq(&densities, &cached_negatives(&photo)));
             }
             for spatial in [
@@ -1643,11 +1783,27 @@ mod tests {
                     ..spatial
                 },
                 SpatialSettings {
+                    grain_sublayers: false,
+                    ..spatial
+                },
+                SpatialSettings {
+                    grain_size: 1.5,
+                    ..spatial
+                },
+                SpatialSettings {
+                    grain_blur: 1.1,
+                    ..spatial
+                },
+                SpatialSettings {
+                    grain_enabled: false,
+                    ..spatial
+                },
+                SpatialSettings {
                     bypass: true,
                     ..spatial
                 },
             ] {
-                let edited = Engine::new(Settings { spatial, ..base }).unwrap();
+                let edited = Engine::new_with_seed(Settings { spatial, ..base }, seed).unwrap();
                 photo.preview(max_side, Some(&edited));
                 if edited.has_spatial_effects() || max_side == 23 {
                     assert!(!Arc::ptr_eq(&densities, &cached_negatives(&photo)));
@@ -1656,6 +1812,13 @@ mod tests {
                     assert!(edited.negative_key() != original.negative_key());
                 }
             }
+            photo.preview(max_side, Some(&original));
+            let previous = cached_negatives(&photo);
+            let reseeded = Engine::new_with_seed(base, seed + 1).unwrap();
+            photo.preview(max_side, Some(&reseeded));
+            let current = cached_negatives(&photo);
+            assert!(!Arc::ptr_eq(&previous, &current));
+            assert_ne!(*previous, *current);
         }
 
         let halation_only = Engine::new(Settings {
@@ -1713,19 +1876,26 @@ mod tests {
                 film_format_mm: 120.0,
                 halation_amount: 5.0,
                 scatter_scale: 3.0,
+                grain_size: 3.5,
+                grain_blur: 1.5,
+                grain_sublayers: false,
                 ..SpatialSettings::default()
             },
             SpatialSettings {
                 bypass: true,
                 halation_enabled: true,
                 scatter_enabled: true,
+                grain_enabled: true,
                 ..SpatialSettings::default()
             },
         ] {
-            let engine = Engine::new(Settings {
-                spatial,
-                ..Settings::default()
-            })
+            let engine = Engine::new_with_seed(
+                Settings {
+                    spatial,
+                    ..Settings::default()
+                },
+                0xfedc_ba98_7654_3210,
+            )
             .unwrap();
             assert!(!engine.has_spatial_effects());
             assert_eq!(engine.spatial_padding_px(10.0), 0);

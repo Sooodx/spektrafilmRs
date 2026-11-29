@@ -48,6 +48,7 @@ impl EditPreset {
                 settings: self.settings,
                 input,
                 crop: current.crop,
+                effect_seed: current.effect_seed,
             },
             ignored_raw_wb,
         )

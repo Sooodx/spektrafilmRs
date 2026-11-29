@@ -19,6 +19,8 @@ pub(super) enum Adjustment {
     HalationScale,
     ScatterAmount,
     ScatterScale,
+    GrainSize,
+    GrainBlur,
 }
 
 impl Adjustment {
@@ -34,6 +36,8 @@ impl Adjustment {
             Self::HalationScale => "晕光尺度",
             Self::ScatterAmount => "散射强度",
             Self::ScatterScale => "散射尺度",
+            Self::GrainSize => "颗粒尺度",
+            Self::GrainBlur => "颗粒柔化",
         }
     }
 
@@ -48,6 +52,8 @@ impl Adjustment {
             Self::HalationScale => &mut settings.spatial.halation_scale,
             Self::ScatterAmount => &mut settings.spatial.scatter_amount,
             Self::ScatterScale => &mut settings.spatial.scatter_scale,
+            Self::GrainSize => &mut settings.spatial.grain_size,
+            Self::GrainBlur => &mut settings.spatial.grain_blur,
         })
     }
 
@@ -65,7 +71,11 @@ impl Adjustment {
             Self::Camera | Self::Print => 0.25,
             Self::Kelvin => 50.,
             Self::HalationAmount => 0.1,
-            Self::HalationScale | Self::ScatterAmount | Self::ScatterScale => 0.05,
+            Self::HalationScale
+            | Self::ScatterAmount
+            | Self::ScatterScale
+            | Self::GrainSize
+            | Self::GrainBlur => 0.05,
             _ => 1.,
         }
     }
@@ -79,6 +89,8 @@ impl Adjustment {
             Self::HalationAmount => (0.0, 5.0),
             Self::HalationScale | Self::ScatterScale => (0.25, 3.0),
             Self::ScatterAmount => (0.0, 1.0),
+            Self::GrainSize => (0.25, 4.0),
+            Self::GrainBlur => (0.0, 2.0),
         }
     }
 
@@ -88,7 +100,9 @@ impl Adjustment {
             Self::HalationAmount
             | Self::HalationScale
             | Self::ScatterAmount
-            | Self::ScatterScale => 1.0,
+            | Self::ScatterScale
+            | Self::GrainSize => 1.0,
+            Self::GrainBlur => 0.65,
             _ => 0.,
         }
     }
@@ -96,9 +110,11 @@ impl Adjustment {
     fn clean(self, value: f64) -> f64 {
         let rounded = match self {
             Self::HalationAmount => (value * 10.0).round() / 10.0,
-            Self::HalationScale | Self::ScatterAmount | Self::ScatterScale => {
-                (value * 100.0).round() / 100.0
-            }
+            Self::HalationScale
+            | Self::ScatterAmount
+            | Self::ScatterScale
+            | Self::GrainSize
+            | Self::GrainBlur => (value * 100.0).round() / 100.0,
             _ => value,
         };
         if rounded == 0.0 { 0.0 } else { rounded }
@@ -111,8 +127,9 @@ impl Adjustment {
             Self::Kelvin => format!("{value:.0} K"),
             Self::Tint => format!("{value:+.0}"),
             Self::HalationAmount => format!("{value:.1}×"),
-            Self::HalationScale | Self::ScatterScale => format!("{value:.2}×"),
+            Self::HalationScale | Self::ScatterScale | Self::GrainSize => format!("{value:.2}×"),
             Self::ScatterAmount => format!("{:.0}%", value * 100.0),
+            Self::GrainBlur => format!("{value:.2} px"),
         }
     }
 }
@@ -501,6 +518,8 @@ mod tests {
             (Adjustment::HalationScale, 0.25, 3.0, 0.05),
             (Adjustment::ScatterAmount, 0.0, 1.0, 0.05),
             (Adjustment::ScatterScale, 0.25, 3.0, 0.05),
+            (Adjustment::GrainSize, 0.25, 4.0, 0.05),
+            (Adjustment::GrainBlur, 0.0, 2.0, 0.05),
         ];
         for (adjustment, min, max, step) in adjustments {
             assert_eq!(track.value_at(px(50.), adjustment), min);
@@ -523,5 +542,7 @@ mod tests {
         assert_eq!(Adjustment::HalationScale.format(1.25), "1.25×");
         assert_eq!(Adjustment::ScatterAmount.format(0.35), "35%");
         assert_eq!(Adjustment::ScatterScale.format(0.75), "0.75×");
+        assert_eq!(Adjustment::GrainSize.format(1.0), "1.00×");
+        assert_eq!(Adjustment::GrainBlur.format(0.65), "0.65 px");
     }
 }

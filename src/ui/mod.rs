@@ -18,8 +18,8 @@ use crop::CropEditor;
 use gpui::{Context, FocusHandle, PathPromptOptions, Point, RenderImage, ScrollHandle, Window};
 use image::{Frame, RgbaImage};
 use layout::{
-    FilmCategory, PaperCategory, spatial_controls_disabled_transition, sync_film_category,
-    sync_paper_category,
+    FilmCategory, PaperCategory, next_effect_seed, spatial_controls_disabled_transition,
+    sync_film_category, sync_paper_category,
 };
 use load::{LoadInput, LoadOutcome, LoadQueue, LoadRequest, LoadedPhoto};
 use std::{
@@ -43,6 +43,7 @@ pub(crate) struct Darkroom {
     photo_session: u64,
     encoding: InputEncoding,
     settings: Settings,
+    effect_seed: u64,
     film_category: FilmCategory,
     paper_category: PaperCategory,
     film_list_scroll: ScrollHandle,
@@ -137,6 +138,7 @@ impl Darkroom {
             photo_session: 0,
             encoding: InputEncoding::Srgb,
             settings,
+            effect_seed: 0,
             film_category: FilmCategory::of(&FILM_INFOS[settings.film]),
             paper_category: PaperCategory::of(&PAPER_INFOS[settings.paper]),
             film_list_scroll: ScrollHandle::new(),
@@ -369,6 +371,7 @@ impl Darkroom {
             settings: self.settings,
             input,
             crop: self.crop,
+            effect_seed: self.effect_seed,
         })
     }
 
@@ -447,8 +450,10 @@ impl Darkroom {
         self.remember_custom_white_balance(parameters.input);
         let input_changed = self.queue_edit_input(parameters.input);
         let settings_changed = self.settings != parameters.settings;
+        let seed_changed = self.effect_seed != parameters.effect_seed;
+        self.effect_seed = parameters.effect_seed;
         self.set_settings(parameters.settings, window);
-        if reframe || settings_changed {
+        if reframe || settings_changed || seed_changed {
             self.request_preview(window, cx);
         }
         if reframe {
@@ -740,6 +745,7 @@ impl Darkroom {
                 self.canvas.reset_framing();
             }
             self.crop = crop;
+            self.effect_seed = parameters.map_or(0, |parameters| parameters.effect_seed);
             self.crop_editor = None;
             self.custom_white_balance = DEFAULT_CUSTOM_WHITE_BALANCE;
         }
@@ -758,6 +764,7 @@ impl Darkroom {
                 settings: self.settings,
                 input: photo.input,
                 crop: self.crop,
+                effect_seed: self.effect_seed,
             });
         }
         self.canvas.invalidate(true, window);
@@ -936,6 +943,40 @@ impl Darkroom {
         self.request_preview(window, cx);
     }
 
+    fn toggle_grain(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.spatial.bypass {
+            return;
+        }
+        self.commit_edit_gesture(cx);
+        let mut settings = self.settings;
+        settings.spatial.grain_enabled = !settings.spatial.grain_enabled;
+        self.set_settings(settings, window);
+        self.record_history();
+        self.request_preview(window, cx);
+    }
+
+    fn toggle_grain_sublayers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.spatial.bypass {
+            return;
+        }
+        self.commit_edit_gesture(cx);
+        let mut settings = self.settings;
+        settings.spatial.grain_sublayers = !settings.spatial.grain_sublayers;
+        self.set_settings(settings, window);
+        self.record_history();
+        self.request_preview(window, cx);
+    }
+
+    fn randomize_effect_seed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.spatial.bypass {
+            return;
+        }
+        self.commit_edit_gesture(cx);
+        self.effect_seed = next_effect_seed(self.effect_seed);
+        self.record_history();
+        self.request_preview(window, cx);
+    }
+
     fn request_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.preview_revision += 1;
         self.preview_error = None;
@@ -968,8 +1009,9 @@ impl Darkroom {
         let revision = self.preview_revision;
         let photo = loaded.photo.clone();
         let settings = self.settings;
+        let effect_seed = self.effect_seed;
         let job = cx.background_executor().spawn(async move {
-            let engine = Engine::new(settings)?;
+            let engine = Engine::new_with_seed(settings, effect_seed)?;
             Ok::<_, String>(
                 photo
                     .preview_cancellable(PREVIEW_MAX_SIDE, crop, Some(&engine), &cancelled)
@@ -1048,6 +1090,7 @@ impl Darkroom {
                 settings: self.settings,
                 input: loaded.input,
                 crop: self.crop,
+                effect_seed: self.effect_seed,
             },
         };
         let stem = record
@@ -1128,6 +1171,7 @@ impl Darkroom {
             settings: self.settings,
             input: loaded.input,
             crop: self.crop,
+            effect_seed: self.effect_seed,
         });
         let suggestion = match preset.default_file_name() {
             Ok(name) => name,
@@ -1302,6 +1346,7 @@ impl Darkroom {
         let source = loaded.path.clone();
         let photo = loaded.photo.clone();
         let settings = self.settings;
+        let effect_seed = self.effect_seed;
         let format = self.export_format;
         let crop = self.crop;
         let stem = source.file_stem().unwrap_or_default().to_string_lossy();
@@ -1369,6 +1414,7 @@ impl Darkroom {
                     export_photo(
                         &photo,
                         settings,
+                        effect_seed,
                         &source,
                         path,
                         format,
@@ -1404,9 +1450,11 @@ fn render_image(mut image: RgbaImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new(vec![Frame::new(image)]))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn export_photo(
     photo: &Photo,
     settings: Settings,
+    effect_seed: u64,
     source: &Path,
     mut path: PathBuf,
     format: ExportFormat,
@@ -1430,7 +1478,7 @@ fn export_photo(
         return Err("请选择与原图不同的文件名".into());
     }
 
-    let engine = Engine::new(settings)?;
+    let engine = Engine::new_with_seed(settings, effect_seed)?;
     // The save dialog could only confirm overwrite for the exact path it returned.
     photo.export(&path, &engine, format, crop, !needs_extension, progress)?;
     Ok(path)
@@ -1487,6 +1535,7 @@ mod tests {
                 settings: Settings::default(),
                 input: EditInput::Raster(InputEncoding::Srgb),
                 crop: None,
+                effect_seed: 0,
             },
         };
         let saved = save_edit_record(&record, selected.clone()).unwrap();
@@ -1513,6 +1562,7 @@ mod tests {
             settings: Settings::default(),
             input: EditInput::Raw(RawWhiteBalance::Daylight),
             crop: None,
+            effect_seed: 0,
         });
         let saved = save_preset(&preset, &source, selected.clone()).unwrap();
         assert_eq!(saved, expected);

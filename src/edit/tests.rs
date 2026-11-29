@@ -11,6 +11,7 @@ fn record(source: PathBuf) -> EditRecord {
             settings: recipe_settings(),
             input: EditInput::Raster(InputEncoding::LinearProPhoto),
             crop: None,
+            effect_seed: 0,
         },
     }
 }
@@ -60,6 +61,7 @@ fn round_trips_all_input_modes_and_exact_adjustments() {
         let stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(stored["kind"], "spektrafilm.edit");
         assert_eq!(stored["version"], 1);
+        assert!(stored.get("effect_seed").is_none());
         assert_eq!(stored["source"], "负片.tif");
         assert_eq!(stored["settings"]["film"], "fujifilm-pro-400h");
         assert_eq!(
@@ -68,6 +70,8 @@ fn round_trips_all_input_modes_and_exact_adjustments() {
         );
         let read = EditRecord::read(&path).unwrap();
         assert_eq!(read.source, record.source);
+        assert_eq!(read.parameters.effect_seed, 0);
+        assert_eq!(read.parameters.settings.spatial, SpatialSettings::default());
         assert_eq!(input_json(read.parameters.input), input_json(input));
         let expected = record.parameters.settings;
         let actual = read.parameters.settings;
@@ -343,6 +347,7 @@ fn preset_parameters(input: EditInput) -> EditParameters {
         settings: recipe_settings(),
         input,
         crop: None,
+        effect_seed: 0,
     }
 }
 
@@ -658,6 +663,7 @@ fn applying_a_preset_changes_only_settings_and_compatible_white_balance() {
             settings: Settings::default(),
             input: current_input,
             crop: Some(CropRect::full(20, 16)),
+            effect_seed: 0,
         };
         let (target, ignored) = preset.apply_to(current);
         assert_ne!(current.settings, preset.settings);
@@ -828,6 +834,7 @@ fn applying_a_preset_is_one_history_step_and_an_identical_preset_preserves_redo(
         settings: Settings::default(),
         input: EditInput::Raw(RawWhiteBalance::Camera),
         crop: None,
+        effect_seed: 0,
     };
     let expected = preset_parameters(EditInput::Raw(RawWhiteBalance::Custom {
         kelvin: 4700,
@@ -945,6 +952,7 @@ fn v1_spatial_settings_round_trip_and_fill_in_missing_fields() {
         scatter_enabled: true,
         scatter_amount: 0.3,
         scatter_scale: 2.75,
+        ..SpatialSettings::default()
     };
     for spatial in [
         SpatialSettings::default(),
@@ -983,14 +991,9 @@ fn v1_spatial_settings_round_trip_and_fill_in_missing_fields() {
         scatter_amount: 0.25,
         ..SpatialSettings::default()
     };
-    assert_eq!(
-        EditRecord::read(&record_path)
-            .unwrap()
-            .parameters
-            .settings
-            .spatial,
-        expected
-    );
+    let parameters = EditRecord::read(&record_path).unwrap().parameters;
+    assert_eq!(parameters.settings.spatial, expected);
+    assert_eq!(parameters.effect_seed, 0);
     assert_eq!(
         EditPreset::read(&preset_path).unwrap().settings.spatial,
         expected
@@ -1002,6 +1005,53 @@ fn v1_spatial_settings_round_trip_and_fill_in_missing_fields() {
         fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
     }
     assert!(EditRecord::read(&record_path).is_err());
+    assert!(EditPreset::read(&preset_path).is_err());
+}
+
+#[test]
+fn grain_settings_round_trip_and_seed_belongs_to_the_edit_record() {
+    let directory = tempdir().unwrap();
+    let record_path = directory.path().join(RECORD_NAME);
+    let preset_path = directory.path().join(PRESET_NAME);
+    let mut recipe = record(directory.path().join("source.tif"));
+    recipe.parameters.effect_seed = u64::MAX;
+    recipe.parameters.settings.spatial = SpatialSettings {
+        grain_enabled: true,
+        grain_sublayers: false,
+        grain_size: 1.75,
+        grain_blur: 0.4,
+        ..SpatialSettings::default()
+    };
+    recipe.write(&record_path, false).unwrap();
+    let preset = EditPreset::from_parameters(recipe.parameters);
+    preset.write(&preset_path, None, false).unwrap();
+
+    let stored: Value = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+    assert_eq!(stored["version"], 1);
+    assert_eq!(stored["effect_seed"], json!(u64::MAX));
+    let reloaded = EditRecord::read(&record_path).unwrap().parameters;
+    assert_eq!(reloaded, recipe.parameters);
+    let render = |parameters: EditParameters| {
+        crate::engine::Engine::new_with_seed(parameters.settings, parameters.effect_seed)
+            .unwrap()
+            .develop_negative_buffer(&[[0.18; 3]; 4], 2, 2, 8.0)
+    };
+    assert_eq!(render(reloaded), render(recipe.parameters));
+
+    let mut stored: Value = serde_json::from_slice(&fs::read(&preset_path).unwrap()).unwrap();
+    assert!(stored.get("effect_seed").is_none());
+    let imported = EditPreset::read(&preset_path).unwrap();
+    assert_eq!(imported, preset);
+    let current = EditParameters {
+        effect_seed: 42,
+        ..preset_parameters(EditInput::Raster(InputEncoding::Srgb))
+    };
+    let (applied, _) = imported.apply_to(current);
+    assert_eq!(applied.settings.spatial, recipe.parameters.settings.spatial);
+    assert_eq!(applied.effect_seed, current.effect_seed);
+
+    stored["effect_seed"] = json!(7);
+    fs::write(&preset_path, serde_json::to_vec(&stored).unwrap()).unwrap();
     assert!(EditPreset::read(&preset_path).is_err());
 }
 
@@ -1022,7 +1072,7 @@ fn spatial_bounds_are_shared_by_engine_records_and_presets() {
         f64,
         f64,
     );
-    let fields: [SpatialBounds; 5] = [
+    let fields: [SpatialBounds; 7] = [
         (
             "film_format_mm",
             "画幅长边",
@@ -1058,6 +1108,8 @@ fn spatial_bounds_are_shared_by_engine_records_and_presets() {
             0.25,
             3.0,
         ),
+        ("grain_size", "颗粒尺度", |s| &mut s.grain_size, 0.25, 4.0),
+        ("grain_blur", "颗粒柔化", |s| &mut s.grain_blur, 0.0, 2.0),
     ];
     for (key, label, field, min, max) in fields {
         let above = max + 0.01;
@@ -1072,18 +1124,20 @@ fn spatial_bounds_are_shared_by_engine_records_and_presets() {
                 .unwrap();
         }
 
-        for path in [&record_path, &preset_path] {
-            let mut stored: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-            stored["settings"]["spatial"][key] = json!(above);
-            fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
+        for value in [min - 0.01, above] {
+            for path in [&record_path, &preset_path] {
+                let mut stored: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                stored["settings"]["spatial"][key] = json!(value);
+                fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
+            }
+            assert!(
+                EditRecord::read(&record_path)
+                    .err()
+                    .unwrap()
+                    .contains(label)
+            );
+            assert!(EditPreset::read(&preset_path).unwrap_err().contains(label));
         }
-        assert!(
-            EditRecord::read(&record_path)
-                .err()
-                .unwrap()
-                .contains(label)
-        );
-        assert!(EditPreset::read(&preset_path).unwrap_err().contains(label));
 
         for value in [
             min - 0.01,

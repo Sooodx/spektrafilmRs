@@ -37,6 +37,7 @@ pub(crate) struct EditParameters {
     pub(crate) settings: Settings,
     pub(crate) input: EditInput,
     pub(crate) crop: Option<CropRect>,
+    pub(crate) effect_seed: u64,
 }
 
 #[derive(Clone)]
@@ -77,6 +78,7 @@ impl EditRecord {
             settings: stored.settings.into_settings("编辑记录")?,
             input: stored.input.into(),
             crop: stored.crop.map(Into::into),
+            effect_seed: stored.effect_seed,
         };
         parameters.validate()?;
         Ok(Self {
@@ -107,6 +109,7 @@ impl EditRecord {
             settings: StoredSettings::from_settings(self.parameters.settings, "编辑记录")?,
             input: self.parameters.input.into(),
             crop: self.parameters.crop.map(Into::into),
+            effect_seed: self.parameters.effect_seed,
         };
         write_json(
             &target,
@@ -328,6 +331,12 @@ struct StoredRecord {
     input: StoredInput,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     crop: Option<StoredCrop>,
+    #[serde(default, skip_serializing_if = "is_zero_seed")]
+    effect_seed: u64,
+}
+
+fn is_zero_seed(seed: &u64) -> bool {
+    *seed == 0
 }
 
 #[derive(Deserialize, Serialize)]
@@ -441,6 +450,10 @@ struct StoredSpatialSettings {
     scatter_enabled: bool,
     scatter_amount: f64,
     scatter_scale: f64,
+    grain_enabled: bool,
+    grain_sublayers: bool,
+    grain_size: f64,
+    grain_blur: f64,
 }
 
 impl Default for StoredSpatialSettings {
@@ -460,6 +473,10 @@ impl From<SpatialSettings> for StoredSpatialSettings {
             scatter_enabled: spatial.scatter_enabled,
             scatter_amount: spatial.scatter_amount,
             scatter_scale: spatial.scatter_scale,
+            grain_enabled: spatial.grain_enabled,
+            grain_sublayers: spatial.grain_sublayers,
+            grain_size: spatial.grain_size,
+            grain_blur: spatial.grain_blur,
         }
     }
 }
@@ -475,6 +492,10 @@ impl From<StoredSpatialSettings> for SpatialSettings {
             scatter_enabled: spatial.scatter_enabled,
             scatter_amount: spatial.scatter_amount,
             scatter_scale: spatial.scatter_scale,
+            grain_enabled: spatial.grain_enabled,
+            grain_sublayers: spatial.grain_sublayers,
+            grain_size: spatial.grain_size,
+            grain_blur: spatial.grain_blur,
         }
     }
 }

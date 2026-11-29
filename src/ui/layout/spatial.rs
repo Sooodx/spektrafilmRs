@@ -64,11 +64,19 @@ pub(super) fn spatial_status_summary(spatial: SpatialSettings) -> &'static str {
     if spatial.bypass {
         return "已旁路（保留参数）";
     }
-    match (spatial.has_active_halation(), spatial.has_active_scatter()) {
-        (true, true) => "晕光 · 乳剂散射",
-        (true, false) => "晕光",
-        (false, true) => "乳剂散射",
-        (false, false) => "已关闭",
+    match (
+        spatial.has_active_halation(),
+        spatial.has_active_scatter(),
+        spatial.has_active_grain(),
+    ) {
+        (true, true, true) => "晕光 · 乳剂散射 · 颗粒",
+        (true, true, false) => "晕光 · 乳剂散射",
+        (true, false, true) => "晕光 · 颗粒",
+        (false, true, true) => "乳剂散射 · 颗粒",
+        (true, false, false) => "晕光",
+        (false, true, false) => "乳剂散射",
+        (false, false, true) => "颗粒",
+        (false, false, false) => "已关闭",
     }
 }
 
@@ -79,6 +87,27 @@ pub(in crate::ui) fn spatial_controls_disabled_transition(
     (!old.bypass && next.bypass)
         || (!old.bypass && old.halation_enabled && !next.halation_enabled)
         || (!old.bypass && old.scatter_enabled && !next.scatter_enabled)
+        || (!old.bypass && old.grain_enabled && !next.grain_enabled)
+}
+
+pub(in crate::ui) fn next_effect_seed(current: u64) -> u64 {
+    let mut z = current.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    let next = (z ^ (z >> 31)) & u64::from(u32::MAX);
+    if next == current {
+        next.wrapping_add(1) & u64::from(u32::MAX)
+    } else {
+        next
+    }
+}
+
+pub(super) fn format_effect_seed(seed: u64) -> String {
+    if seed <= u64::from(u32::MAX) {
+        format!("#{seed:08X}")
+    } else {
+        format!("#{seed:016X}")
+    }
 }
 
 #[cfg(test)]
@@ -176,16 +205,47 @@ mod tests {
         };
         assert_eq!(spatial_status_summary(scatter_only), "乳剂散射");
 
-        let both = SpatialSettings {
+        let grain_only = SpatialSettings {
+            grain_enabled: true,
+            ..off
+        };
+        assert_eq!(spatial_status_summary(grain_only), "颗粒");
+
+        let halation_and_scatter = SpatialSettings {
             halation_enabled: true,
             scatter_enabled: true,
             ..off
         };
-        assert_eq!(spatial_status_summary(both), "晕光 · 乳剂散射");
+        assert_eq!(
+            spatial_status_summary(halation_and_scatter),
+            "晕光 · 乳剂散射"
+        );
+
+        let halation_and_grain = SpatialSettings {
+            halation_enabled: true,
+            grain_enabled: true,
+            ..off
+        };
+        assert_eq!(spatial_status_summary(halation_and_grain), "晕光 · 颗粒");
+
+        let scatter_and_grain = SpatialSettings {
+            scatter_enabled: true,
+            grain_enabled: true,
+            ..off
+        };
+        assert_eq!(spatial_status_summary(scatter_and_grain), "乳剂散射 · 颗粒");
+
+        let all_three = SpatialSettings {
+            halation_enabled: true,
+            scatter_enabled: true,
+            grain_enabled: true,
+            ..off
+        };
+        assert_eq!(spatial_status_summary(all_three), "晕光 · 乳剂散射 · 颗粒");
 
         let bypassed_with_active = SpatialSettings {
             bypass: true,
-            ..both
+            ..all_three
         };
         assert_eq!(
             spatial_status_summary(bypassed_with_active),
@@ -200,6 +260,12 @@ mod tests {
             ..off
         };
         assert_eq!(spatial_status_summary(zero_amount), "已关闭");
+
+        let zero_amount_with_grain = SpatialSettings {
+            grain_enabled: true,
+            ..zero_amount
+        };
+        assert_eq!(spatial_status_summary(zero_amount_with_grain), "颗粒");
     }
 
     #[test]
@@ -213,17 +279,29 @@ mod tests {
             scatter_enabled: true,
             ..base
         };
+        let grain = SpatialSettings {
+            grain_enabled: true,
+            ..base
+        };
         let bypassed = SpatialSettings {
             bypass: true,
             ..halation
         };
+        let bypassed_grain = SpatialSettings {
+            bypass: true,
+            ..grain
+        };
 
         assert!(!spatial_controls_disabled_transition(base, halation));
+        assert!(!spatial_controls_disabled_transition(base, grain));
         assert!(!spatial_controls_disabled_transition(bypassed, halation));
+        assert!(!spatial_controls_disabled_transition(bypassed_grain, grain));
         assert!(spatial_controls_disabled_transition(base, bypassed));
         assert!(spatial_controls_disabled_transition(halation, bypassed));
+        assert!(spatial_controls_disabled_transition(grain, bypassed_grain));
         assert!(spatial_controls_disabled_transition(halation, base));
         assert!(spatial_controls_disabled_transition(scatter, base));
+        assert!(spatial_controls_disabled_transition(grain, base));
         assert!(!spatial_controls_disabled_transition(
             bypassed,
             SpatialSettings {
@@ -231,5 +309,39 @@ mod tests {
                 ..base
             }
         ));
+        assert!(!spatial_controls_disabled_transition(
+            bypassed_grain,
+            SpatialSettings {
+                bypass: true,
+                ..base
+            }
+        ));
+    }
+
+    #[test]
+    fn effect_seed_progression_is_deterministic_non_repeating_and_formatted_compactly() {
+        assert_eq!(format_effect_seed(0), "#00000000");
+        assert_eq!(format_effect_seed(0x00AB_CDEF), "#00ABCDEF");
+        assert_eq!(format_effect_seed(u64::from(u32::MAX)), "#FFFFFFFF");
+        assert_eq!(
+            format_effect_seed(u64::from(u32::MAX) + 1),
+            "#0000000100000000"
+        );
+        assert_eq!(
+            format_effect_seed(0xDEAD_BEEF_CAFE_BABE),
+            "#DEADBEEFCAFEBABE"
+        );
+
+        let mut seed = 0u64;
+        for _ in 0..64 {
+            let next = next_effect_seed(seed);
+            assert_eq!(next, next_effect_seed(seed));
+            assert_ne!(next, seed);
+            assert!(next <= u64::from(u32::MAX));
+            seed = next;
+        }
+        let from_64bit = next_effect_seed(0xDEAD_BEEF_CAFE_BABE);
+        assert_ne!(from_64bit, 0xDEAD_BEEF_CAFE_BABE);
+        assert!(from_64bit <= u64::from(u32::MAX));
     }
 }

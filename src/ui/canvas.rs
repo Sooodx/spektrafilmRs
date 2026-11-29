@@ -629,6 +629,7 @@ impl Darkroom {
         });
         let photo = loaded.photo.clone();
         let settings = self.settings;
+        let effect_seed = self.effect_seed;
         let crop = self.active_crop();
         let rect = crop.unwrap_or_else(|| photo.full_rect());
         let region = tile.region([rect.width, rect.height]);
@@ -637,7 +638,7 @@ impl Darkroom {
                 return Ok(None);
             }
             let engine = if mode == ViewMode::Processed {
-                Some(Engine::new(settings)?)
+                Some(Engine::new_with_seed(settings, effect_seed)?)
             } else {
                 None
             };

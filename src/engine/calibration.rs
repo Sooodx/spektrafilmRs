@@ -4,7 +4,7 @@
 // See SPEKTRAFILM_LICENSE.txt in this directory.
 #![allow(clippy::excessive_precision)]
 
-use super::{FilmCalibration, PaperCalibration};
+use super::{FilmCalibration, LAYER_CURVE_BYTES, PaperCalibration};
 
 pub(super) const XYZ_TO_SRGB: [[f64; 3]; 3] = [
     [3.2406, -1.5372, -0.4986],
@@ -488,6 +488,10 @@ pub(super) const NEUTRAL_FILTERS: [[[f64; 3]; 8]; 20] = [
         [0.0, 50.0, 50.0],
     ],
 ];
+
+const LAYER_CURVES_BYTES: &[u8; 20 * LAYER_CURVE_BYTES] =
+    include_bytes!("density_curves_layers.f32le");
+const LAYER_CURVES: &[[u8; LAYER_CURVE_BYTES]] = LAYER_CURVES_BYTES.as_chunks().0;
 
 pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
     FilmCalibration {
@@ -2039,6 +2043,7 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
                 2.1621239209433702,
             ],
         ],
+        density_curves_layers: &LAYER_CURVES[0],
         dyes: &[
             (
                 4,
@@ -4908,6 +4913,7 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
                 2.1245568854111343,
             ],
         ],
+        density_curves_layers: &LAYER_CURVES[1],
         dyes: &[
             (
                 4,
@@ -7831,6 +7837,7 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
                 1.9073192758894892,
             ],
         ],
+        density_curves_layers: &LAYER_CURVES[2],
         dyes: &[
             (
                 5,
@@ -10966,6 +10973,7 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
                 1.9210073381806752,
             ],
         ],
+        density_curves_layers: &LAYER_CURVES[3],
         dyes: &[
             (
                 5,
@@ -14101,6 +14109,7 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
                 -0.0003943649065326116,
             ],
         ],
+        density_curves_layers: &LAYER_CURVES[4],
         dyes: &[
             (
                 1,
@@ -17090,6 +17099,7 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
                 2.0235868838490867,
             ],
         ],
+        density_curves_layers: &LAYER_CURVES[5],
         dyes: &[
             (
                 5,
@@ -19919,6 +19929,7 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
                 2.0241113674855105,
             ],
         ],
+        density_curves_layers: &LAYER_CURVES[6],
         dyes: &[
             (
                 5,
@@ -22748,6 +22759,7 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
                 2.2554804960845565,
             ],
         ],
+        density_curves_layers: &LAYER_CURVES[7],
         dyes: &[
             (
                 5,
@@ -25577,6 +25589,7 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
                 2.523168838439572,
             ],
         ],
+        density_curves_layers: &LAYER_CURVES[8],
         dyes: &[
             (
                 5,
@@ -28406,6 +28419,7 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
                 2.268674647006008,
             ],
         ],
+        density_curves_layers: &LAYER_CURVES[9],
         dyes: &[
             (
                 5,
@@ -31181,6 +31195,7 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
                 1.6858918545997021,
             ],
         ],
+        density_curves_layers: &LAYER_CURVES[10],
         dyes: &[
             (
                 4,
@@ -34050,6 +34065,7 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
                 2.055597008931286,
             ],
         ],
+        density_curves_layers: &LAYER_CURVES[11],
         dyes: &[
             (
                 5,
@@ -36897,6 +36913,7 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
                 2.6422637165305582,
             ],
         ],
+        density_curves_layers: &LAYER_CURVES[12],
         dyes: &[
             (
                 4,
@@ -39820,6 +39837,7 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
                 2.8618437182456327,
             ],
         ],
+        density_curves_layers: &LAYER_CURVES[13],
         dyes: &[
             (
                 5,
@@ -42739,6 +42757,7 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
                 1.9113556170667838,
             ],
         ],
+        density_curves_layers: &LAYER_CURVES[14],
         dyes: &[
             (
                 5,
@@ -45784,6 +45803,7 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
                 1.8445188680750875,
             ],
         ],
+        density_curves_layers: &LAYER_CURVES[15],
         dyes: &[
             (
                 5,
@@ -48919,6 +48939,7 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
                 1.978396950862344,
             ],
         ],
+        density_curves_layers: &LAYER_CURVES[16],
         dyes: &[
             (
                 5,
@@ -51748,6 +51769,7 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
                 -0.0003943649065326901,
             ],
         ],
+        density_curves_layers: &LAYER_CURVES[17],
         dyes: &[
             (
                 4,
@@ -54635,6 +54657,7 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
                 -0.00039436490653265056,
             ],
         ],
+        density_curves_layers: &LAYER_CURVES[18],
         dyes: &[
             (
                 5,
@@ -57478,6 +57501,7 @@ pub(super) static FILM_CALIBRATIONS: [FilmCalibration; 20] = [
                 -0.00039436490653272933,
             ],
         ],
+        density_curves_layers: &LAYER_CURVES[19],
         dyes: &[
             (
                 9,

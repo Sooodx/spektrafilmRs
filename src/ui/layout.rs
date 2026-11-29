@@ -3,7 +3,7 @@ mod slider;
 mod spatial;
 
 pub(super) use materials::{FilmCategory, PaperCategory, sync_film_category, sync_paper_category};
-pub(super) use spatial::spatial_controls_disabled_transition;
+pub(super) use spatial::{next_effect_seed, spatial_controls_disabled_transition};
 
 use super::{
     Darkroom, EditSaveState, ExportFormat, ExportState, PresetState, ViewMode,
@@ -25,7 +25,8 @@ use gpui::{
 use materials::{film_indices, paper_indices};
 use slider::Adjustment;
 use spatial::{
-    FilmFormatPreset, custom_film_format_label, film_halation_prior_note, spatial_status_summary,
+    FilmFormatPreset, custom_film_format_label, film_halation_prior_note, format_effect_seed,
+    spatial_status_summary,
 };
 
 const FILM_LIST_SCROLL_THRESHOLD: usize = 6;
@@ -1022,6 +1023,105 @@ impl Darkroom {
                 .child(self.adjustment(Adjustment::ScatterScale, enabled, scroll, window, cx));
         }
 
+        let grain_hint = if !spatial.grain_enabled {
+            "颗粒与染料云"
+        } else if spatial.grain_sublayers {
+            "3 亚层 · 染料云"
+        } else {
+            "单层颗粒"
+        };
+        let mut develop_stage = div()
+            .mt_2()
+            .pt_2()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_xs()
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(if enabled { TEXT } else { MUTED }))
+                            .child("显影"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_right()
+                            .text_color(rgb(MUTED))
+                            .child(grain_hint),
+                    ),
+            )
+            .child(toggle_row(
+                "spatial-grain-toggle",
+                "胶片颗粒",
+                spatial.grain_enabled,
+                enabled,
+                cx.listener(|this, _, window, cx| this.toggle_grain(window, cx)),
+            ));
+        if spatial.grain_enabled {
+            develop_stage = develop_stage
+                .child(toggle_row(
+                    "spatial-grain-sublayers-toggle",
+                    "亚层与染料云",
+                    spatial.grain_sublayers,
+                    enabled,
+                    cx.listener(|this, _, window, cx| this.toggle_grain_sublayers(window, cx)),
+                ))
+                .child(self.adjustment(Adjustment::GrainSize, enabled, scroll, window, cx))
+                .child(self.adjustment(Adjustment::GrainBlur, enabled, scroll, window, cx))
+                .child(
+                    div()
+                        .mt_1()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(rgb(if enabled { SECONDARY } else { MUTED }))
+                                .child("随机种子"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .child(format_effect_seed(self.effect_seed)),
+                                )
+                                .child(
+                                    button(
+                                        "spatial-randomize-seed",
+                                        "换一组",
+                                        ButtonStyle::Normal,
+                                        enabled,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.randomize_effect_seed(window, cx);
+                                        }),
+                                    )
+                                    .px_2(),
+                                ),
+                        ),
+                );
+        }
+
         group("质感与空间效果")
             .child(
                 div()
@@ -1074,6 +1174,7 @@ impl Darkroom {
             )
             .child(div().flex().gap_1().children(format_buttons))
             .child(capture_stage)
+            .child(develop_stage)
     }
 
     fn print_exposure_compensation(&self, enabled: bool, cx: &Context<Self>) -> Div {

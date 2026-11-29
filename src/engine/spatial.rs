@@ -13,7 +13,7 @@ fn fir_radius(sigma: f64) -> usize {
     (3.0 * sigma + 0.5).floor() as usize
 }
 
-fn filter_padding(sigma: f64) -> u32 {
+pub(super) fn filter_padding(sigma: f64) -> u32 {
     if sigma < FIR_SIGMA_LIMIT {
         fir_radius(sigma) as u32
     } else {
@@ -56,6 +56,9 @@ pub(super) fn apply(
 ) {
     let scatter = settings.has_active_scatter();
     let halation = settings.has_active_halation();
+    if !scatter && !halation {
+        return;
+    }
     let mut channel = Vec::with_capacity(raw.len());
     for c in 0..3 {
         let strength = film.halation_strength[c] * settings.halation_amount;
@@ -133,7 +136,12 @@ fn gaussian_mixture(
     result
 }
 
-fn gaussian_filter_2d_channel(data: &[f64], width: usize, height: usize, sigma: f64) -> Vec<f64> {
+pub(super) fn gaussian_filter_2d_channel(
+    data: &[f64],
+    width: usize,
+    height: usize,
+    sigma: f64,
+) -> Vec<f64> {
     if data.is_empty() || sigma <= 0.0 {
         return data.to_vec();
     }
