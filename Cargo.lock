@@ -4931,6 +4931,7 @@ name = "spektrafilm-desktop"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "exr",
  "gpui",
  "image",
  "moxcms",

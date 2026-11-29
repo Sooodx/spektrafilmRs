@@ -8,7 +8,7 @@ use crate::{
         EditHistory, EditInput, EditParameters, EditPreset, EditRecord, PRESET_SUFFIX,
         is_edit_record_path, is_preset_path,
     },
-    engine::{Engine, FILM_INFOS, OutputPath, PAPER_INFOS, Settings},
+    engine::{Engine, FILM_INFOS, OutputColorSpace, OutputPath, PAPER_INFOS, Settings},
     photo::{
         CropRect, ExportFormat, ExportProgress, InputColor, InputEncoding, MeteringMethod, Photo,
         RawWhiteBalance, Rotation, clamp_camera_ev_for_auto_exposure,
@@ -64,6 +64,7 @@ pub(crate) struct Darkroom {
     metering_picker_open: bool,
     metered_ev: Option<f64>,
     export_format: ExportFormat,
+    export_color_space: OutputColorSpace,
     dialog_open: bool,
 
     loads: LoadQueue,
@@ -164,7 +165,8 @@ impl Darkroom {
             metering_method: MeteringMethod::CenterWeighted,
             metering_picker_open: false,
             metered_ev: None,
-            export_format: ExportFormat::Tiff,
+            export_format: ExportFormat::Tiff16,
+            export_color_space: OutputColorSpace::Srgb,
             dialog_open: false,
             loads: LoadQueue::default(),
             load_running: false,
@@ -1532,6 +1534,7 @@ impl Darkroom {
         let settings = self.settings;
         let effect_seed = self.effect_seed;
         let format = self.export_format;
+        let color_space = self.export_color_space;
         let rotation = self.rotation;
         let crop = self.crop;
         let stem = source.file_stem().unwrap_or_default().to_string_lossy();
@@ -1606,6 +1609,7 @@ impl Darkroom {
                         &source,
                         path,
                         format,
+                        color_space,
                         rotation,
                         crop,
                         &export_progress,
@@ -1647,6 +1651,7 @@ fn export_photo(
     source: &Path,
     mut path: PathBuf,
     format: ExportFormat,
+    color_space: OutputColorSpace,
     rotation: Rotation,
     crop: Option<CropRect>,
     progress: &ExportProgress,
@@ -1674,6 +1679,7 @@ fn export_photo(
         &path,
         &engine,
         format,
+        color_space,
         rotation,
         crop,
         !needs_extension,

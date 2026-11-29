@@ -17,9 +17,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(crate) use spatial::GlareField;
 
 use calibration::{
-    ENLARGER, FILM_CALIBRATIONS, NEUTRAL_FILTERS, PAPER_CALIBRATIONS, SRGB_ENCODING_MATRIX,
+    ENLARGER, FILM_CALIBRATIONS, NEUTRAL_FILTERS, OUTPUT_CALIBRATIONS, PAPER_CALIBRATIONS,
 };
-use gamut::ScanGamut;
+use gamut::{BoundaryTable, ScanGamut, signed_power};
 
 pub(crate) fn linear_srgb_luminance(rgb: [f64; 3]) -> f64 {
     dot(calibration::SRGB_TO_XYZ[1], rgb)
@@ -30,6 +30,55 @@ pub enum OutputPath {
     #[default]
     Print,
     DirectScan,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OutputColorSpace {
+    #[default]
+    Srgb,
+    DisplayP3,
+    AdobeRgb,
+    Rec2020,
+    ProPhotoRgb,
+}
+
+impl OutputColorSpace {
+    pub const ALL: [Self; 5] = [
+        Self::Srgb,
+        Self::DisplayP3,
+        Self::AdobeRgb,
+        Self::Rec2020,
+        Self::ProPhotoRgb,
+    ];
+
+    #[allow(dead_code)] // Stable ID for format selection and reference fixtures.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Srgb => "srgb",
+            Self::DisplayP3 => "display-p3",
+            Self::AdobeRgb => "adobe-rgb",
+            Self::Rec2020 => "rec2020",
+            Self::ProPhotoRgb => "prophoto-rgb",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Srgb => "sRGB",
+            Self::DisplayP3 => "Display P3",
+            Self::AdobeRgb => "Adobe RGB",
+            Self::Rec2020 => "Rec.2020",
+            Self::ProPhotoRgb => "ProPhoto RGB",
+        }
+    }
+
+    fn calibration(self) -> &'static OutputCalibration {
+        &OUTPUT_CALIBRATIONS[self as usize]
+    }
+
+    pub(crate) fn chromaticities(self) -> [[f64; 2]; 4] {
+        self.calibration().chromaticities
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -467,6 +516,58 @@ type Channels = [f64; 3];
 type Matrix = [Channels; 3];
 type Curve = [[f64; 4]; 256];
 
+#[derive(Clone, Copy)]
+enum ViewingIlluminant {
+    D50,
+    K75P,
+}
+
+struct OutputCalibration {
+    viewing_xyz_to_rgb: [Matrix; 2],
+    xyz_to_rgb: Matrix,
+    rgb_to_xyz: Matrix,
+    white_xyz: Channels,
+    encoding_matrix: Matrix,
+    chromaticities: [[f64; 2]; 4],
+    boundary: &'static BoundaryTable,
+}
+
+/// Prepared scan color conversion, reused across an export's pixels.
+pub struct OutputTransform {
+    gamut: ScanGamut,
+    calibration: &'static OutputCalibration,
+    encode: Option<fn(f64) -> f64>,
+}
+
+impl OutputTransform {
+    fn new(color_space: OutputColorSpace, cctf_encoded: bool) -> Self {
+        Self {
+            gamut: ScanGamut::new(color_space),
+            calibration: color_space.calibration(),
+            encode: cctf_encoded.then_some(encoding_curve(color_space)),
+        }
+    }
+
+    fn to_linear_rgb(&self, xyz: Channels, illuminant: ViewingIlluminant) -> Channels {
+        let rgb = matrix_vector(
+            &self.calibration.viewing_xyz_to_rgb[illuminant as usize],
+            xyz,
+        );
+        self.gamut.compress(rgb)
+    }
+
+    fn apply(&self, xyz: Channels, illuminant: ViewingIlluminant) -> Channels {
+        let linear = self.to_linear_rgb(xyz, illuminant);
+        if let Some(encode) = self.encode {
+            // The reference encodes with RGB_to_RGB, which composes the
+            // published forward and inverse matrices before applying the CCTF.
+            matrix_vector(&self.calibration.encoding_matrix, linear).map(encode)
+        } else {
+            linear
+        }
+    }
+}
+
 const TC_SIZE: usize = 192;
 const TC_BYTES: usize = TC_SIZE * TC_SIZE * 3 * size_of::<f32>();
 const LAYER_CURVE_BYTES: usize = 256 * 3 * 3 * size_of::<f32>();
@@ -482,13 +583,13 @@ struct FilmCalibration {
     halation_first_sigma_um: Channels,
     halation_strength: Channels,
     positive: bool,
-    scan_to_srgb: Matrix,
+    viewing_illuminant: ViewingIlluminant,
     scan_bands: &'static [([f64; 4], Channels)],
 }
 
 struct PaperCalibration {
     illuminant_xyz: Channels,
-    scan_to_srgb: Matrix,
+    viewing_illuminant: ViewingIlluminant,
     curve: &'static Curve,
     sensitivity: &'static [Channels; 81],
     scan_bands: &'static [([f64; 4], Channels)],
@@ -552,7 +653,9 @@ pub struct Engine {
     film_curve_before_couplers: Curve,
     film_maxima: Channels,
     output: OutputStage,
-    scan_gamut: ScanGamut,
+    viewing_illuminant: ViewingIlluminant,
+    preview_scan_to_rgb: &'static Matrix,
+    preview_gamut: ScanGamut,
 }
 
 enum OutputStage {
@@ -561,7 +664,6 @@ enum OutputStage {
         scanner: Vec<SpectralBand>,
     },
     DirectScan {
-        scan_to_srgb: Matrix,
         scanner: Vec<SpectralBand>,
     },
 }
@@ -590,16 +692,19 @@ impl Engine {
             return Err("Camera exposure is outside the supported range".into());
         }
 
-        let output = match settings.output_path {
+        let (output, viewing_illuminant) = match settings.output_path {
             OutputPath::Print => {
                 let printer = Printer::new(settings, film, camera_scale)?;
                 let scanner = build_scanner(printer.paper.scan_bands);
-                OutputStage::Print { printer, scanner }
+                let viewing_illuminant = printer.paper.viewing_illuminant;
+                (OutputStage::Print { printer, scanner }, viewing_illuminant)
             }
-            OutputPath::DirectScan => OutputStage::DirectScan {
-                scan_to_srgb: film.scan_to_srgb,
-                scanner: build_scanner(film.scan_bands),
-            },
+            OutputPath::DirectScan => (
+                OutputStage::DirectScan {
+                    scanner: build_scanner(film.scan_bands),
+                },
+                film.viewing_illuminant,
+            ),
         };
         let (film_curve, film_curve_before_couplers, film_maxima) =
             film_curves(film.curve, &film.couplers, film.positive);
@@ -619,7 +724,10 @@ impl Engine {
             film_curve_before_couplers,
             film_maxima,
             output,
-            scan_gamut: ScanGamut::new(),
+            viewing_illuminant,
+            preview_scan_to_rgb: &OutputColorSpace::Srgb.calibration().viewing_xyz_to_rgb
+                [viewing_illuminant as usize],
+            preview_gamut: ScanGamut::new(OutputColorSpace::Srgb),
         })
     }
 
@@ -630,6 +738,26 @@ impl Engine {
     /// Process linear sRGB primaries and return unquantized sRGB-encoded components.
     pub fn pixel(&self, linear_srgb: [f64; 3]) -> [f64; 3] {
         self.print_negative(self.develop_negative(linear_srgb))
+    }
+
+    pub fn output_transform(
+        &self,
+        color_space: OutputColorSpace,
+        cctf_encoded: bool,
+    ) -> OutputTransform {
+        OutputTransform::new(color_space, cctf_encoded)
+    }
+
+    /// Develop a single linear sRGB pixel and scan it into the selected output space.
+    #[allow(dead_code)] // Exports reuse a prepared transform across their pixels.
+    pub fn pixel_in(
+        &self,
+        linear_srgb: [f64; 3],
+        color_space: OutputColorSpace,
+        cctf_encoded: bool,
+    ) -> [f64; 3] {
+        let output = self.output_transform(color_space, cctf_encoded);
+        self.print_negative_with_output(self.develop_negative(linear_srgb), None, &output)
     }
 
     pub fn output_path(&self) -> OutputPath {
@@ -964,15 +1092,35 @@ impl Engine {
         film_density: Channels,
         glare_amount: Option<f64>,
     ) -> Channels {
+        // Preview always uses the same sRGB transfer function.
         encode_scan(self.linear_output(film_density, glare_amount))
     }
 
     fn linear_output(&self, film_density: Channels, glare_amount: Option<f64>) -> Channels {
-        self.scan_gamut
+        self.preview_gamut
             .compress(self.scan_negative(film_density, glare_amount))
     }
 
+    pub fn print_negative_with_output(
+        &self,
+        film_density: [f64; 3],
+        glare_amount: Option<f64>,
+        output: &OutputTransform,
+    ) -> [f64; 3] {
+        output.apply(
+            self.scan_negative_xyz(film_density, glare_amount),
+            self.viewing_illuminant,
+        )
+    }
+
     fn scan_negative(&self, film_density: Channels, glare_amount: Option<f64>) -> Channels {
+        matrix_vector(
+            self.preview_scan_to_rgb,
+            self.scan_negative_xyz(film_density, glare_amount),
+        )
+    }
+
+    fn scan_negative_xyz(&self, film_density: Channels, glare_amount: Option<f64>) -> Channels {
         match &self.output {
             OutputStage::Print { printer, scanner } => {
                 let print_log = printer.print_log_exposure(film_density);
@@ -980,12 +1128,9 @@ impl Engine {
                 if let Some(amount) = glare_amount {
                     xyz = printer.paper.add_glare(xyz, amount);
                 }
-                matrix_vector(&printer.paper.scan_to_srgb, xyz)
+                xyz
             }
-            OutputStage::DirectScan {
-                scan_to_srgb,
-                scanner,
-            } => matrix_vector(scan_to_srgb, scan_xyz(scanner, film_density)),
+            OutputStage::DirectScan { scanner } => scan_xyz(scanner, film_density),
         }
     }
 
@@ -1376,7 +1521,28 @@ fn read_f32(table: &[u8], index: usize) -> f64 {
 fn encode_scan(linear: Channels) -> Channels {
     // The reference encodes through its published sRGB matrices, whose rounded
     // coefficients compose to a near-identity matrix.
-    matrix_vector(&SRGB_ENCODING_MATRIX, linear).map(encode_srgb)
+    matrix_vector(&OUTPUT_CALIBRATIONS[0].encoding_matrix, linear).map(encode_srgb)
+}
+
+fn encoding_curve(color_space: OutputColorSpace) -> fn(f64) -> f64 {
+    match color_space {
+        OutputColorSpace::Srgb | OutputColorSpace::DisplayP3 => encode_srgb,
+        OutputColorSpace::AdobeRgb => |v| signed_power(v, 256.0 / 563.0),
+        OutputColorSpace::Rec2020 => |v| {
+            if v < 0.018 {
+                4.5 * v
+            } else {
+                1.099 * signed_power(v, 0.45) - 0.099
+            }
+        },
+        OutputColorSpace::ProPhotoRgb => |v| {
+            if v < 1.0 / 512.0 {
+                16.0 * v
+            } else {
+                signed_power(v, 1.0 / 1.8)
+            }
+        },
+    }
 }
 
 pub(crate) fn encode_srgb(linear: f64) -> f64 {

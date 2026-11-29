@@ -259,7 +259,7 @@ fn rotated_previews_regions_and_exports_match_physically_rotated_input() {
                 "{rotation:?}, stride {stride}"
             );
         }
-        for format in [ExportFormat::Tiff, ExportFormat::Jpeg] {
+        for format in [ExportFormat::Tiff16, ExportFormat::Jpeg] {
             let actual = directory
                 .path()
                 .join("actual")
@@ -274,6 +274,7 @@ fn rotated_previews_regions_and_exports_match_physically_rotated_input() {
                     &actual,
                     &engine,
                     format,
+                    OutputColorSpace::Srgb,
                     rotation,
                     Some(crop),
                     true,
@@ -286,6 +287,7 @@ fn rotated_previews_regions_and_exports_match_physically_rotated_input() {
                     &expected,
                     &engine,
                     format,
+                    OutputColorSpace::Srgb,
                     Rotation::None,
                     Some(crop),
                     true,
@@ -617,8 +619,9 @@ fn native_region_matches_full_render_including_source_edges() {
             Rotation::None,
             photo.rotated_full_rect(Rotation::None),
             &engine,
+            &engine.output_transform(OutputColorSpace::Srgb, true),
             &ExportProgress::default(),
-            |v| (v * 255.0).round() as u8,
+            |v| (v.clamp(0., 1.) * 255.0).round() as u8,
         )
         .unwrap();
     let original = photo.preview(19, None);
@@ -771,7 +774,7 @@ fn cropped_native_tile_and_export_use_the_same_pixels() {
         .unwrap();
     assert_eq!(tile, overview);
     let directory = tempfile::tempdir().unwrap();
-    for format in [ExportFormat::Tiff, ExportFormat::Jpeg] {
+    for format in [ExportFormat::Tiff16, ExportFormat::Jpeg] {
         let path = directory
             .path()
             .join("print")
@@ -782,6 +785,7 @@ fn cropped_native_tile_and_export_use_the_same_pixels() {
                 &path,
                 &engine,
                 format,
+                OutputColorSpace::Srgb,
                 Rotation::None,
                 Some(crop),
                 false,
@@ -791,12 +795,15 @@ fn cropped_native_tile_and_export_use_the_same_pixels() {
         let saved = image::open(path).unwrap();
         assert_eq!((saved.width(), saved.height()), (crop.width, crop.height));
         assert_eq!(progress.rows(), crop.height);
-        if format == ExportFormat::Tiff {
+        if format == ExportFormat::Tiff16 {
             let rgb = saved.into_rgb16();
             for (x, y, pixel) in rgb.enumerate_pixels() {
                 let original = photo.linear[(crop.x + x, crop.y + y)].0.map(f64::from);
                 let print = engine.pixel(original).map(|v| v.clamp(0.0, 1.0));
-                assert_eq!(pixel.0, print.map(|v| (65535.0 * v).round() as u16));
+                assert_eq!(
+                    pixel.0,
+                    print.map(|v| (65535.0 * v.clamp(0., 1.)).round() as u16)
+                );
                 assert_eq!(
                     &tile[(x, y)].0[..3],
                     &pixel.0.map(|v| ((u32::from(v) + 128) / 257) as u8)
@@ -866,7 +873,14 @@ fn check_spatial_hdr_tiles(
     let mut unquantized = vec![0.0; source.len() * 3];
     let progress = ExportProgress::default();
     photo
-        .render_spatial_export(grid, engine, &progress, &|value| value, &mut unquantized)
+        .render_spatial_export(
+            grid,
+            engine,
+            &engine.output_transform(OutputColorSpace::Srgb, true),
+            &progress,
+            &|value| value.clamp(0.0, 1.0),
+            &mut unquantized,
+        )
         .unwrap();
     assert_eq!(progress.rows(), crop.height);
     let glare = grid.print_glare(engine, grid_rect, &cancelled).unwrap();
@@ -893,7 +907,8 @@ fn check_spatial_hdr_tiles(
         .export(
             &path,
             engine,
-            ExportFormat::Tiff,
+            ExportFormat::Tiff16,
+            OutputColorSpace::Srgb,
             rotation,
             Some(crop),
             true,
@@ -1085,8 +1100,9 @@ fn spatial_export_is_bit_exact_across_runs_and_thread_counts() {
                     Rotation::None,
                     crop,
                     engine,
+                    &engine.output_transform(OutputColorSpace::Srgb, true),
                     &ExportProgress::default(),
-                    f64::to_bits,
+                    |v| v.clamp(0., 1.).to_bits(),
                 )
                 .unwrap()
         })
@@ -1498,8 +1514,9 @@ fn direct_scan_ignores_glare_in_preview_regions_and_export() {
                 Rotation::None,
                 crop,
                 engine,
+                &engine.output_transform(OutputColorSpace::Srgb, true),
                 &ExportProgress::default(),
-                f64::to_bits,
+                |v| v.clamp(0., 1.).to_bits(),
             )
             .unwrap()
     };
@@ -1538,8 +1555,9 @@ fn bypass_and_inactive_spatial_settings_keep_baseline_pixels() {
             Rotation::None,
             crop,
             &baseline,
+            &baseline.output_transform(OutputColorSpace::Srgb, true),
             &ExportProgress::default(),
-            |v| (65535.0 * v).round() as u16,
+            |v| (65535.0 * v.clamp(0., 1.)).round() as u16,
         )
         .unwrap();
     for spatial in [
@@ -1615,8 +1633,9 @@ fn bypass_and_inactive_spatial_settings_keep_baseline_pixels() {
                     Rotation::None,
                     crop,
                     &engine,
+                    &engine.output_transform(OutputColorSpace::Srgb, true),
                     &ExportProgress::default(),
-                    |v| (65535.0 * v).round() as u16
+                    |v| (65535.0 * v.clamp(0., 1.)).round() as u16
                 )
                 .unwrap(),
             baseline_export,
@@ -1734,6 +1753,7 @@ fn jpeg_size_limit_uses_crop_dimensions() {
             &path,
             &engine,
             ExportFormat::Jpeg,
+            OutputColorSpace::Srgb,
             Rotation::None,
             None,
             false,
@@ -1753,6 +1773,7 @@ fn jpeg_size_limit_uses_crop_dimensions() {
             &path,
             &engine,
             ExportFormat::Jpeg,
+            OutputColorSpace::Srgb,
             Rotation::None,
             Some(crop),
             false,
@@ -1909,7 +1930,8 @@ fn full_resolution_export_agrees_with_preview_and_can_be_reopened() {
         .export(
             &path,
             &engine,
-            ExportFormat::Tiff,
+            ExportFormat::Tiff16,
+            OutputColorSpace::Srgb,
             Rotation::None,
             None,
             true,
@@ -1939,6 +1961,7 @@ fn full_resolution_export_agrees_with_preview_and_can_be_reopened() {
             &jpeg,
             &engine,
             ExportFormat::Jpeg,
+            OutputColorSpace::Srgb,
             Rotation::None,
             None,
             true,
@@ -1969,6 +1992,7 @@ fn full_resolution_export_agrees_with_preview_and_can_be_reopened() {
                 &target,
                 &engine,
                 ExportFormat::Jpeg,
+                OutputColorSpace::Srgb,
                 Rotation::None,
                 None,
                 true,
@@ -1982,7 +2006,8 @@ fn full_resolution_export_agrees_with_preview_and_can_be_reopened() {
         photo.export(
             &target,
             &engine,
-            ExportFormat::Tiff,
+            ExportFormat::Tiff16,
+            OutputColorSpace::Srgb,
             Rotation::None,
             None,
             true,
@@ -1995,7 +2020,8 @@ fn full_resolution_export_agrees_with_preview_and_can_be_reopened() {
             .export(
                 &target,
                 &engine,
-                ExportFormat::Tiff,
+                ExportFormat::Tiff16,
+                OutputColorSpace::Srgb,
                 Rotation::None,
                 None,
                 false,
@@ -2005,4 +2031,430 @@ fn full_resolution_export_agrees_with_preview_and_can_be_reopened() {
     );
     assert_eq!(std::fs::read(&target).unwrap(), existing);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+}
+
+#[test]
+fn all_export_formats_and_spaces_round_trip_a_rotated_crop() {
+    use exr::prelude::{Compression, MetaData, SampleType, read_first_rgba_layer_from_file};
+
+    let mut photo = preview_photo();
+    photo.linear = Rgb32FImage::from_fn(43, 31, |x, y| {
+        Rgb([0.12 + x as f32 / 91., 0.13 + y as f32 / 107., 0.26])
+    });
+    let rotation = Rotation::Cw90;
+    let crop = CropRect {
+        x: 3,
+        y: 5,
+        width: 24,
+        height: 32,
+    };
+    let grid = SampleGrid {
+        rotation,
+        crop,
+        stride: 1,
+    };
+    let grid_rect = CropRect::full(crop.width, crop.height);
+    let cancelled = AtomicBool::new(false);
+    let source = photo.sample_grid(grid, grid_rect, &cancelled).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    for spatial in [false, true] {
+        let engine = Engine::new_with_seed(
+            Settings {
+                spatial: SpatialSettings {
+                    halation_enabled: spatial,
+                    print_glare_enabled: spatial,
+                    print_glare_percent: 0.5,
+                    ..SpatialSettings::default()
+                },
+                ..Settings::default()
+            },
+            14,
+        )
+        .unwrap();
+        let densities = engine.develop_negative_buffer_at(
+            &source,
+            crop.width as usize,
+            crop.height as usize,
+            photo.full_pixel_size_um(&engine),
+            grid.origin(0, 0),
+        );
+        let glare = grid.print_glare(&engine, grid_rect, &cancelled).unwrap();
+        for space in OutputColorSpace::ALL {
+            let expected = |x, y, output: &OutputTransform| {
+                let density = densities[(y * crop.width + x) as usize];
+                let glare = glare.as_ref().map(|g| g.amount(x, y));
+                engine.print_negative_with_output(density, glare, output)
+            };
+            let mut round_trips = Vec::new();
+            for format in ExportFormat::ALL {
+                let path = directory.path().join(format!(
+                    "{}-{}-{spatial}.{}",
+                    space.id(),
+                    format.id(),
+                    format.extension(),
+                ));
+                let progress = ExportProgress::default();
+                photo
+                    .export(
+                        &path,
+                        &engine,
+                        format,
+                        space,
+                        rotation,
+                        Some(crop),
+                        false,
+                        &progress,
+                    )
+                    .unwrap();
+                assert_eq!(progress.rows(), crop.height);
+                let reopened = Photo::open(&path, InputEncoding::Srgb).unwrap();
+                assert_eq!(reopened.linear.dimensions(), (crop.width, crop.height));
+                assert!(matches!(
+                    reopened.input_color,
+                    InputColor::Embedded { linear, .. } if linear == format.is_linear()
+                ));
+                let output = engine.output_transform(space, !format.is_linear());
+                if format == ExportFormat::Exr {
+                    let metadata = MetaData::read_from_file(&path, true).unwrap();
+                    assert_eq!(metadata.headers.len(), 1);
+                    let header = &metadata.headers[0];
+                    assert_eq!(header.compression, Compression::ZIP16);
+                    assert_eq!(header.channels.list.len(), 3);
+                    assert_eq!(header.channels.uniform_sample_type, Some(SampleType::F32));
+                    let tag = header.shared_attributes.chromaticities.unwrap();
+                    let xy = [tag.red, tag.green, tag.blue, tag.white];
+                    assert_eq!(
+                        xy.map(|p| [p.x(), p.y()]),
+                        space.chromaticities().map(|p| p.map(|v| v as f32))
+                    );
+                    let decoded = read_first_rgba_layer_from_file(
+                        &path,
+                        |size, _| Rgb32FImage::new(size.width() as u32, size.height() as u32),
+                        |image, pos, (r, g, b, _): (f32, f32, f32, f32)| {
+                            image.put_pixel(pos.x() as u32, pos.y() as u32, Rgb([r, g, b]));
+                        },
+                    )
+                    .unwrap();
+                    for (x, y, pixel) in decoded.layer_data.channel_data.pixels.enumerate_pixels() {
+                        assert!((0..3).all(|c| {
+                            (f64::from(pixel[c]) - expected(x, y, &output)[c]).abs() < 1e-7
+                        }));
+                    }
+                    assert_eq!(reopened.bits_per_channel, 32);
+                    assert_eq!(
+                        reopened.input_color.label(),
+                        format!("OpenEXR · {} · 线性", space.label())
+                    );
+                } else {
+                    let file = std::io::BufReader::new(std::fs::File::open(&path).unwrap());
+                    let mut decoder: Box<dyn ImageDecoder> = if format == ExportFormat::Jpeg {
+                        Box::new(image::codecs::jpeg::JpegDecoder::new(file).unwrap())
+                    } else {
+                        Box::new(image::codecs::tiff::TiffDecoder::new(file).unwrap())
+                    };
+                    let icc = decoder.icc_profile().unwrap().unwrap();
+                    let profile = ColorProfile::new_from_slice(&icc).unwrap();
+                    let expected_profile = output_profile(space, format.is_linear());
+                    let actual_colorants = profile.colorant_matrix().v;
+                    let expected_colorants = expected_profile.colorant_matrix().v;
+                    for (actual, expected) in actual_colorants
+                        .into_iter()
+                        .flatten()
+                        .zip(expected_colorants.into_iter().flatten())
+                    {
+                        assert!(
+                            (actual - expected).abs() < 1.6e-5,
+                            "{space:?}: {actual} != {expected}"
+                        );
+                    }
+                    if format.is_linear() || space == OutputColorSpace::DisplayP3 {
+                        assert!(profile.cicp.is_none());
+                    }
+                    let bits = match format {
+                        ExportFormat::Tiff16 => {
+                            assert_eq!(decoder.color_type(), image::ColorType::Rgb16);
+                            let decoded = DynamicImage::from_decoder(decoder).unwrap().into_rgb16();
+                            for (x, y, pixel) in decoded.enumerate_pixels() {
+                                let expected = expected(x, y, &output)
+                                    .map(|v| (65535.0 * v.clamp(0.0, 1.0)).round() as u16);
+                                assert!(
+                                    pixel
+                                        .0
+                                        .into_iter()
+                                        .zip(expected)
+                                        .all(|(a, b)| a.abs_diff(b) <= 1)
+                                );
+                            }
+                            16
+                        }
+                        ExportFormat::Tiff32F => {
+                            assert_eq!(decoder.color_type(), image::ColorType::Rgb32F);
+                            for curve in [profile.red_trc, profile.green_trc, profile.blue_trc] {
+                                assert!(
+                                    matches!(curve, Some(ToneReprCurve::Lut(ref lut)) if lut.is_empty())
+                                );
+                            }
+                            let decoded =
+                                DynamicImage::from_decoder(decoder).unwrap().into_rgb32f();
+                            for (x, y, pixel) in decoded.enumerate_pixels() {
+                                assert!((0..3).all(|c| {
+                                    (f64::from(pixel[c]) - expected(x, y, &output)[c]).abs() < 1e-7
+                                }));
+                            }
+                            32
+                        }
+                        ExportFormat::Jpeg => {
+                            assert_eq!(decoder.color_type(), image::ColorType::Rgb8);
+                            8
+                        }
+                        ExportFormat::Exr => unreachable!(),
+                    };
+                    assert_eq!(reopened.bits_per_channel, bits);
+                }
+                round_trips.push((format, reopened.linear));
+            }
+
+            let (_, linear_tiff) = round_trips
+                .iter()
+                .find(|(format, _)| *format == ExportFormat::Tiff32F)
+                .unwrap();
+            for (format, reopened) in &round_trips {
+                let error = linear_tiff
+                    .as_raw()
+                    .iter()
+                    .zip(reopened.as_raw())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                let limit = match format {
+                    ExportFormat::Jpeg => 0.028,
+                    ExportFormat::Tiff16 | ExportFormat::Exr => 2e-4,
+                    ExportFormat::Tiff32F => 0.0,
+                };
+                assert!(
+                    error <= limit,
+                    "{space:?} {format:?}, spatial={spatial}: {error:e}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn encoded_prophoto_and_rec2020_icc_decode_the_expected_curves() {
+    for (space, samples, encode_fn) in [
+        (
+            OutputColorSpace::ProPhotoRgb,
+            [0.00025, 0.001, 0.0019, 0.002, 0.003, 0.18, 0.6],
+            (|v: f32| {
+                if v < 1.0 / 512.0 {
+                    16.0 * v
+                } else {
+                    v.powf(1.0 / 1.8)
+                }
+            }) as fn(f32) -> f32,
+        ),
+        (
+            OutputColorSpace::Rec2020,
+            [0.001, 0.01, 0.0179, 0.0181, 0.022, 0.18, 0.6],
+            |v| {
+                if v < 0.018 {
+                    4.5 * v
+                } else {
+                    1.099 * v.powf(0.45) - 0.099
+                }
+            },
+        ),
+    ] {
+        let icc = output_profile(space, false).encode().unwrap();
+        let source = ColorProfile::new_from_slice(&icc).unwrap();
+        let target =
+            ColorProfile::new_from_slice(&output_profile(space, true).encode().unwrap()).unwrap();
+        let transform = source
+            .create_transform_f32(
+                Layout::Rgb,
+                &target,
+                Layout::Rgb,
+                TransformOptions::default(),
+            )
+            .unwrap();
+        let encoded: Vec<_> = samples.iter().flat_map(|&v| [encode_fn(v); 3]).collect();
+        let mut decoded = vec![0.0; encoded.len()];
+        transform.transform(&encoded, &mut decoded).unwrap();
+        for (actual, expected) in decoded
+            .into_iter()
+            .zip(samples.into_iter().flat_map(|v| [v; 3]))
+        {
+            assert!(
+                (actual - expected).abs() < 4e-5,
+                "{space:?}: {actual} != {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn openexr_chromaticities_convert_extended_values_to_linear_srgb() {
+    use exr::meta::attribute::Chromaticities;
+    use exr::prelude::{Image, SpecificChannels, Vec2, WritableImage};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("input.EXR");
+    let value = [-0.025_f32, 0.3, 1.25];
+    // Independent colour-science Bradford conversion using f32 header coordinates.
+    let expected = [
+        value,
+        [-0.098_105_55, 0.313_668_52, 1.349_742],
+        [-0.154_465_6, 0.3, 1.290_782_5],
+        [-0.308_866_98, 0.332_546_98, 1.368_692_2],
+        [-0.652_565_9, 0.371_588_47, 1.406_516_8],
+        [-0.333_237_47, 0.332_312_43, 1.403_124_8],
+    ];
+    let cases = OutputColorSpace::ALL
+        .into_iter()
+        .map(|space| (space.chromaticities(), space.label()))
+        .chain([(
+            [
+                [0.713, 0.293],
+                [0.165, 0.83],
+                [0.128, 0.044],
+                [0.32168, 0.33767],
+            ],
+            "自定义原色",
+        )]);
+    for ((xy, name), expected) in cases.zip(expected) {
+        let [r, g, b] = value;
+        let mut image = Image::from_channels((1, 1), SpecificChannels::rgb(move |_| (r, g, b)));
+        let [red, green, blue, white] = xy.map(|[x, y]| Vec2(x as f32, y as f32));
+        image.attributes.chromaticities = Some(Chromaticities {
+            red,
+            green,
+            blue,
+            white,
+        });
+        image.write().to_file(&path).unwrap();
+        let photo = Photo::open(&path, InputEncoding::LinearProPhoto).unwrap();
+        assert_eq!(photo.bits_per_channel, 32);
+        assert_eq!(
+            photo.input_color.label(),
+            format!("OpenEXR · {name} · 线性")
+        );
+        for (actual, expected) in photo.linear[(0, 0)].0.into_iter().zip(expected) {
+            assert!(
+                (actual - expected).abs() < 2e-7,
+                "{name}: {actual} != {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn openexr_half_and_untagged_import_and_invalid_samples() {
+    use exr::prelude::{f16, write_rgba_file};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("untagged.data");
+    let expected = [-0.0625, 0.375, 1.75];
+    let [r, g, b] = expected.map(f16::from_f32);
+    write_rgba_file(&path, 2, 1, |_, _| (r, g, b, f16::ONE)).unwrap();
+    let photo = Photo::open(&path, InputEncoding::Srgb).unwrap();
+    assert_eq!(photo.bits_per_channel, 16);
+    assert_eq!(photo.linear[(1, 0)].0, expected);
+    assert_eq!(photo.input_color.label(), "OpenEXR · 默认 Rec.709 · 线性");
+
+    for (samples, error) in [
+        ([0.25, 0.3, 1.0, 0.999], TRANSPARENT_INPUT),
+        ([f32::NAN, 0.3, 1.0, 1.0], NON_FINITE_INPUT),
+        ([0.25, f32::INFINITY, 1.0, 1.0], NON_FINITE_INPUT),
+        ([0.25, 0.3, 1.0, f32::NEG_INFINITY], NON_FINITE_INPUT),
+    ] {
+        let [r, g, b, a] = samples;
+        write_rgba_file(&path, 1, 1, |_, _| (r, g, b, a)).unwrap();
+        assert_eq!(
+            Photo::open(&path, InputEncoding::Srgb).err().as_deref(),
+            Some(error)
+        );
+    }
+}
+
+#[test]
+fn opaque_float_tiff_preserves_extended_values_and_rejects_invalid_samples() {
+    use image::Rgba;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("float.tiff");
+    let save = |value: [f32; 4]| {
+        let mut encoder = TiffEncoder::new(std::fs::File::create(&path).unwrap());
+        encoder
+            .set_icc_profile(
+                output_profile(OutputColorSpace::DisplayP3, true)
+                    .encode()
+                    .unwrap(),
+            )
+            .unwrap();
+        DynamicImage::ImageRgba32F(ImageBuffer::from_pixel(2, 1, Rgba(value)))
+            .write_with_encoder(encoder)
+            .unwrap();
+    };
+    save([-0.025, 0.3, 1.25, 1.0]);
+    let photo = Photo::open(&path, InputEncoding::Srgb).unwrap();
+    assert_eq!(photo.bits_per_channel, 32);
+    assert_eq!(photo.input_color.label(), "Display P3 (linear) · ICC 线性");
+    let expected = [-0.098_105_55, 0.313_668_52, 1.349_742];
+    for (actual, expected) in photo.linear[(1, 0)].0.into_iter().zip(expected) {
+        assert!((actual - expected).abs() < 2e-4, "{actual} != {expected}");
+    }
+    for (value, error) in [
+        ([0.0, 0.1, 0.2, 0.5], TRANSPARENT_INPUT),
+        ([0.0, f32::NAN, 0.2, 1.0], NON_FINITE_INPUT),
+        ([0.0, 0.1, f32::INFINITY, 1.0], NON_FINITE_INPUT),
+        ([0.0, 0.1, 0.2, f32::NAN], NON_FINITE_INPUT),
+    ] {
+        save(value);
+        assert_eq!(
+            Photo::open(&path, InputEncoding::Srgb).err().as_deref(),
+            Some(error)
+        );
+    }
+}
+
+#[test]
+fn float_export_is_atomic_with_cancellation_and_no_clobber() {
+    let photo = preview_photo();
+    let engine = Engine::new(Settings::default()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for format in [ExportFormat::Tiff32F, ExportFormat::Exr] {
+        let path = dir
+            .path()
+            .join("existing")
+            .with_extension(format.extension());
+        std::fs::write(&path, b"existing file").unwrap();
+        let export = |replace, progress| {
+            photo.export(
+                &path,
+                &engine,
+                format,
+                OutputColorSpace::Rec2020,
+                Rotation::None,
+                None,
+                replace,
+                progress,
+            )
+        };
+        let cancelled = ExportProgress::default();
+        cancelled.cancel();
+        assert_eq!(export(true, &cancelled), Err(CANCELLED.into()));
+        assert_eq!(cancelled.rows(), 0);
+        let progress = ExportProgress::default();
+        assert!(export(false, &progress).is_err());
+        assert_eq!(progress.rows(), photo.height());
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing file");
+        export(true, &ExportProgress::default()).unwrap();
+        assert_eq!(
+            Photo::open(&path, InputEncoding::Srgb)
+                .unwrap()
+                .bits_per_channel,
+            32
+        );
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
 }

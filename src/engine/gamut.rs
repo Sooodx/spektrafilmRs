@@ -1,10 +1,6 @@
 use std::f64::consts::{PI, TAU};
 
-use super::{
-    Channels, Matrix,
-    calibration::{SRGB_TO_XYZ, SRGB_WHITE_XYZ, XYZ_TO_SRGB},
-    matrix_vector, read_f32,
-};
+use super::{Channels, Matrix, OutputCalibration, OutputColorSpace, matrix_vector, read_f32};
 
 const CAM16: Matrix = [
     [0.401_288, 0.650_173, -0.051_461],
@@ -31,12 +27,12 @@ const CAM16_INVERSE: Matrix = [
 
 const LIGHTNESS_SAMPLES: usize = 64;
 const HUE_SAMPLES: usize = 720;
-type BoundaryTable = [u8; LIGHTNESS_SAMPLES * HUE_SAMPLES * size_of::<f32>()];
-const CAM16_BOUNDARY: &BoundaryTable = include_bytes!("srgb_cam16_boundary.f32le");
+pub(super) type BoundaryTable = [u8; LIGHTNESS_SAMPLES * HUE_SAMPLES * size_of::<f32>()];
 
 /// CAM16-UCS under the reference's fixed viewing conditions.
 /// Signed powers retain the scan's behavior on below-black values.
 pub(super) struct ScanGamut {
+    calibration: &'static OutputCalibration,
     cone_scale: Channels,
     inverse_cone_scale: Channels,
     induction: f64,
@@ -55,7 +51,8 @@ struct Hue {
 }
 
 impl ScanGamut {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(color_space: OutputColorSpace) -> Self {
+        let calibration = color_space.calibration();
         let adapting_luminance: f64 = 64.0;
         let background: f64 = 0.2;
         let k = (5.0 * adapting_luminance + 1.0).recip();
@@ -64,11 +61,12 @@ impl ScanGamut {
             + 0.1 * (1.0 - k4).powi(2) * (5.0 * adapting_luminance).cbrt();
         let degree = 1.0 - ((-adapting_luminance - 42.0) / 92.0).exp() / 3.6;
         let adaptation =
-            matrix_vector(&CAM16, SRGB_WHITE_XYZ).map(|cone| degree / cone + 1.0 - degree);
+            matrix_vector(&CAM16, calibration.white_xyz).map(|cone| degree / cone + 1.0 - degree);
         let cone_scale = adaptation.map(|factor| luminance_adaptation * factor);
         let induction = 0.725 / background.powf(0.2);
         let (sin, cos) = 2.0_f64.sin_cos();
         let mut view = Self {
+            calibration,
             cone_scale,
             inverse_cone_scale: cone_scale.map(f64::recip),
             induction,
@@ -79,19 +77,24 @@ impl ScanGamut {
             eccentricity_scale: (50_000.0 / 13.0) * induction,
             eccentricity_direction: [cos, -sin],
         };
-        view.white_response = view.achromatic(view.cone_responses(SRGB_WHITE_XYZ));
+        view.white_response = view.achromatic(view.cone_responses(calibration.white_xyz));
         view
     }
 
     pub(super) fn compress(&self, rgb: Channels) -> Channels {
-        let xyz = matrix_vector(&SRGB_TO_XYZ, rgb);
+        let xyz = matrix_vector(&self.calibration.rgb_to_xyz, rgb);
         let (j, chroma, hue) = self.to_ucs(xyz);
         // The diffuse white J' is 100 under these viewing conditions.
         let lightness = 100.0 * reinhard(j / 100.0, 0.7, 1.0, 2.2);
-        let boundary = chroma_boundary(CAM16_BOUNDARY, lightness, hue.radians, [1.0, 110.0]);
+        let boundary = chroma_boundary(
+            self.calibration.boundary,
+            lightness,
+            hue.radians,
+            [1.0, 110.0],
+        );
         let chroma = boundary * reinhard(chroma / boundary, 0.0, 1.0, 6.0);
         let xyz = self.ucs_to_xyz(lightness, chroma, hue);
-        matrix_vector(&XYZ_TO_SRGB, xyz)
+        matrix_vector(&self.calibration.xyz_to_rgb, xyz)
     }
 
     fn cone_responses(&self, xyz: Channels) -> Channels {
@@ -175,7 +178,7 @@ impl ScanGamut {
     }
 }
 
-fn signed_power(x: f64, power: f64) -> f64 {
+pub(super) fn signed_power(x: f64, power: f64) -> f64 {
     x.abs().powf(power).copysign(x)
 }
 
@@ -213,7 +216,8 @@ fn lerp(lo: f64, hi: f64, fraction: f64) -> f64 {
 #[cfg(test)]
 pub(super) fn historical_baseline(rgb: Channels) -> Channels {
     use super::calibration::{
-        OKLAB_LAB_TO_LMS, OKLAB_LMS_TO_LAB, OKLAB_LMS_TO_XYZ, XYZ_TO_OKLAB_LMS,
+        OKLAB_LAB_TO_LMS, OKLAB_LMS_TO_LAB, OKLAB_LMS_TO_XYZ, SRGB_TO_XYZ, XYZ_TO_OKLAB_LMS,
+        XYZ_TO_SRGB,
     };
 
     const BOUNDARY: &BoundaryTable = include_bytes!("srgb_oklch_baseline_boundary.f32le");

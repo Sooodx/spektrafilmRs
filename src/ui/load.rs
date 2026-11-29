@@ -145,7 +145,7 @@ fn open_record_source(
         EditInput::Raw(balance) if is_raw_path(path) => {
             Photo::open_with_raw(path, InputEncoding::default(), balance)
         }
-        EditInput::Raster(_) => Err("此编辑记录需要普通照片（PNG、JPEG 或 TIFF）".into()),
+        EditInput::Raster(_) => Err("此编辑记录需要普通照片（PNG、JPEG、TIFF 或 EXR）".into()),
         EditInput::Raw(_) => Err("此编辑记录需要 RAW 原片（DNG、CR2 或 RW2）".into()),
     }?;
     if let Some(crop) = parameters.crop {

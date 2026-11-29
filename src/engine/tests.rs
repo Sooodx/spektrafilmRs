@@ -4,9 +4,9 @@ use std::{
 };
 
 use super::{
-    Channels, Engine, FILM_CALIBRATIONS, FILM_INFOS, FilmKind, OutputPath, OutputStage,
-    PAPER_CALIBRATIONS, PAPER_INFOS, Printer, Settings, SpatialOrigin, SpatialSettings,
-    encode_scan, encode_srgb,
+    Channels, Engine, FILM_CALIBRATIONS, FILM_INFOS, FilmKind, OUTPUT_CALIBRATIONS,
+    OutputColorSpace, OutputPath, OutputStage, PAPER_CALIBRATIONS, PAPER_INFOS, Printer, Settings,
+    SpatialOrigin, SpatialSettings, encode_scan, encode_srgb,
     gamut::{ScanGamut, historical_baseline},
     inhibitor, interpolate, log_exposure, matrix_vector, scan_xyz,
 };
@@ -15,6 +15,7 @@ const REFERENCE: &str = include_str!("reference_pixels.csv");
 const UNCOMPENSATED_REFERENCE: &str = include_str!("reference_pixels_no_print_compensation.csv");
 const MATERIALS_REFERENCE: &str = include_str!("reference_pixels_materials.csv");
 const CATALOG_REFERENCE: &str = include_str!("reference_pixels_catalog.csv");
+const OUTPUT_SPACES_REFERENCE: &str = include_str!("reference_output_spaces.csv");
 const BASELINES: [&str; 5] = [
     "film_raw_portra_endura_gray_ramp16",
     "negative_density_portra_endura_gray_ramp16",
@@ -240,7 +241,8 @@ fn print_glare_matches_python_dark_patch_statistics() {
                 .unwrap();
             let amount = glare.amount(0, 0);
             let expected = matrix_vector(
-                &printer.paper.scan_to_srgb,
+                &OUTPUT_CALIBRATIONS[0].viewing_xyz_to_rgb
+                    [printer.paper.viewing_illuminant as usize],
                 printer.paper.add_glare(base, amount),
             );
             assert_eq!(engine.scan_negative(negative, Some(amount)), expected);
@@ -400,6 +402,75 @@ fn reference_stage(engine: &Engine, input: Channels, stage: &str) -> Channels {
         }
         _ => panic!("Unknown reference stage: {stage}"),
     }
+}
+
+#[test]
+fn output_spaces_match_python_reference() {
+    let mut engines = BTreeMap::new();
+    let mut samples = BTreeMap::new();
+    let mut max_error = 0.0_f64;
+    let mut worst = "";
+    for row in OUTPUT_SPACES_REFERENCE.lines().skip(1) {
+        let columns: Vec<_> = row.split(',').collect();
+        let [
+            path,
+            film,
+            paper,
+            space,
+            encoded,
+            r,
+            g,
+            b,
+            out_r,
+            out_g,
+            out_b,
+        ] = columns.as_slice()
+        else {
+            panic!("Invalid output reference row: {row}");
+        };
+        let output_path = match *path {
+            "print" => OutputPath::Print,
+            "direct-scan" => OutputPath::DirectScan,
+            _ => panic!("Invalid output reference path: {path}"),
+        };
+        let color_space = OutputColorSpace::ALL
+            .into_iter()
+            .find(|space_id| space_id.id() == *space)
+            .unwrap();
+        let encoded = encoded.parse().unwrap();
+        let engine = engines.entry((*path, *film, *paper)).or_insert_with(|| {
+            Engine::new(Settings {
+                output_path,
+                film: film.parse().unwrap(),
+                paper: paper.parse().unwrap(),
+                ..Settings::default()
+            })
+            .unwrap()
+        });
+        let number = |v: &str| v.parse::<f64>().unwrap();
+        let input = [*r, *g, *b].map(number);
+        let expected = [*out_r, *out_g, *out_b].map(number);
+        let actual = engine.pixel_in(input, color_space, encoded);
+        if color_space == OutputColorSpace::Srgb && encoded {
+            assert_eq!(actual, engine.pixel(input));
+        }
+        for (actual, expected) in actual.into_iter().zip(expected) {
+            assert!(actual.is_finite(), "{row}: {actual}");
+            let error = (actual - expected).abs();
+            if error > max_error {
+                max_error = error;
+                worst = row;
+            }
+        }
+        *samples
+            .entry((*path, *film, *paper, *space, encoded))
+            .or_insert(0) += 1;
+    }
+    assert_eq!(engines.len(), 4);
+    assert_eq!(samples.len(), 4 * 5 * 2);
+    assert!(samples.values().all(|&count| count == 12));
+    eprintln!("Wide-gamut Python reference maximum absolute error: {max_error:e}");
+    assert!(max_error <= 1e-6, "{max_error:e}: {worst}");
 }
 
 fn printer(engine: &Engine) -> &Printer {
@@ -583,7 +654,7 @@ fn srgb_encoding_preserves_the_breakpoint_and_extended_values() {
 
 #[test]
 fn scan_gamut_matches_python_for_black_and_extended_colors() {
-    let gamut = ScanGamut::new();
+    let gamut = ScanGamut::new(OutputColorSpace::Srgb);
     assert_eq!(gamut.compress([0.0; 3]), [0.0; 3]);
 
     // Direct linear sRGB probes from the Python CAM16-UCS output compressor.

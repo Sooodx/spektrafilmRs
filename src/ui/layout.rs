@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
     edit::EditInput,
-    engine::{FILM_INFOS, FilmInfo, FilmKind, OutputPath, PAPER_INFOS},
+    engine::{FILM_INFOS, FilmInfo, FilmKind, OutputColorSpace, OutputPath, PAPER_INFOS},
     photo::{
         CropRect, InputEncoding, MeteringMethod, RawWhiteBalance, Rotation,
         clamp_camera_ev_for_auto_exposure,
@@ -479,7 +479,7 @@ impl Darkroom {
                     .child(div().text_color(rgb(SECONDARY)).child(if loading {
                         "正在准备原图预览"
                     } else {
-                        "支持 TIFF、JPEG、PNG、DNG、CR2、RW2 和 .spektrafilm.json"
+                        "支持 TIFF、EXR、JPEG、PNG、DNG、CR2、RW2 和 .spektrafilm.json"
                     })),
             );
         }
@@ -924,27 +924,6 @@ impl Darkroom {
                 )
             })
             .collect();
-        let formats = [
-            ("export-tiff", "TIFF", ExportFormat::Tiff),
-            ("export-jpeg", "JPEG", ExportFormat::Jpeg),
-        ]
-        .map(|(id, label, format)| {
-            button(
-                id,
-                label,
-                if self.export_format == format {
-                    ButtonStyle::Selected
-                } else {
-                    ButtonStyle::Normal
-                },
-                !self.dialog_open,
-                cx.listener(move |this, _, _, cx| {
-                    this.export_format = format;
-                    cx.notify();
-                }),
-            )
-            .flex_1()
-        });
         let spatial = self.spatial_controls(active_film, scroll, window, cx);
 
         div()
@@ -1012,7 +991,7 @@ impl Darkroom {
             .child(rule())
             .child(spatial)
             .child(rule())
-            .child(group("全尺寸导出").child(div().flex().gap_2().children(formats)))
+            .child(self.export_controls(cx))
     }
 
     fn input_controls(
@@ -1563,6 +1542,78 @@ impl Darkroom {
         div().flex().flex_col().gap_1().child(row).children(picker)
     }
 
+    fn export_controls(&self, cx: &Context<Self>) -> Div {
+        let enabled = !self.dialog_open;
+        let sub_label = |label: &'static str| {
+            div()
+                .text_xs()
+                .text_color(rgb(if enabled { SECONDARY } else { MUTED }))
+                .child(label)
+        };
+        let format_rows = EXPORT_FORMAT_ROWS.into_iter().map(|row| {
+            div().flex().gap_1().children(row.into_iter().map(|format| {
+                button(
+                    ElementId::Name(format!("export-format-{}", format.id()).into()),
+                    format.label(),
+                    if self.export_format == format {
+                        ButtonStyle::Selected
+                    } else {
+                        ButtonStyle::Normal
+                    },
+                    enabled,
+                    cx.listener(move |this, _, _, cx| {
+                        if this.export_format != format {
+                            this.export_format = format;
+                            cx.notify();
+                        }
+                    }),
+                )
+                .flex_1()
+                .min_w_0()
+                .px_2()
+            }))
+        });
+        let color_space_rows = OUTPUT_COLOR_SPACE_ROWS.into_iter().map(|row| {
+            div()
+                .flex()
+                .gap_1()
+                .children(row.iter().copied().map(|color_space| {
+                    button(
+                        ElementId::Name(format!("export-color-space-{}", color_space.id()).into()),
+                        color_space.label(),
+                        if self.export_color_space == color_space {
+                            ButtonStyle::Selected
+                        } else {
+                            ButtonStyle::Normal
+                        },
+                        enabled,
+                        cx.listener(move |this, _, _, cx| {
+                            if this.export_color_space != color_space {
+                                this.export_color_space = color_space;
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .flex_1()
+                    .min_w_0()
+                    .px_1()
+                }))
+        });
+
+        group("全尺寸导出")
+            .child(sub_label("格式"))
+            .children(format_rows)
+            .child(sub_label("输出色域").mt_2())
+            .children(color_space_rows)
+            .child(
+                inspector_note(export_spec_summary(
+                    self.export_format,
+                    self.export_color_space,
+                ))
+                .mt_1(),
+            )
+    }
+
     fn print_exposure_compensation(&self, enabled: bool, cx: &Context<Self>) -> Div {
         toggle_row(
             "print-exposure-compensation",
@@ -1938,7 +1989,7 @@ fn toggle_row(
         ))
 }
 
-fn inspector_note(text: &'static str) -> Div {
+fn inspector_note(text: impl IntoElement) -> Div {
     div().text_xs().text_color(rgb(MUTED)).child(text)
 }
 
@@ -2006,6 +2057,37 @@ const UI_METERING_METHODS: [MeteringMethod; 3] = [
     MeteringMethod::HighlightWeighted,
     MeteringMethod::Average,
 ];
+
+const EXPORT_FORMAT_ROWS: [[ExportFormat; 2]; 2] = [
+    [ExportFormat::Tiff16, ExportFormat::Tiff32F],
+    [ExportFormat::Exr, ExportFormat::Jpeg],
+];
+
+const OUTPUT_COLOR_SPACE_ROWS: [&[OutputColorSpace]; 2] = [
+    &[
+        OutputColorSpace::Srgb,
+        OutputColorSpace::DisplayP3,
+        OutputColorSpace::AdobeRgb,
+    ],
+    &[OutputColorSpace::Rec2020, OutputColorSpace::ProPhotoRgb],
+];
+
+fn export_spec_summary(format: ExportFormat, color_space: OutputColorSpace) -> String {
+    match format {
+        ExportFormat::Tiff16 => {
+            format!("16 位整数 · 编码曲线 · 内嵌 {} ICC", color_space.label())
+        }
+        ExportFormat::Tiff32F => {
+            format!("32 位浮点 · 线性光 · 内嵌 {} 线性 ICC", color_space.label())
+        }
+        ExportFormat::Exr => {
+            format!("32 位浮点 · 线性光 · 写入 {} 原色色度", color_space.label())
+        }
+        ExportFormat::Jpeg => {
+            format!("8 位整数 · 编码曲线 · 内嵌 {} ICC", color_space.label())
+        }
+    }
+}
 
 fn format_metered_ev(ev: Option<f64>) -> String {
     match ev {
@@ -2130,5 +2212,114 @@ mod tests {
             })
             .collect();
         assert_eq!(unique_ids.len(), UI_METERING_METHODS.len());
+    }
+
+    #[test]
+    fn export_format_rows_cover_all_formats_exactly_once() {
+        let flattened: Vec<ExportFormat> = EXPORT_FORMAT_ROWS
+            .iter()
+            .flat_map(|row| row.iter().copied())
+            .collect();
+        assert_eq!(EXPORT_FORMAT_ROWS.map(|row| row.len()), [2, 2]);
+        assert_eq!(flattened.len(), ExportFormat::ALL.len());
+
+        let unique: std::collections::HashSet<ExportFormat> = flattened.iter().copied().collect();
+        assert_eq!(unique.len(), ExportFormat::ALL.len());
+        for format in ExportFormat::ALL {
+            assert!(unique.contains(&format), "missing {format:?}");
+        }
+
+        let unique_ids: std::collections::HashSet<&str> = flattened
+            .iter()
+            .map(|format| {
+                assert!(!format.id().is_empty());
+                assert!(!format.label().is_empty());
+                format.id()
+            })
+            .collect();
+        assert_eq!(unique_ids.len(), ExportFormat::ALL.len());
+    }
+
+    #[test]
+    fn output_color_space_rows_cover_all_color_spaces_exactly_once() {
+        assert_eq!(
+            OUTPUT_COLOR_SPACE_ROWS.map(<[OutputColorSpace]>::len),
+            [3, 2]
+        );
+        let flattened: Vec<OutputColorSpace> = OUTPUT_COLOR_SPACE_ROWS
+            .iter()
+            .flat_map(|row| row.iter().copied())
+            .collect();
+        assert_eq!(flattened.len(), OutputColorSpace::ALL.len());
+
+        let unique: std::collections::HashSet<OutputColorSpace> =
+            flattened.iter().copied().collect();
+        assert_eq!(unique.len(), OutputColorSpace::ALL.len());
+        for color_space in OutputColorSpace::ALL {
+            assert!(unique.contains(&color_space), "missing {color_space:?}");
+        }
+
+        let unique_ids: std::collections::HashSet<&str> = flattened
+            .iter()
+            .map(|color_space| {
+                assert!(!color_space.id().is_empty());
+                assert!(!color_space.label().is_empty());
+                color_space.id()
+            })
+            .collect();
+        assert_eq!(unique_ids.len(), OutputColorSpace::ALL.len());
+    }
+
+    #[test]
+    fn export_spec_summary_describes_bit_depth_linearity_and_color_metadata() {
+        assert_eq!(
+            export_spec_summary(ExportFormat::Tiff16, OutputColorSpace::Srgb),
+            "16 位整数 · 编码曲线 · 内嵌 sRGB ICC"
+        );
+        assert_eq!(
+            export_spec_summary(ExportFormat::Tiff32F, OutputColorSpace::DisplayP3),
+            "32 位浮点 · 线性光 · 内嵌 Display P3 线性 ICC"
+        );
+        assert_eq!(
+            export_spec_summary(ExportFormat::Exr, OutputColorSpace::Rec2020),
+            "32 位浮点 · 线性光 · 写入 Rec.2020 原色色度"
+        );
+        assert_eq!(
+            export_spec_summary(ExportFormat::Jpeg, OutputColorSpace::AdobeRgb),
+            "8 位整数 · 编码曲线 · 内嵌 Adobe RGB ICC"
+        );
+        assert_eq!(
+            export_spec_summary(ExportFormat::Tiff32F, OutputColorSpace::ProPhotoRgb),
+            "32 位浮点 · 线性光 · 内嵌 ProPhoto RGB 线性 ICC"
+        );
+
+        for format in ExportFormat::ALL {
+            for color_space in OutputColorSpace::ALL {
+                let summary = export_spec_summary(format, color_space);
+                assert!(summary.contains(color_space.label()), "{summary}");
+                if format.is_linear() {
+                    assert!(summary.contains("32 位浮点"), "{summary}");
+                    assert!(summary.contains("线性光"), "{summary}");
+                } else {
+                    assert!(summary.contains("编码曲线"), "{summary}");
+                }
+                match format {
+                    ExportFormat::Tiff16 => {
+                        assert!(summary.contains("16 位整数"), "{summary}");
+                        assert!(summary.ends_with("ICC"), "{summary}");
+                    }
+                    ExportFormat::Tiff32F => {
+                        assert!(summary.ends_with("线性 ICC"), "{summary}");
+                    }
+                    ExportFormat::Exr => {
+                        assert!(summary.ends_with("原色色度"), "{summary}");
+                    }
+                    ExportFormat::Jpeg => {
+                        assert!(summary.contains("8 位整数"), "{summary}");
+                        assert!(summary.ends_with("ICC"), "{summary}");
+                    }
+                }
+            }
+        }
     }
 }

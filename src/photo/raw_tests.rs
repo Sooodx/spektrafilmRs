@@ -144,7 +144,8 @@ fn assert_raw_reference(
                     .export(
                         &tiff,
                         &engine,
-                        ExportFormat::Tiff,
+                        ExportFormat::Tiff16,
+                        OutputColorSpace::Srgb,
                         Rotation::None,
                         None,
                         true,

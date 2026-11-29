@@ -1,4 +1,7 @@
-use crate::engine::{Engine, GlareField, NegativeKey, SpatialOrigin, check_cancelled, encode_srgb};
+use crate::engine::{
+    Engine, GlareField, NegativeKey, OutputColorSpace, OutputTransform, SpatialOrigin,
+    check_cancelled, encode_srgb,
+};
 use image::{
     DynamicImage, ImageBuffer, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Rgb,
     Rgb32FImage, RgbaImage,
@@ -16,6 +19,7 @@ use std::{
 use tempfile::NamedTempFile;
 
 mod meter;
+mod openexr;
 pub use meter::{MeteringMethod, measure_auto_exposure_ev};
 mod raw;
 pub(crate) use raw::{RawMetadata, RawWhiteBalance, is_raw_path};
@@ -64,6 +68,7 @@ impl InputColor {
             Self::Embedded { name, linear } => {
                 let curve = if *linear { "线性" } else { "配置曲线" };
                 match name {
+                    Some(name) if name.starts_with("OpenEXR · ") => format!("{name} · {curve}"),
                     Some(name) => format!("{name} · ICC {curve}"),
                     None => format!("RGB ICC · {curve}"),
                 }
@@ -348,26 +353,62 @@ struct SpatialTile {
 }
 
 impl SpatialTile {
-    fn render(&self, engine: &Engine, x: u32, y: u32) -> [f64; 3] {
+    fn pixel(&self, x: u32, y: u32) -> ([f64; 3], Option<f64>) {
         let index =
             (y - self.rect.y) as usize * self.rect.width as usize + (x - self.rect.x) as usize;
-        engine.print_negative_with_glare(
+        (
             self.densities[index],
             self.glare.as_ref().map(|field| field.amount(x, y)),
         )
     }
+
+    fn render(&self, engine: &Engine, x: u32, y: u32) -> [f64; 3] {
+        let (density, glare) = self.pixel(x, y);
+        engine.print_negative_with_glare(density, glare)
+    }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ExportFormat {
-    Tiff,
+    #[default]
+    Tiff16,
+    Tiff32F,
+    Exr,
     Jpeg,
 }
 
 impl ExportFormat {
-    pub fn extension(self) -> &'static str {
+    #[allow(dead_code)] // Shared with export format selection.
+    pub const ALL: [Self; 4] = [Self::Tiff16, Self::Tiff32F, Self::Exr, Self::Jpeg];
+
+    #[allow(dead_code)] // Stable ID for export format selection.
+    pub const fn id(self) -> &'static str {
         match self {
-            Self::Tiff => "tiff",
+            Self::Tiff16 => "tiff-16",
+            Self::Tiff32F => "tiff-32f",
+            Self::Exr => "exr",
+            Self::Jpeg => "jpeg",
+        }
+    }
+
+    #[allow(dead_code)] // Shared with export format selection.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Tiff16 => "TIFF 16位",
+            Self::Tiff32F => "TIFF 32位",
+            Self::Exr => "EXR 32位",
+            Self::Jpeg => "JPEG",
+        }
+    }
+
+    pub const fn is_linear(self) -> bool {
+        matches!(self, Self::Tiff32F | Self::Exr)
+    }
+
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Tiff16 | Self::Tiff32F => "tiff",
+            Self::Exr => "exr",
             Self::Jpeg => "jpg",
         }
     }
@@ -375,13 +416,16 @@ impl ExportFormat {
     pub fn accepts(self, path: &Path) -> bool {
         matches!(
             (self, ImageFormat::from_path(path).ok()),
-            (Self::Tiff, Some(ImageFormat::Tiff)) | (Self::Jpeg, Some(ImageFormat::Jpeg))
+            (Self::Tiff16 | Self::Tiff32F, Some(ImageFormat::Tiff))
+                | (Self::Exr, Some(ImageFormat::OpenExr))
+                | (Self::Jpeg, Some(ImageFormat::Jpeg))
         )
     }
 
-    pub fn extension_error(self) -> &'static str {
+    pub const fn extension_error(self) -> &'static str {
         match self {
-            Self::Tiff => "TIFF 导出需要 .tif 或 .tiff 扩展名",
+            Self::Tiff16 | Self::Tiff32F => "TIFF 导出需要 .tif 或 .tiff 扩展名",
+            Self::Exr => "EXR 导出需要 .exr 扩展名",
             Self::Jpeg => "JPEG 导出需要 .jpg 或 .jpeg 扩展名",
         }
     }
@@ -456,11 +500,63 @@ fn decode_srgb(v: f32) -> f32 {
     }
 }
 
+const NON_FINITE_INPUT: &str = "照片包含非有限的颜色值";
+const TRANSPARENT_INPUT: &str = "照片包含透明像素，请先合成到背景";
+
+fn set_rgb_curve(profile: &mut ColorProfile, curve: ToneReprCurve) {
+    profile.red_trc = Some(curve.clone());
+    profile.green_trc = Some(curve.clone());
+    profile.blue_trc = Some(curve);
+}
+
+fn linearize_profile(profile: &mut ColorProfile) {
+    // An empty curve is ICC's identity and preserves extended-range RGB.
+    set_rgb_curve(profile, ToneReprCurve::Lut(vec![]));
+    profile.cicp = None;
+}
+
+fn output_profile(color_space: OutputColorSpace, linear: bool) -> ColorProfile {
+    let mut profile = match color_space {
+        OutputColorSpace::Srgb => ColorProfile::new_srgb(),
+        OutputColorSpace::DisplayP3 => {
+            let mut profile = ColorProfile::new_display_p3();
+            // moxcms 0.8.1 tags Display P3 with DCI-P3 primaries.
+            profile.cicp = None;
+            profile
+        }
+        OutputColorSpace::AdobeRgb => ColorProfile::new_adobe_rgb(),
+        OutputColorSpace::Rec2020 => ColorProfile::new_bt2020(),
+        OutputColorSpace::ProPhotoRgb => ColorProfile::new_pro_photo_rgb(),
+    };
+    if linear {
+        linearize_profile(&mut profile);
+        let name = match color_space {
+            OutputColorSpace::AdobeRgb => "Adobe RGB (1998)",
+            space => space.label(),
+        };
+        profile.description = Some(ProfileText::PlainString(format!("{name} (linear)")));
+    } else {
+        let curve = match color_space {
+            // The library defaults to the continuous BT.709 coefficients.
+            OutputColorSpace::Rec2020 => {
+                vec![1.0 / 0.45, 1.0 / 1.099, 0.099 / 1.099, 1.0 / 4.5, 0.081]
+            }
+            OutputColorSpace::ProPhotoRgb => vec![1.8, 1.0, 0.0, 1.0 / 16.0, 1.0 / 32.0],
+            _ => return profile,
+        };
+        set_rgb_curve(&mut profile, ToneReprCurve::Parametric(curve));
+    }
+    profile
+}
+
 fn convert_input(
     rgb: &mut Rgb32FImage,
     encoding: InputEncoding,
     icc: Option<&[u8]>,
 ) -> Result<InputColor, String> {
+    if rgb.as_raw().par_iter().any(|value| !value.is_finite()) {
+        return Err(NON_FINITE_INPUT.into());
+    }
     let color = if let Some(bytes) = icc {
         let profile =
             ColorProfile::new_from_slice(bytes).map_err(|e| format!("无效的 ICC 配置 · {e}"))?;
@@ -468,12 +564,7 @@ fn convert_input(
             return Err("目前仅支持 RGB ICC 配置".into());
         }
         let mut target = ColorProfile::new_srgb();
-        // An empty curve is ICC's identity and preserves extended-range RGB.
-        let linear = Some(ToneReprCurve::Lut(vec![]));
-        target.red_trc = linear.clone();
-        target.green_trc = linear.clone();
-        target.blue_trc = linear;
-        target.cicp = None;
+        linearize_profile(&mut target);
         let transform = profile
             .create_transform_f32(
                 Layout::Rgb,
@@ -535,7 +626,7 @@ fn convert_input(
         InputColor::Assumed(encoding)
     };
     if rgb.as_raw().par_iter().any(|value| !value.is_finite()) {
-        return Err("照片包含非有限的颜色值".into());
+        return Err(NON_FINITE_INPUT.into());
     }
     Ok(color)
 }
@@ -565,6 +656,10 @@ impl Photo {
             .map_err(|e| e.to_string())?
             .with_guessed_format()
             .map_err(|e| e.to_string())?;
+        if reader.format() == Some(ImageFormat::OpenExr) {
+            let (linear, input_color, bits_per_channel) = openexr::decode(reader.into_inner())?;
+            return Ok(Self::from_raster(linear, input_color, bits_per_channel));
+        }
         // Read TIFF metadata before image 0.25 narrows the decoder's allocation
         // limit to the pixel buffer size. A small TIFF can have a larger ICC tag.
         let mut decoder: Box<dyn ImageDecoder> = if reader.format() == Some(ImageFormat::Tiff) {
@@ -598,22 +693,35 @@ impl Photo {
             DynamicImage::ImageLumaA8(image) => image.pixels().any(|p| p[1] != u8::MAX),
             DynamicImage::ImageRgba16(image) => image.pixels().any(|p| p[3] != u16::MAX),
             DynamicImage::ImageLumaA16(image) => image.pixels().any(|p| p[1] != u16::MAX),
-            DynamicImage::ImageRgba32F(image) => image.pixels().any(|p| p[3] != 1.0),
+            DynamicImage::ImageRgba32F(image) => {
+                if image.pixels().any(|p| !p[3].is_finite()) {
+                    return Err(NON_FINITE_INPUT.into());
+                }
+                image.pixels().any(|p| p[3] != 1.0)
+            }
             _ => false,
         };
         if transparent {
-            return Err("照片包含透明像素，请先合成到背景".into());
+            return Err(TRANSPARENT_INPUT.into());
         }
         let mut linear = image.into_rgb32f();
         let input_color = convert_input(&mut linear, encoding, icc.as_deref())?;
-        Ok(Self {
+        Ok(Self::from_raster(
+            linear,
+            input_color,
+            bits_per_channel as u8,
+        ))
+    }
+
+    fn from_raster(linear: Rgb32FImage, input_color: InputColor, bits_per_channel: u8) -> Self {
+        Self {
             linear,
             thumbnail: Mutex::new(None),
             preview_negatives: Mutex::default(),
             raw_metadata: None,
             input_color,
-            bits_per_channel: bits_per_channel as u8,
-        })
+            bits_per_channel,
+        }
     }
 
     pub(crate) fn raw_metadata(&self) -> Option<&RawMetadata> {
@@ -1037,6 +1145,7 @@ impl Photo {
         path: &Path,
         engine: &Engine,
         format: ExportFormat,
+        color_space: OutputColorSpace,
         rotation: Rotation,
         crop: Option<CropRect>,
         replace_existing: bool,
@@ -1057,29 +1166,50 @@ impl Photo {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let mut output = NamedTempFile::new_in(directory).map_err(|e| e.to_string())?;
-        let profile = ColorProfile::new_srgb()
-            .encode()
-            .map_err(|e| e.to_string())?;
+        let transform = engine.output_transform(color_space, !format.is_linear());
+        let profile = || {
+            output_profile(color_space, format.is_linear())
+                .encode()
+                .map_err(|e| e.to_string())
+        };
         match format {
-            ExportFormat::Tiff => {
-                let rgb = self.render_export(rotation, rect, engine, progress, |v| {
-                    (65535. * v).round() as u16
-                })?;
+            ExportFormat::Tiff16 | ExportFormat::Tiff32F => {
+                let image = if format.is_linear() {
+                    let rgb =
+                        self.render_export(rotation, rect, engine, &transform, progress, |v| {
+                            v as f32
+                        })?;
+                    validate_float_export(&rgb)?;
+                    DynamicImage::ImageRgb32F(rgb)
+                } else {
+                    let rgb =
+                        self.render_export(rotation, rect, engine, &transform, progress, |v| {
+                            (65535. * v.clamp(0., 1.)).round() as u16
+                        })?;
+                    DynamicImage::ImageRgb16(rgb)
+                };
                 let mut encoder = TiffEncoder::new(output.as_file_mut());
                 encoder
-                    .set_icc_profile(profile)
+                    .set_icc_profile(profile()?)
                     .map_err(|e| e.to_string())?;
-                DynamicImage::ImageRgb16(rgb)
+                image
                     .write_with_encoder(encoder)
                     .map_err(|e| e.to_string())?;
             }
+            ExportFormat::Exr => {
+                let rgb =
+                    self.render_export(rotation, rect, engine, &transform, progress, |v| v as f32)?;
+                validate_float_export(&rgb)?;
+                openexr::encode(output.as_file_mut(), &rgb, color_space, progress)?;
+            }
             ExportFormat::Jpeg => {
-                let rgb = self.render_export(rotation, rect, engine, progress, |v| {
-                    (255. * v).round() as u8
-                })?;
+                let rgb =
+                    self.render_export(rotation, rect, engine, &transform, progress, |v| {
+                        (255. * v.clamp(0., 1.)).round() as u8
+                    })?;
                 let mut encoder = JpegEncoder::new_with_quality(output.as_file_mut(), 95);
                 encoder
-                    .set_icc_profile(profile)
+                    .set_icc_profile(profile()?)
                     .map_err(|e| e.to_string())?;
                 encoder.encode_image(&rgb).map_err(|e| e.to_string())?;
             }
@@ -1099,6 +1229,7 @@ impl Photo {
         rotation: Rotation,
         rect: CropRect,
         engine: &Engine,
+        transform: &OutputTransform,
         progress: &ExportProgress,
         quantize: impl Fn(f64) -> T + Sync,
     ) -> Result<ImageBuffer<Rgb<T>, Vec<T>>, String>
@@ -1114,7 +1245,14 @@ impl Photo {
         };
         let output_samples: &mut [T] = output.as_mut();
         if engine.has_spatial_effects() {
-            self.render_spatial_export(grid, engine, progress, &quantize, output_samples)?;
+            self.render_spatial_export(
+                grid,
+                engine,
+                transform,
+                progress,
+                &quantize,
+                output_samples,
+            )?;
             return Ok(output);
         }
         output_samples
@@ -1124,7 +1262,9 @@ impl Photo {
                 progress.check_cancelled()?;
                 for (dst, x) in output.chunks_exact_mut(3).zip(0..rect.width) {
                     let rgb = grid.sample(&self.linear, x, y as u32);
-                    let samples = engine.pixel(rgb).map(|v| quantize(v.clamp(0., 1.)));
+                    let density = engine.develop_negative(rgb);
+                    let samples = engine.print_negative_with_output(density, None, transform);
+                    let samples = samples.map(&quantize);
                     dst.copy_from_slice(&samples);
                 }
                 progress.rows.fetch_add(1, Ordering::Relaxed);
@@ -1138,6 +1278,7 @@ impl Photo {
         &self,
         grid: SampleGrid,
         engine: &Engine,
+        transform: &OutputTransform,
         progress: &ExportProgress,
         quantize: &(impl Fn(f64) -> T + Sync),
         output: &mut [T],
@@ -1221,10 +1362,10 @@ impl Photo {
                         for (x, dst) in
                             (interior.x..interior.x + interior.width).zip(row.chunks_exact_mut(3))
                         {
-                            let samples = tile.render(engine, x, y);
-                            dst.copy_from_slice(
-                                &samples.map(|value| quantize(value.clamp(0., 1.))),
-                            );
+                            let (density, glare) = tile.pixel(x, y);
+                            let samples =
+                                engine.print_negative_with_output(density, glare, transform);
+                            dst.copy_from_slice(&samples.map(quantize));
                         }
                         Ok::<_, String>(())
                     })?;
@@ -1236,6 +1377,14 @@ impl Photo {
             })?;
         }
         progress.check_cancelled()
+    }
+}
+
+fn validate_float_export(rgb: &Rgb32FImage) -> Result<(), String> {
+    if rgb.as_raw().par_iter().any(|value| !value.is_finite()) {
+        Err("导出包含非有限的颜色值".into())
+    } else {
+        Ok(())
     }
 }
 
