@@ -90,6 +90,18 @@ cargo run --release --locked -- "/path/to/photo.spektrafilm.json"
 
 也可以将照片、`.spektrafilm.json` 编辑记录或 `.spektrafilm-preset.json` 预设文件直接拖入已打开的应用窗口。
 
+### 命令行批处理（无窗口模式）
+
+```bash
+cargo run --release --locked -- batch --help
+cargo run --release --locked -- batch -r -p "film.spektrafilm-preset.json" -o "exports" "roll"
+cargo run --release --locked -- batch -f exr -c display-p3 "photo.spektrafilm.json"
+```
+
+`batch` 可在没有图形会话的终端中运行。输入可为一张或多张照片、单图编辑记录或目录。目录扫描跳过隐藏项、预设和编辑记录，`-r` 递归扫描时在 `-o` 内保留相对子目录。默认导出 16 位 sRGB TIFF。未指定 `-o` 时，成片保存为同目录的 `原文件名-暗房.tiff`，指定 `-o` 时默认保留原文件名主干。用 `--suffix` 自定义后缀，用 `--overwrite` 允许替换已有成片。原片和本批已导出的成片始终受保护。
+
+用 `-p` 将同一预设应用于多张照片，也可用 `--auto-exposure` 逐张测光。单图编辑记录使用记录内保存的完整配方，可指定格式、色域和输出目录。逐文件报告结果，全部成功时退出码为 `0`，有文件失败时为 `1`，用法、预设或空批次错误时为 `2`。
+
 ### 开发验证命令
 ```bash
 cargo fmt --check
@@ -123,7 +135,8 @@ cargo build --release --locked
 
 ```text
 src/
-├── main.rs              # GPUI 应用窗口入口与启动参数解析
+├── main.rs              # 桌面窗口与命令行入口分流
+├── cli.rs               # 无窗口命令行参数解析与批量导出
 ├── engine.rs            # 光谱暗房主管线（胶片、放大机、直扫、校准与缓存键）
 ├── engine/
 │   ├── calibration.rs   # 20 款胶片与 8 款印相材料的预校准光谱与 LUT 数据

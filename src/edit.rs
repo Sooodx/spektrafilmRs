@@ -5,7 +5,7 @@ use crate::{
         DiffusionFilterFamily, DiffusionFilterSettings, FILM_INFOS, OutputPath, PAPER_INFOS,
         PreflashSettings, PrintCurveMorphSettings, ScannerSettings, Settings, SpatialSettings,
     },
-    photo::{CropRect, InputEncoding, RawWhiteBalance, Rotation},
+    photo::{CropRect, InputEncoding, Photo, RawWhiteBalance, Rotation, is_raw_path},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -52,6 +52,16 @@ pub(crate) struct EditRecord {
 
 pub(crate) fn is_edit_record_path(path: &Path) -> bool {
     has_suffix(path, SUFFIX)
+}
+
+pub(crate) fn edit_record_stem(path: &Path) -> Option<&OsStr> {
+    if !is_edit_record_path(path) {
+        return None;
+    }
+    let name = file_name(path)?.as_encoded_bytes();
+    // SAFETY: The prefix comes from this OsStr and ends before the ASCII dot.
+    Some(unsafe { OsStr::from_encoded_bytes_unchecked(&name[..name.len() - SUFFIX.len()]) })
+        .filter(|stem| !stem.is_empty())
 }
 
 fn has_suffix(path: &Path, suffix: &[u8]) -> bool {
@@ -126,6 +136,36 @@ impl EditRecord {
             "编辑记录",
         )
     }
+}
+
+pub(crate) fn open_record_source(
+    path: &Path,
+    mut parameters: EditParameters,
+) -> Result<(Photo, EditParameters), String> {
+    if !path
+        .metadata()
+        .map_err(|error| error.to_string())?
+        .is_file()
+    {
+        return Err("编辑记录的原片必须是普通文件".into());
+    }
+    let photo = match parameters.input {
+        EditInput::Raster(encoding)
+            if !is_raw_path(path) && !is_edit_record_path(path) && !is_preset_path(path) =>
+        {
+            Photo::open(path, encoding)
+        }
+        EditInput::Raw(balance) if is_raw_path(path) => {
+            Photo::open_with_raw(path, InputEncoding::default(), balance)
+        }
+        EditInput::Raster(_) => Err("此编辑记录需要普通照片（PNG、JPEG、TIFF 或 EXR）".into()),
+        EditInput::Raw(_) => Err("此编辑记录需要 RAW 原片（DNG、CR2 或 RW2）".into()),
+    }?;
+    if let Some(crop) = parameters.crop {
+        let (width, height) = photo.rotated_dimensions(parameters.rotation);
+        parameters.crop = crop.validate_for(width, height)?;
+    }
+    Ok((photo, parameters))
 }
 
 fn read_json_object(path: &Path, label: &str) -> Result<Vec<u8>, String> {
@@ -225,7 +265,7 @@ fn protect_source(source: &Path, target: &Path, label: &str) -> Result<(), Strin
     Ok(())
 }
 
-fn same_file(source: &Path, target: &Path) -> io::Result<bool> {
+pub(crate) fn same_file(source: &Path, target: &Path) -> io::Result<bool> {
     let metadata = |path: &Path| match fs::metadata(path) {
         Ok(metadata) => Ok(Some(metadata)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -237,9 +277,7 @@ fn same_file(source: &Path, target: &Path) -> io::Result<bool> {
     };
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        Ok((source_metadata.dev(), source_metadata.ino())
-            == (target_metadata.dev(), target_metadata.ino()))
+        Ok(file_identity(&source_metadata) == file_identity(&target_metadata))
     }
     #[cfg(windows)]
     {
@@ -249,6 +287,12 @@ fn same_file(source: &Path, target: &Path) -> io::Result<bool> {
             Ok(source.canonicalize()? == target.canonicalize()?)
         }
     }
+}
+
+#[cfg(unix)]
+pub(crate) fn file_identity(metadata: &fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino())
 }
 
 fn absolute_source(source: &Path, label: &str) -> Result<PathBuf, String> {

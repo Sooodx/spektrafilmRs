@@ -1587,6 +1587,32 @@ impl Photo {
         replace_existing: bool,
         progress: &ExportProgress,
     ) -> Result<(), String> {
+        self.export_checked(
+            path,
+            engine,
+            format,
+            color_space,
+            rotation,
+            crop,
+            replace_existing,
+            progress,
+            || Ok(()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn export_checked(
+        &self,
+        path: &Path,
+        engine: &Engine,
+        format: ExportFormat,
+        color_space: OutputColorSpace,
+        rotation: Rotation,
+        crop: Option<CropRect>,
+        replace_existing: bool,
+        progress: &ExportProgress,
+        before_commit: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         if !format.accepts(path) {
             return Err(format.extension_error().into());
         }
@@ -1652,6 +1678,7 @@ impl Photo {
             }
         }
         progress.begin_commit()?;
+        before_commit()?;
         if replace_existing {
             output.persist(path)
         } else {

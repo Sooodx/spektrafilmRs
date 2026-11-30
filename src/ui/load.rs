@@ -1,6 +1,6 @@
 use super::{PREVIEW_MAX_SIDE, file_name, render_image, white_balance_label};
 use crate::{
-    edit::{EditInput, EditParameters, EditRecord, is_edit_record_path, is_preset_path},
+    edit::{EditInput, EditParameters, EditRecord, is_edit_record_path, open_record_source},
     photo::{InputEncoding, Photo, RawWhiteBalance, is_raw_path},
 };
 use gpui::RenderImage;
@@ -127,36 +127,6 @@ pub(super) struct LoadedPhoto {
 pub(super) enum LoadOutcome {
     Photo(LoadedPhoto, Option<EditParameters>),
     MissingSource(EditRecord),
-}
-
-fn open_record_source(
-    path: &Path,
-    mut parameters: EditParameters,
-) -> Result<(Photo, EditParameters), String> {
-    if !path
-        .metadata()
-        .map_err(|error| error.to_string())?
-        .is_file()
-    {
-        return Err("编辑记录的原片必须是普通文件".into());
-    }
-    let photo = match parameters.input {
-        EditInput::Raster(encoding)
-            if !is_raw_path(path) && !is_edit_record_path(path) && !is_preset_path(path) =>
-        {
-            Photo::open(path, encoding)
-        }
-        EditInput::Raw(balance) if is_raw_path(path) => {
-            Photo::open_with_raw(path, InputEncoding::default(), balance)
-        }
-        EditInput::Raster(_) => Err("此编辑记录需要普通照片（PNG、JPEG、TIFF 或 EXR）".into()),
-        EditInput::Raw(_) => Err("此编辑记录需要 RAW 原片（DNG、CR2 或 RW2）".into()),
-    }?;
-    if let Some(crop) = parameters.crop {
-        let (width, height) = photo.rotated_dimensions(parameters.rotation);
-        parameters.crop = crop.validate_for(width, height)?;
-    }
-    Ok((photo, parameters))
 }
 
 #[derive(Default)]

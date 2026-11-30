@@ -1,3 +1,4 @@
+mod cli;
 mod edit;
 mod engine;
 mod photo;
@@ -6,13 +7,23 @@ mod ui;
 use gpui::{
     App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
-use std::path::PathBuf;
+use std::{path::PathBuf, process::ExitCode};
 use ui::Darkroom;
 
 const TITLE: &str = "spektrafilm · 暗房";
 
-fn main() {
-    let startup_path = std::env::args_os().nth(1).map(PathBuf::from);
+fn main() -> ExitCode {
+    match cli::parse(std::env::args_os().skip(1)) {
+        Ok(cli::Invocation::Gui(path)) => {
+            launch_gui(path);
+            ExitCode::SUCCESS
+        }
+        Ok(cli::Invocation::Cli(command)) => cli::run(command),
+        Err(error) => cli::usage_error(error),
+    }
+}
+
+fn launch_gui(startup_path: Option<PathBuf>) {
     Application::new().run(move |cx: &mut App| {
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
