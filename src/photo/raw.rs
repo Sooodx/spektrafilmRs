@@ -4,7 +4,7 @@ use super::exif::{PhotoExif, trim_text};
 use image::Rgb32FImage;
 use rayon::prelude::*;
 use std::{
-    ffi::{CStr, CString, c_char, c_void},
+    ffi::{CStr, c_char, c_void},
     fs::File,
     io::Read,
     mem::MaybeUninit,
@@ -166,20 +166,55 @@ fn exposure_rational(value: f32) -> Option<(u32, u32)> {
 }
 
 unsafe extern "C" {
+    #[cfg(not(windows))]
     fn spektrafilm_decode_raw(
         path: *const c_char,
         format: RawFormat,
         camera_wb: bool,
         output: *mut DecodedRaw,
     ) -> *const c_char;
-    fn libraw_dcraw_clear_mem(image: *mut c_void);
+    #[cfg(windows)]
+    fn spektrafilm_decode_raw_w(
+        path: *const u16,
+        format: RawFormat,
+        camera_wb: bool,
+        output: *mut DecodedRaw,
+    ) -> *const c_char;
+    fn spektrafilm_free_raw_image(image: *mut c_void);
 }
 
 impl Drop for DecodedRaw {
     fn drop(&mut self) {
         // The bridge transfers ownership of the bitmap on success.
-        unsafe { libraw_dcraw_clear_mem(self.image) };
+        unsafe { spektrafilm_free_raw_image(self.image) };
     }
+}
+
+fn decode_bridge(path: &Path, format: RawFormat, camera_wb: bool) -> Result<DecodedRaw, String> {
+    let mut decoded = MaybeUninit::<DecodedRaw>::uninit();
+    // The bridge fills all fields on success and returns a static C string on failure.
+    #[cfg(windows)]
+    let error = {
+        use std::os::windows::ffi::OsStrExt;
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err("RAW 文件路径包含空字节".into());
+        }
+        wide.push(0);
+        unsafe { spektrafilm_decode_raw_w(wide.as_ptr(), format, camera_wb, decoded.as_mut_ptr()) }
+    };
+    #[cfg(not(windows))]
+    let error = {
+        use std::ffi::CString;
+        let path = CString::new(path.as_os_str().as_encoded_bytes())
+            .map_err(|_| "RAW 文件路径包含空字节")?;
+        unsafe { spektrafilm_decode_raw(path.as_ptr(), format, camera_wb, decoded.as_mut_ptr()) }
+    };
+    if !error.is_null() {
+        let message = unsafe { CStr::from_ptr(error) }.to_string_lossy();
+        return Err(format!("无法解码 RAW · {message}"));
+    }
+    Ok(unsafe { decoded.assume_init() })
 }
 
 pub(super) fn decode(
@@ -191,25 +226,7 @@ pub(super) fn decode(
         RawFormat::from_path(path).ok_or("仅支持 DNG、Canon CR2 和 Panasonic RW2 RAW 文件")?;
     format.validate_header(path)?;
 
-    let path =
-        CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| "RAW 文件路径包含空字节")?;
-    let mut decoded = MaybeUninit::<DecodedRaw>::uninit();
-    // The bridge fills all fields on success and returns a static C string on failure.
-    let decoded = unsafe {
-        let error = spektrafilm_decode_raw(
-            path.as_ptr(),
-            format,
-            white_balance == RawWhiteBalance::Camera,
-            decoded.as_mut_ptr(),
-        );
-        if !error.is_null() {
-            return Err(format!(
-                "无法解码 RAW · {}",
-                CStr::from_ptr(error).to_string_lossy()
-            ));
-        }
-        decoded.assume_init()
-    };
+    let decoded = decode_bridge(path, format, white_balance == RawWhiteBalance::Camera)?;
 
     let exif = decoded.exif();
     let metadata = RawMetadata {

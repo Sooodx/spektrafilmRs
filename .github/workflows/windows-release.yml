@@ -1,0 +1,149 @@
+name: Windows Build & Package
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "src/**"
+      - "tests/**"
+      - ".github/workflows/windows-release.yml"
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-x64:
+    name: Windows x64 Portable
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache LibRaw (vcpkg)
+        id: cache-libraw
+        uses: actions/cache@v4
+        with:
+          path: C:\spektrafilm-vcpkg
+          key: vcpkg-libraw-0.22-x64-windows-v1
+
+      - name: Install LibRaw 0.22+ via vcpkg
+        if: steps.cache-libraw.outputs.cache-hit != 'true'
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
+          $installRoot = "C:\spektrafilm-vcpkg"
+
+          function Get-LibRawPortVersion($root) {
+            $manifest = Get-Content (Join-Path $root "ports\libraw\vcpkg.json") -Raw | ConvertFrom-Json
+            $rawVer = @($manifest.version, $manifest.'version-semver', $manifest.'version-string') |
+              Where-Object { $_ } | Select-Object -First 1
+            return [version](($rawVer -replace '-.*$', '') -replace '[^0-9.]', '')
+          }
+
+          $portVersion = Get-LibRawPortVersion $vcpkgRoot
+          Write-Host "Pre-installed vcpkg libraw port version: $portVersion"
+          if ($portVersion -lt [version]"0.22") {
+            Write-Host "Updating vcpkg to obtain LibRaw 0.22+..."
+            git -C $vcpkgRoot fetch --depth=1 origin master
+            git -C $vcpkgRoot checkout FETCH_HEAD
+            & (Join-Path $vcpkgRoot "bootstrap-vcpkg.bat") -disableMetrics
+            $portVersion = Get-LibRawPortVersion $vcpkgRoot
+            Write-Host "Updated vcpkg libraw port version: $portVersion"
+            if ($portVersion -lt [version]"0.22") {
+              throw "Expected LibRaw 0.22+, found $portVersion"
+            }
+          }
+
+          & (Join-Path $vcpkgRoot "vcpkg.exe") install libraw:x64-windows --x-install-root=$installRoot
+
+      - name: Configure LibRaw environment
+        run: |
+          $prefix = "C:\spektrafilm-vcpkg\x64-windows"
+          "LIBRAW_DIR=$prefix" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$prefix\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Format check
+        run: cargo fmt --check
+
+      - name: Run test suite
+        run: cargo test --locked
+
+      - name: Clippy check
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package portable zip and smoke-test
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkgName = "spektrafilm-windows-x86_64"
+          $stage = Join-Path "dist" $pkgName
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          Copy-Item "target\release\spektrafilm-desktop.exe" $stage
+          Copy-Item "C:\spektrafilm-vcpkg\x64-windows\bin\*.dll" $stage
+          Copy-Item "LICENSE" $stage
+          Copy-Item "README.md" $stage
+
+          # Verify the portable directory runs without vcpkg on PATH.
+          $savedPath = $env:PATH
+          $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -notlike "C:\spektrafilm-vcpkg*" }) -join ';'
+          try {
+            $versionOut = & (Join-Path $stage "spektrafilm-desktop.exe") --version
+            if ($LASTEXITCODE -ne 0) { throw "--version exited with $LASTEXITCODE" }
+            Write-Host "Version output: $versionOut"
+            $helpOut = & (Join-Path $stage "spektrafilm-desktop.exe") batch --help
+            if ($LASTEXITCODE -ne 0) { throw "batch --help exited with $LASTEXITCODE" }
+            if (-not ($helpOut -match "spektrafilm-desktop batch")) {
+              throw "Unexpected batch --help output: $helpOut"
+            }
+          } finally {
+            $env:PATH = $savedPath
+          }
+
+          $zipPath = Join-Path "dist" "$pkgName.zip"
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          Compress-Archive -Path $stage -DestinationPath $zipPath
+          Get-ChildItem $stage, $zipPath
+
+      - name: Upload Windows portable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: spektrafilm-windows-x86_64
+          path: dist/spektrafilm-windows-x86_64.zip
+          if-no-files-found: error
+
+      - name: Publish GitHub Release asset on version tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:GITHUB_REF_NAME
+          $asset = "dist/spektrafilm-windows-x86_64.zip"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $asset --clobber
+          } else {
+            gh release create $tag $asset --title "spektrafilmRs $tag" --generate-notes
+          }

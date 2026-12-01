@@ -1446,7 +1446,7 @@ impl Darkroom {
             .unwrap_or_default()
             .to_string_lossy();
         let suggestion = format!("{stem}{EDIT_RECORD_SUFFIX}");
-        let directory = record.source.parent().unwrap_or(Path::new("/"));
+        let directory = dialog_directory(&record.source);
         let selection = cx.prompt_for_new_path(directory, Some(&suggestion));
         self.dialog_open = true;
         cx.notify();
@@ -1529,7 +1529,7 @@ impl Darkroom {
                 return;
             }
         };
-        let directory = source.parent().unwrap_or(Path::new("/"));
+        let directory = dialog_directory(&source);
         let selection = cx.prompt_for_new_path(directory, Some(&suggestion));
         self.dialog_open = true;
         self.preset = PresetState::Idle;
@@ -1701,7 +1701,7 @@ impl Darkroom {
         let crop = self.crop;
         let stem = source.file_stem().unwrap_or_default().to_string_lossy();
         let suggestion = format!("{stem}-暗房.{}", format.extension());
-        let directory = source.parent().unwrap_or(Path::new("/"));
+        let directory = dialog_directory(&source);
         let selection = cx.prompt_for_new_path(directory, Some(&suggestion));
         self.dialog_open = true;
         cx.notify();
@@ -2031,6 +2031,12 @@ fn reset_settings_for_path(mut settings: Settings) -> Settings {
     settings
 }
 
+fn dialog_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
 fn file_name(path: &Path) -> String {
     path.file_name()
         .unwrap_or(path.as_os_str())
@@ -2250,5 +2256,14 @@ mod tests {
         assert_eq!(positive_scan_reset.print_curve_morph, custom_morph);
         assert_eq!(positive_scan_reset.spatial, expected_direct_scan_spatial);
         assert_eq!(positive_scan_reset.scanner, ScannerSettings::default());
+    }
+
+    #[test]
+    fn dialog_directory_falls_back_to_current_directory() {
+        assert_eq!(dialog_directory(Path::new("photo.png")), Path::new("."));
+        assert_eq!(
+            dialog_directory(Path::new("rolls/photo.png")),
+            Path::new("rolls")
+        );
     }
 }

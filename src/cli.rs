@@ -190,11 +190,11 @@ fn parse_batch(mut args: impl Iterator<Item = OsString>) -> Result<Command, Stri
             }
             Some("--suffix") => {
                 let suffix = value()?;
-                if suffix
-                    .as_encoded_bytes()
-                    .iter()
-                    .any(|&byte| byte == 0 || std::path::is_separator(char::from(byte)))
-                {
+                if suffix.as_encoded_bytes().iter().any(|&byte| {
+                    byte == 0
+                        || std::path::is_separator(char::from(byte))
+                        || (cfg!(windows) && byte == b':')
+                }) {
                     return Err("选项「--suffix」不能包含路径分隔符或空字节".into());
                 }
                 options.suffix = Some(suffix);

@@ -9,6 +9,13 @@
 #include <stdint.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
+#include <wchar.h>
+#endif
+
+#if !defined(LIBRAW_VERSION) || LIBRAW_VERSION < LIBRAW_MAKE_VERSION(0, 22, 0)
+#error "LibRaw 0.22 or newer is required"
+#endif
 
 // Matches RawFormat in raw.rs.
 enum raw_format {
@@ -113,16 +120,12 @@ static bool has_camera_wb(const float mul[4])
     return true;
 }
 
-const char *spektrafilm_decode_raw(const char *path, enum raw_format format, bool camera_wb,
-                                  struct decoded_raw *out)
+static const char *decode_opened_raw(libraw_data_t *raw, int open_status, enum raw_format format,
+                                     bool camera_wb, struct decoded_raw *out)
 {
-    libraw_data_t *raw = libraw_init(LIBRAW_OPTIONS_NO_DATAERR_CALLBACK);
-    if (raw == NULL)
-        return "无法初始化 LibRaw";
-
     const char *error = NULL;
     libraw_processed_image_t *image = NULL;
-    int status = libraw_open_file(raw, path);
+    int status = open_status;
     if (status != LIBRAW_SUCCESS)
         goto libraw_error;
 
@@ -191,4 +194,33 @@ done:
     libraw_dcraw_clear_mem(image);
     libraw_close(raw);
     return error;
+}
+
+#ifdef _WIN32
+_Static_assert(sizeof(wchar_t) == sizeof(uint16_t), "Windows wchar_t must be 16-bit");
+
+const char *spektrafilm_decode_raw_w(const uint16_t *path, enum raw_format format, bool camera_wb,
+                                     struct decoded_raw *out)
+{
+    libraw_data_t *raw = libraw_init(LIBRAW_OPTIONS_NO_DATAERR_CALLBACK);
+    if (raw == NULL)
+        return "无法初始化 LibRaw";
+    int status = libraw_open_wfile(raw, (const wchar_t *)path);
+    return decode_opened_raw(raw, status, format, camera_wb, out);
+}
+#else
+const char *spektrafilm_decode_raw(const char *path, enum raw_format format, bool camera_wb,
+                                   struct decoded_raw *out)
+{
+    libraw_data_t *raw = libraw_init(LIBRAW_OPTIONS_NO_DATAERR_CALLBACK);
+    if (raw == NULL)
+        return "无法初始化 LibRaw";
+    int status = libraw_open_file(raw, path);
+    return decode_opened_raw(raw, status, format, camera_wb, out);
+}
+#endif
+
+void spektrafilm_free_raw_image(void *image)
+{
+    libraw_dcraw_clear_mem((libraw_processed_image_t *)image);
 }

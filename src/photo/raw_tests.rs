@@ -39,6 +39,10 @@ fn routes_supported_extensions_and_reports_raw_errors() {
     let cr2 = dir.path().join("renamed.CR2");
     fs::rename(&raw, &cr2).unwrap();
     assert!(error(&cr2, RawWhiteBalance::Camera).contains("Canon CR2 扩展名不符"));
+
+    let unicode_raw = dir.path().join("中文样片.DNG");
+    assert!(error(&unicode_raw, RawWhiteBalance::Camera).contains("无法解码 RAW"));
+    assert!(error(Path::new("bad\0name.dng"), RawWhiteBalance::Camera).contains("包含空字节"));
 }
 
 #[test]
