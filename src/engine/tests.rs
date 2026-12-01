@@ -108,7 +108,7 @@ fn scanner_unsharp_matches_python_in_linear_and_encoded_output_spaces() {
     let rows: Vec<_> = fixture.lines().skip(1).collect();
     let mut max_error = 0.0_f64;
     assert_eq!(rows.len(), 4 * WIDTH * HEIGHT);
-    for case in rows.chunks_exact(WIDTH * HEIGHT) {
+    for case in rows.as_chunks::<{ WIDTH * HEIGHT }>().0 {
         let samples: Vec<Vec<_>> = case.iter().map(|row| row.split(',').collect()).collect();
         let [space, sigma, amount] = &samples[0][..3] else {
             unreachable!();

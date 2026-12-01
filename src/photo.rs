@@ -1083,12 +1083,12 @@ impl Photo {
                 let y = y as u32;
                 let top = rect.y + boundary(y, rect.height, height);
                 let bottom = rect.y + boundary(y + 1, rect.height, height);
-                for (x, pixel) in row.chunks_exact_mut(3).enumerate() {
+                for (x, pixel) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                     let x = x as u32;
                     let left = rect.x + boundary(x, rect.width, width);
                     let right = rect.x + boundary(x + 1, rect.width, width);
                     let sample = average_linear(&self.linear, rotation, left, top, right, bottom);
-                    pixel.copy_from_slice(&sample.map(|value| value as f32));
+                    *pixel = sample.map(|value| value as f32);
                 }
                 Ok::<_, ()>(())
             })
@@ -1195,8 +1195,8 @@ impl Photo {
                     if cancelled.load(Ordering::Relaxed) {
                         return Err(());
                     }
-                    for (density, rgb) in output.iter_mut().zip(input.chunks_exact(3)) {
-                        *density = engine.develop_negative([rgb[0], rgb[1], rgb[2]].map(f64::from));
+                    for (density, rgb) in output.iter_mut().zip(input.as_chunks::<3>().0) {
+                        *density = engine.develop_negative(rgb.map(f64::from));
                     }
                     Ok(())
                 })
@@ -1724,12 +1724,11 @@ impl Photo {
             .enumerate()
             .try_for_each(|(y, output)| {
                 progress.check_cancelled()?;
-                for (dst, x) in output.chunks_exact_mut(3).zip(0..rect.width) {
+                for (dst, x) in output.as_chunks_mut::<3>().0.iter_mut().zip(0..rect.width) {
                     let rgb = grid.sample(&self.linear, x, y as u32);
                     let density = engine.develop_negative(rgb);
                     let samples = engine.print_negative_with_output(density, None, transform);
-                    let samples = samples.map(&quantize);
-                    dst.copy_from_slice(&samples);
+                    *dst = samples.map(&quantize);
                 }
                 progress.rows.fetch_add(1, Ordering::Relaxed);
                 Ok::<_, String>(())
@@ -1842,8 +1841,8 @@ impl Photo {
                     .zip((interior.y..interior.y + interior.height).into_par_iter())
                     .try_for_each(|(row, y)| {
                         progress.check_cancelled()?;
-                        for (x, dst) in
-                            (interior.x..interior.x + interior.width).zip(row.chunks_exact_mut(3))
+                        for (x, dst) in (interior.x..interior.x + interior.width)
+                            .zip(row.as_chunks_mut::<3>().0.iter_mut())
                         {
                             let samples = match &tile {
                                 ExportTile::Sharpened(pixels) => {
@@ -1853,7 +1852,7 @@ impl Photo {
                                     tile.export_pixel(engine, transform, x, y)
                                 }
                             };
-                            dst.copy_from_slice(&samples.map(quantize));
+                            *dst = samples.map(quantize);
                         }
                         Ok::<_, String>(())
                     })?;
@@ -2007,8 +2006,8 @@ fn render_rgba(
         .enumerate()
         .try_for_each(|(y, row)| {
             check_cancelled(cancelled)?;
-            for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
-                pixel.copy_from_slice(&pixel_at(x as u32, y as u32));
+            for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *pixel = pixel_at(x as u32, y as u32);
             }
             Ok::<_, ()>(())
         })

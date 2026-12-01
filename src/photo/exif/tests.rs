@@ -109,7 +109,9 @@ fn rotated_jpeg_exports_upright_with_all_metadata() {
     let (mut reader, ifd0_offset) = ExifReader::new(Cursor::new(&metadata)).unwrap();
     let root = reader.directory(ifd0_offset).unwrap();
     let index = root
-        .chunks_exact(12)
+        .as_chunks::<12>()
+        .0
+        .iter()
         .position(|entry| reader.endian.short(&entry[..2]) == Some(Tag::Orientation.to_u16()))
         .unwrap();
     let position = ifd0_offset as usize + 2 + index * 12 + 8;

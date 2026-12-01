@@ -60,7 +60,11 @@ impl DisplayProfile {
             .for_each_init(Vec::new, |converted, chunk| {
                 converted.resize(chunk.len(), 0);
                 if self.transform.transform(chunk, converted).is_ok() {
-                    for (source, target) in chunk.chunks_exact_mut(4).zip(converted.chunks_exact(4))
+                    for (source, target) in chunk
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(converted.as_chunks::<4>().0)
                     {
                         source[..3].copy_from_slice(&target[..3]);
                     }
