@@ -101,6 +101,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
           Copy-Item "target\release\spektrafilm-desktop.exe" $stage
+          Copy-Item "target\release\spektrafilm.exe" $stage
           Copy-Item "C:\spektrafilm-vcpkg\x64-windows\bin\*.dll" $stage
           Copy-Item "LICENSE" $stage
           Copy-Item "README.md" $stage
@@ -109,13 +110,17 @@ jobs:
           $savedPath = $env:PATH
           $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -notlike "C:\spektrafilm-vcpkg*" }) -join ';'
           try {
-            $versionOut = & (Join-Path $stage "spektrafilm-desktop.exe") --version
-            if ($LASTEXITCODE -ne 0) { throw "--version exited with $LASTEXITCODE" }
+            $versionOut = & (Join-Path $stage "spektrafilm.exe") --version
+            if ($LASTEXITCODE -ne 0) { throw "spektrafilm.exe --version exited with $LASTEXITCODE" }
             Write-Host "Version output: $versionOut"
-            $helpOut = & (Join-Path $stage "spektrafilm-desktop.exe") batch --help
-            if ($LASTEXITCODE -ne 0) { throw "batch --help exited with $LASTEXITCODE" }
+            $helpOut = & (Join-Path $stage "spektrafilm.exe") batch --help
+            if ($LASTEXITCODE -ne 0) { throw "spektrafilm.exe batch --help exited with $LASTEXITCODE" }
             if (-not ($helpOut -match "spektrafilm-desktop batch")) {
               throw "Unexpected batch --help output: $helpOut"
+            }
+            $guiPipeOut = (& (Join-Path $stage "spektrafilm-desktop.exe") --version | Out-String).Trim()
+            if (-not ($guiPipeOut -match "^spektrafilm-desktop ")) {
+              throw "Unexpected spektrafilm-desktop.exe --version output: $guiPipeOut"
             }
           } finally {
             $env:PATH = $savedPath

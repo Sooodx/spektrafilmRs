@@ -3,6 +3,7 @@ name = "spektrafilm-desktop"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
+default-run = "spektrafilm-desktop"
 build = "src/photo/build.rs"
 
 [dependencies]

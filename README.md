@@ -103,7 +103,7 @@ cargo run --release --locked -- batch -r -p "film.spektrafilm-preset.json" -o "e
 cargo run --release --locked -- batch -f exr -c display-p3 "photo.spektrafilm.json"
 ```
 
-`batch` 可在没有图形会话的终端中运行。输入可为一张或多张照片、单图编辑记录或目录。目录扫描跳过隐藏项、预设和编辑记录，`-r` 递归扫描时在 `-o` 内保留相对子目录。默认导出 16 位 sRGB TIFF。未指定 `-o` 时，成片保存为同目录的 `原文件名-暗房.tiff`，指定 `-o` 时默认保留原文件名主干。用 `--suffix` 自定义后缀，用 `--overwrite` 允许替换已有成片。原片和本批已导出的成片始终受保护。
+`batch` 可在没有图形会话的终端中运行（Windows 便携包同时提供无黑框双击入口 `spektrafilm-desktop.exe` 与同步终端入口 `spektrafilm.exe`，命令行批处理建议使用 `spektrafilm.exe batch ...`）。输入可为一张或多张照片、单图编辑记录或目录。目录扫描跳过隐藏项、预设和编辑记录，`-r` 递归扫描时在 `-o` 内保留相对子目录。默认导出 16 位 sRGB TIFF。未指定 `-o` 时，成片保存为同目录的 `原文件名-暗房.tiff`，指定 `-o` 时默认保留原文件名主干。用 `--suffix` 自定义后缀，用 `--overwrite` 允许替换已有成片。原片和本批已导出的成片始终受保护。
 
 用 `-p` 将同一预设应用于多张照片，也可用 `--auto-exposure` 逐张测光。单图编辑记录使用记录内保存的完整配方，可指定格式、色域和输出目录。逐文件报告结果，全部成功时退出码为 `0`，有文件失败时为 `1`，用法、预设或空批次错误时为 `2`。
 
