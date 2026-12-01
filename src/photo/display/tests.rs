@@ -3,8 +3,12 @@ use crate::{
     engine::{Engine, OutputColorSpace, Settings},
     photo::{ExportFormat, ExportProgress, InputColor, InputEncoding, Photo, Rotation},
 };
-use image::{Rgb, Rgb32FImage, Rgba};
+use image::{
+    DynamicImage, ImageDecoder, Rgb, Rgb32FImage, Rgba,
+    codecs::{jpeg::JpegDecoder, tiff::TiffDecoder},
+};
 use moxcms::ProfileText;
+use std::io::BufReader;
 
 #[test]
 fn srgb_profile_preserves_rgba_to_one_code_value() {
@@ -68,7 +72,22 @@ fn display_p3_changes_canvas_and_leaves_export_bytes_identical() {
                 &ExportProgress::default(),
             )
             .unwrap();
-        fs::read(path).unwrap()
+        let file = BufReader::new(File::open(&path).unwrap());
+        let mut decoder: Box<dyn ImageDecoder> = match format {
+            ExportFormat::Jpeg => Box::new(JpegDecoder::new(file).unwrap()),
+            ExportFormat::Tiff16 | ExportFormat::Tiff32F => {
+                Box::new(TiffDecoder::new(file).unwrap())
+            }
+            ExportFormat::Exr => unreachable!(),
+        };
+        let mut icc = decoder.icc_profile().unwrap().unwrap();
+        // Zero the 12-byte ICC header creation timestamp so exports spanning a second boundary match.
+        if icc.len() >= 36 {
+            icc[24..36].fill(0);
+        }
+        let exif = decoder.exif_metadata().unwrap();
+        let pixels = DynamicImage::from_decoder(decoder).unwrap();
+        (pixels, icc, exif)
     };
     let before = formats.map(export);
 
@@ -80,7 +99,19 @@ fn display_p3_changes_canvas_and_leaves_export_bytes_identical() {
     assert!((0..3).all(|channel| result[channel].abs_diff(expected[channel]) <= 2));
     assert_eq!(result[3], 255);
 
-    assert_eq!(formats.map(export), before);
+    let after = formats.map(export);
+    for (
+        format,
+        ((after_pixels, after_icc, after_exif), (before_pixels, before_icc, before_exif)),
+    ) in formats.into_iter().zip(after.into_iter().zip(before))
+    {
+        assert!(
+            after_pixels == before_pixels,
+            "pixels differ for {format:?}"
+        );
+        assert_eq!(after_icc, before_icc, "ICC differs for {format:?}");
+        assert_eq!(after_exif, before_exif, "EXIF differs for {format:?}");
+    }
 }
 
 #[test]

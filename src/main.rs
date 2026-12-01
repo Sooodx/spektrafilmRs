@@ -39,8 +39,8 @@ fn attach_parent_console() {
     use std::ffi::c_void;
 
     const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
-    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
-    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+    const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
+    const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4;
     const FILE_TYPE_UNKNOWN: u32 = 0;
 
     #[link(name = "kernel32")]

@@ -109,7 +109,7 @@ fn relative_source_moves_with_record_and_can_be_missing() {
 #[test]
 fn source_outside_record_directory_remains_absolute() {
     let directory = tempdir().unwrap();
-    let source = directory.path().join("photos/source.cr2");
+    let source = directory.path().join("photos").join("source.cr2");
     let path = directory.path().join(RECORD_NAME);
     record(source.clone()).write(&path, false).unwrap();
     let stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
