@@ -159,7 +159,14 @@ fn rotated_jpeg_exports_upright_with_all_metadata() {
                 )
                 .unwrap();
             let bytes = fs::read(&path).unwrap();
-            let expected_icc = output_profile(space, format.is_linear()).encode().unwrap();
+            let strip_icc_timestamp = |mut icc: Vec<u8>| {
+                if icc.len() >= 36 {
+                    icc[24..36].fill(0);
+                }
+                icc
+            };
+            let expected_icc =
+                strip_icc_timestamp(output_profile(space, format.is_linear()).encode().unwrap());
             let expected_space = if space == OutputColorSpace::Srgb && !format.is_linear() {
                 1
             } else {
@@ -170,7 +177,10 @@ fn rotated_jpeg_exports_upright_with_all_metadata() {
                 let mut jpeg = JpegDecoder::new(Cursor::new(&bytes)).unwrap();
                 assert_eq!(jpeg.dimensions(), size);
                 assert_eq!(jpeg.orientation().unwrap(), Orientation::NoTransforms);
-                assert_eq!(jpeg.icc_profile().unwrap().unwrap(), expected_icc);
+                assert_eq!(
+                    strip_icc_timestamp(jpeg.icc_profile().unwrap().unwrap()),
+                    expected_icc
+                );
                 let exif_bytes = jpeg.exif_metadata().unwrap().unwrap();
                 assert_eq!(PhotoExif::read(Cursor::new(&exif_bytes)), Some(fixture()));
                 assert_normalized_tags(&exif_bytes, size, expected_space);
@@ -178,12 +188,18 @@ fn rotated_jpeg_exports_upright_with_all_metadata() {
                 assert_normalized_tags(&bytes, size, expected_space);
                 let mut tiff = Decoder::new(Cursor::new(&bytes)).unwrap();
                 assert_eq!(tiff.dimensions().unwrap(), size);
-                assert_eq!(tiff.get_tag_u8_vec(Tag::IccProfile).unwrap(), expected_icc);
+                assert_eq!(
+                    strip_icc_timestamp(tiff.get_tag_u8_vec(Tag::IccProfile).unwrap()),
+                    expected_icc
+                );
                 assert_eq!(tiff.get_tag(Tag::Orientation).unwrap(), Value::Short(1));
                 assert_tiff_tags(&mut tiff, &exif, size, expected_space);
                 let mut image_tiff = TiffDecoder::new(Cursor::new(&bytes)).unwrap();
                 assert_eq!(image_tiff.orientation().unwrap(), Orientation::NoTransforms);
-                assert_eq!(image_tiff.icc_profile().unwrap().unwrap(), expected_icc);
+                assert_eq!(
+                    strip_icc_timestamp(image_tiff.icc_profile().unwrap().unwrap()),
+                    expected_icc
+                );
 
                 let output = engine.output_transform(space, !format.is_linear());
                 let progress = ExportProgress::default();
