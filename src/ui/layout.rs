@@ -28,7 +28,7 @@ use crate::{
 use gpui::{
     ClickEvent, Context, Div, ElementId, ExternalPaths, FontWeight, IntoElement, KeyDownEvent,
     KeyUpEvent, MouseButton, MouseDownEvent, Render, ScrollHandle, Stateful, Window, div,
-    prelude::*, px, rgb, rgba,
+    prelude::*, px, rgb, rgba, transparent_black,
 };
 use materials::{film_indices, paper_indices};
 use print_advanced::{print_advanced_status_summary, print_rgb_gamma_status};
@@ -49,11 +49,14 @@ const SHELL: u32 = 0x1c1d1a;
 const PANEL: u32 = 0x242620;
 const CANVAS: u32 = 0x131411;
 const LINE: u32 = 0x3b3e34;
+const SUBTLE_LINE: u32 = 0x2f322a;
 const CONTROL: u32 = 0x2d3027;
+const SURFACE_SUBTLE: u32 = 0x292c24;
 const HOVER: u32 = 0x3a3e32;
 const TEXT: u32 = 0xf0f0e7;
 const SECONDARY: u32 = 0xb4b7a8;
 const MUTED: u32 = 0x929688;
+const DISABLED_ICON: u32 = 0x575b4f;
 pub(super) const ACCENT: u32 = 0xdbeda4;
 const ACCENT_HOVER: u32 = 0xe6f5be;
 const SELECTED: u32 = 0x38412a;
@@ -198,7 +201,7 @@ impl Darkroom {
             .items_center()
             .justify_between()
             .flex_none()
-            .h(px(58.))
+            .h(px(52.))
             .px_5()
             .bg(rgb(PANEL))
             .border_b_1()
@@ -207,14 +210,14 @@ impl Darkroom {
                 div()
                     .flex()
                     .items_center()
-                    .gap_5()
+                    .gap_4()
                     .child(
                         div()
-                            .text_size(px(19.))
+                            .text_size(px(18.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("spektrafilm"),
                     )
-                    .child(div().w(px(1.)).h_5().bg(rgb(LINE)))
+                    .child(div().w(px(1.)).h_4().bg(rgb(LINE)))
                     .child(button(
                         "open-photo",
                         "打开…",
@@ -222,11 +225,11 @@ impl Darkroom {
                         !self.has_open_dialog(),
                         cx.listener(|this, _, window, cx| this.choose_photo(window, cx)),
                     ))
-                    .child(div().w(px(1.)).h_5().bg(rgb(LINE)))
+                    .child(div().w(px(1.)).h_4().bg(rgb(LINE)))
                     .child(
                         div()
                             .flex()
-                            .gap_2()
+                            .gap_1()
                             .child(button(
                                 "undo-edit",
                                 "撤销",
@@ -303,68 +306,58 @@ impl Darkroom {
         let editing_crop = self.crop_editor.is_some();
         let can_zoom = has_photo && !editing_crop;
         let visible_mode = self.visible_mode();
-        let compare = [
-            ("show-original", "原图", ViewMode::Original),
-            ("show-processed", "成片", ViewMode::Processed),
-        ]
-        .map(|(id, label, mode)| {
-            button(
-                id,
-                label,
-                if mode == visible_mode {
-                    ButtonStyle::Selected
-                } else {
-                    ButtonStyle::Normal
-                },
-                has_photo,
-                cx.listener(move |this, _, _, cx| {
-                    this.view_mode = mode;
-                    cx.notify();
-                }),
-            )
-        });
-        let zoom = [
-            button(
+        let compare = segmented_group().children(
+            [
+                ("show-original", "原图", ViewMode::Original),
+                ("show-processed", "成片", ViewMode::Processed),
+            ]
+            .map(|(id, label, mode)| {
+                segment_button(
+                    id,
+                    label,
+                    mode == visible_mode,
+                    has_photo,
+                    cx.listener(move |this, _, _, cx| {
+                        this.view_mode = mode;
+                        cx.notify();
+                    }),
+                )
+            }),
+        );
+        let zoom_presets = segmented_group().children([
+            segment_button(
                 "fit-canvas",
                 "适应",
-                if self.canvas_is_fit() {
-                    ButtonStyle::Selected
-                } else {
-                    ButtonStyle::Normal
-                },
+                self.canvas_is_fit(),
                 can_zoom,
                 cx.listener(|this, _, window, cx| this.fit_canvas(window, cx)),
             ),
-            button(
+            segment_button(
                 "native-canvas",
                 "1∶1",
-                if self.canvas_is_native() {
-                    ButtonStyle::Selected
-                } else {
-                    ButtonStyle::Normal
-                },
+                self.canvas_is_native(),
                 can_zoom,
                 cx.listener(|this, _, window, cx| this.native_canvas(window, cx)),
             ),
-            button(
+        ]);
+        let zoom_steps = div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .child(stepper_button(
                 "zoom-out",
-                "−",
-                ButtonStyle::Normal,
+                false,
+                26.,
                 can_zoom,
                 cx.listener(|this, _, window, cx| this.zoom_canvas(1.0 / 1.25, None, window, cx)),
-            )
-            .w(px(26.))
-            .px_0(),
-            button(
+            ))
+            .child(stepper_button(
                 "zoom-in",
-                "+",
-                ButtonStyle::Normal,
+                true,
+                26.,
                 can_zoom,
                 cx.listener(|this, _, window, cx| this.zoom_canvas(1.25, None, window, cx)),
-            )
-            .w(px(26.))
-            .px_0(),
-        ];
+            ));
         let header = div()
             .flex()
             .flex_none()
@@ -373,7 +366,7 @@ impl Darkroom {
             .justify_between()
             .gap_x_4()
             .gap_y_2()
-            .min_h(px(62.))
+            .min_h(px(58.))
             .px_4()
             .py_2()
             .border_b_1()
@@ -406,10 +399,11 @@ impl Darkroom {
                     .flex_none()
                     .items_center()
                     .flex_wrap()
-                    .gap_1()
-                    .children(zoom)
-                    .child(div().mx_1().w(px(1.)).h_5().bg(rgb(LINE)))
-                    .children(compare),
+                    .gap_2()
+                    .child(zoom_presets)
+                    .child(zoom_steps)
+                    .child(div().w(px(1.)).h_4().bg(rgb(LINE)))
+                    .child(compare),
             );
 
         let mut canvas = div()
@@ -555,18 +549,11 @@ impl Darkroom {
             .border_b_1()
             .border_color(rgb(LINE))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(button(
+                segmented_group()
+                    .child(segment_button(
                         "inspector-tab-darkroom",
                         "暗房",
-                        if !editing_crop {
-                            ButtonStyle::Selected
-                        } else {
-                            ButtonStyle::Normal
-                        },
+                        !editing_crop,
                         true,
                         cx.listener(|this, _, window, cx| {
                             if this.crop_editor.is_some() {
@@ -574,14 +561,10 @@ impl Darkroom {
                             }
                         }),
                     ))
-                    .child(button(
+                    .child(segment_button(
                         "inspector-tab-crop",
                         crop_tab_label(self.crop.is_some(), self.rotation),
-                        if editing_crop {
-                            ButtonStyle::Selected
-                        } else {
-                            ButtonStyle::Normal
-                        },
+                        editing_crop,
                         self.can_edit_crop(),
                         cx.listener(|this, _, window, cx| {
                             if this.crop_editor.is_none() {
@@ -849,14 +832,10 @@ impl Darkroom {
             ("output-direct-scan", "胶片直扫", OutputPath::DirectScan),
         ]
         .map(|(id, label, path)| {
-            button(
+            segment_button(
                 id,
                 label,
-                if self.settings.output_path == path {
-                    ButtonStyle::Selected
-                } else {
-                    ButtonStyle::Normal
-                },
+                self.settings.output_path == path,
                 true,
                 cx.listener(move |this, _, window, cx| this.select_output_path(path, window, cx)),
             )
@@ -973,7 +952,7 @@ impl Darkroom {
                         active_film.tag,
                         true,
                     ))
-                    .child(div().mt_1().flex().gap_1().children(film_tabs))
+                    .child(segmented_group().mt_1().children(film_tabs))
                     .child(material_option_list(
                         "film-list",
                         &self.film_list_scroll,
@@ -987,7 +966,7 @@ impl Darkroom {
             .child(rule())
             .child(
                 group("输出路径")
-                    .child(div().flex().gap_2().children(paths))
+                    .child(segmented_group().children(paths))
                     .when(
                         printing && FILM_INFOS[self.settings.film].kind == FilmKind::Positive,
                         |group| {
@@ -1007,7 +986,7 @@ impl Darkroom {
                         active_paper.tag,
                         printing,
                     ))
-                    .child(div().mt_1().flex().gap_1().children(paper_tabs))
+                    .child(segmented_group().mt_1().children(paper_tabs))
                     .child(material_option_list(
                         "paper-list",
                         &self.paper_list_scroll,
@@ -1052,14 +1031,10 @@ impl Darkroom {
             .into_iter()
             .enumerate()
             .map(|(index, (label, balance))| {
-                button(
+                segment_button(
                     ("white-balance", index),
                     label,
-                    if selected == balance {
-                        ButtonStyle::Selected
-                    } else {
-                        ButtonStyle::Normal
-                    },
+                    selected == balance,
                     enabled,
                     cx.listener(move |this, _, window, cx| {
                         this.select_edit_input(EditInput::Raw(balance), window, cx);
@@ -1088,7 +1063,7 @@ impl Darkroom {
                         .map(|summary| div().text_xs().text_color(rgb(MUTED)).child(summary)),
                 )
                 .child(div().text_xs().child(format!("当前白平衡 · {effective}")))
-                .child(div().mt_1().flex().gap_1().children(options));
+                .child(segmented_group().mt_1().children(options));
             if enabled && matches!(selected, RawWhiteBalance::Custom { .. }) {
                 controls = controls
                     .child(self.adjustment(Adjustment::Kelvin, true, scroll, window, cx))
@@ -1362,14 +1337,10 @@ impl Darkroom {
         let selected_format = FilmFormatPreset::from_mm(spatial.film_format_mm);
         let custom_format = custom_film_format_label(spatial.film_format_mm);
         let format_buttons = FilmFormatPreset::ALL.map(|preset| {
-            button(
+            segment_button(
                 preset.id(),
                 preset.label(),
-                if selected_format == Some(preset) {
-                    ButtonStyle::Selected
-                } else {
-                    ButtonStyle::Normal
-                },
+                selected_format == Some(preset),
                 enabled,
                 cx.listener(move |this, _, window, cx| {
                     this.select_film_format(preset.mm(), window, cx);
@@ -1712,7 +1683,7 @@ impl Darkroom {
                     )
                     .children(custom_format.map(|label| div().text_color(rgb(MUTED)).child(label))),
             )
-            .child(div().flex().gap_1().children(format_buttons))
+            .child(segmented_group().children(format_buttons))
             .child(capture_stage)
             .child(develop_stage)
             .child(print_stage)
@@ -1987,8 +1958,9 @@ impl Darkroom {
                     true,
                     cx.listener(|this, _, _, cx| this.toggle_metering_picker(cx)),
                 )
-                .h(px(26.))
-                .px_2(),
+                .h(px(24.))
+                .px_2()
+                .rounded_full(),
             )
             .child(
                 div()
@@ -2006,7 +1978,18 @@ impl Darkroom {
                     .child(
                         button(
                             "toggle-auto-exposure",
-                            "自动曝光",
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(rgb(
+                                    if auto_exposure.enabled {
+                                        ACCENT
+                                    } else {
+                                        DISABLED_ICON
+                                    },
+                                )))
+                                .child("自动曝光"),
                             if auto_exposure.enabled {
                                 ButtonStyle::Selected
                             } else {
@@ -2017,23 +2000,18 @@ impl Darkroom {
                                 this.toggle_auto_exposure(window, cx)
                             }),
                         )
-                        .h(px(26.))
-                        .px_2(),
+                        .h(px(24.))
+                        .px_2()
+                        .rounded_full(),
                     ),
             );
         let picker = self.metering_picker_open.then(|| {
-            let options = div()
-                .flex()
-                .gap_1()
-                .children(UI_METERING_METHODS.into_iter().map(|method| {
-                    button(
+            let options =
+                segmented_group().children(UI_METERING_METHODS.into_iter().map(|method| {
+                    segment_button(
                         method.id(),
                         method.label(),
-                        if auto_exposure.method == method {
-                            ButtonStyle::Selected
-                        } else {
-                            ButtonStyle::Normal
-                        },
+                        auto_exposure.method == method,
                         true,
                         cx.listener(move |this, _, window, cx| {
                             this.select_metering_method(method, window, cx);
@@ -2041,20 +2019,11 @@ impl Darkroom {
                     )
                     .flex_1()
                     .min_w_0()
-                    .h(px(26.))
                     .px_1()
                 }));
-            div()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(LINE))
-                .bg(rgb(SHELL))
-                .p_1()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(options)
-                .when(self.crop.is_some(), |box_div| {
+            div().mt_1().flex().flex_col().gap_1().child(options).when(
+                self.crop.is_some(),
+                |box_div| {
                     box_div.child(
                         div()
                             .px_1()
@@ -2062,7 +2031,8 @@ impl Darkroom {
                             .text_color(rgb(MUTED))
                             .child("按当前裁切区域测光"),
                     )
-                })
+                },
+            )
         });
         div().flex().flex_col().gap_1().child(row).children(picker)
     }
@@ -2132,7 +2102,7 @@ impl Darkroom {
             .w_full()
             .max_w(px(420.))
             .p_5()
-            .rounded_lg()
+            .rounded_xl()
             .border_1()
             .border_color(rgb(LINE))
             .bg(rgb(PANEL))
@@ -2455,21 +2425,22 @@ fn button(
     enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> Stateful<Div> {
-    let (background, border, text, hover) = if enabled {
+    let (background, border, text, hover, hover_border) = if enabled {
         match style {
-            ButtonStyle::Normal => (CONTROL, LINE, SECONDARY, HOVER),
-            ButtonStyle::Primary => (ACCENT, ACCENT, 0x22271a, ACCENT_HOVER),
-            ButtonStyle::Selected => (SELECTED, SELECTED_LINE, ACCENT, HOVER),
+            ButtonStyle::Normal => (CONTROL, LINE, SECONDARY, HOVER, 0x4b4f43),
+            ButtonStyle::Primary => (ACCENT, ACCENT, 0x202518, ACCENT_HOVER, ACCENT_HOVER),
+            ButtonStyle::Selected => (SELECTED, SELECTED_LINE, ACCENT, 0x434e33, SELECTED_LINE),
         }
     } else {
-        (PANEL, LINE, MUTED, PANEL)
+        (PANEL, SUBTLE_LINE, MUTED, PANEL, SUBTLE_LINE)
     };
+    let primary = matches!(style, ButtonStyle::Primary);
     div()
         .id(id)
         .flex()
         .items_center()
         .justify_center()
-        .h(px(30.))
+        .h(px(28.))
         .px_3()
         .rounded_md()
         .border_1()
@@ -2477,11 +2448,134 @@ fn button(
         .bg(rgb(background))
         .text_color(rgb(text))
         .text_xs()
+        .when(primary, |d| d.font_weight(FontWeight::MEDIUM))
         .whitespace_nowrap()
         .child(label)
         .when(enabled, |d| {
             d.cursor_pointer()
-                .hover(move |s| s.bg(rgb(hover)))
+                .hover(move |s| s.bg(rgb(hover)).border_color(rgb(hover_border)))
+                .on_click(on_click)
+        })
+}
+
+pub(super) fn stepper_button(
+    id: impl Into<ElementId>,
+    is_plus: bool,
+    diameter: f32,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    let bar_len = if diameter >= 24. { 10. } else { 8. };
+    let thickness = 1.5;
+    let offset = (bar_len - thickness) / 2.;
+    let icon_color = if enabled { SECONDARY } else { DISABLED_ICON };
+    let icon = div()
+        .relative()
+        .w(px(bar_len))
+        .h(px(bar_len))
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top(px(offset))
+                .w(px(bar_len))
+                .h(px(thickness))
+                .rounded_full()
+                .bg(rgb(icon_color)),
+        )
+        .when(is_plus, |glyph| {
+            glyph.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(offset))
+                    .w(px(thickness))
+                    .h(px(bar_len))
+                    .rounded_full()
+                    .bg(rgb(icon_color)),
+            )
+        });
+
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .w(px(diameter))
+        .h(px(diameter))
+        .rounded_full()
+        .border_1()
+        .border_color(if enabled {
+            rgb(SUBTLE_LINE).into()
+        } else {
+            transparent_black()
+        })
+        .bg(if enabled {
+            rgb(SURFACE_SUBTLE).into()
+        } else {
+            transparent_black()
+        })
+        .child(icon)
+        .when(enabled, |d| {
+            d.cursor_pointer()
+                .hover(|s| s.bg(rgb(HOVER)).border_color(rgb(LINE)))
+                .on_click(on_click)
+        })
+}
+
+fn segmented_group() -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(2.))
+        .p(px(2.))
+        .rounded_lg()
+        .bg(rgb(SHELL))
+        .border_1()
+        .border_color(rgb(SUBTLE_LINE))
+}
+
+fn segment_button(
+    id: impl Into<ElementId>,
+    label: impl IntoElement,
+    selected: bool,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(24.))
+        .px_2()
+        .rounded_md()
+        .border_1()
+        .text_xs()
+        .whitespace_nowrap()
+        .when(enabled && selected, |d| {
+            d.bg(rgb(SELECTED))
+                .border_color(rgb(SELECTED_LINE))
+                .text_color(rgb(ACCENT))
+                .font_weight(FontWeight::MEDIUM)
+        })
+        .when(enabled && !selected, |d| {
+            d.bg(transparent_black())
+                .border_color(transparent_black())
+                .text_color(rgb(SECONDARY))
+        })
+        .when(!enabled, |d| {
+            d.bg(transparent_black())
+                .border_color(transparent_black())
+                .text_color(rgb(MUTED))
+        })
+        .child(label)
+        .when(enabled, |d| {
+            d.cursor_pointer()
+                .when(!selected, |d| {
+                    d.hover(|s| s.bg(rgb(CONTROL)).text_color(rgb(TEXT)))
+                })
                 .on_click(on_click)
         })
 }
@@ -2517,7 +2611,7 @@ fn category_tab(
     } else {
         MUTED
     };
-    button(
+    segment_button(
         id,
         div()
             .flex()
@@ -2532,11 +2626,7 @@ fn category_tab(
                     .text_color(rgb(count_color))
                     .child(count.to_string()),
             ),
-        if selected {
-            ButtonStyle::Selected
-        } else {
-            ButtonStyle::Normal
-        },
+        selected,
         enabled,
         on_click,
     )
@@ -2553,12 +2643,12 @@ fn material_option_list(
     max_height: f32,
 ) -> Div {
     let scrollable = rows.len() > scroll_threshold;
-    let list = div().flex().flex_col().gap_1().children(rows);
+    let list = div().flex().flex_col().gap(px(2.)).children(rows);
     if scrollable {
         div()
-            .rounded_md()
+            .rounded_lg()
             .border_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(SUBTLE_LINE))
             .bg(rgb(SHELL))
             .p_1()
             .child(
@@ -2572,7 +2662,13 @@ fn material_option_list(
                     .child(list),
             )
     } else {
-        list
+        div()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(SUBTLE_LINE))
+            .bg(rgb(SHELL))
+            .p_1()
+            .child(list)
     }
 }
 
@@ -2584,27 +2680,49 @@ fn option_row(
     enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> Stateful<Div> {
-    button(
-        id,
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .w_full()
-            .min_w_0()
-            .child(div().truncate().child(label))
-            .child(div().flex_none().text_color(rgb(MUTED)).child(tag)),
-        if selected {
-            ButtonStyle::Selected
-        } else {
-            ButtonStyle::Normal
-        },
-        enabled,
-        on_click,
-    )
-    .flex_none()
-    .w_full()
+    let tag_color = if enabled && selected {
+        SECONDARY
+    } else {
+        MUTED
+    };
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .w_full()
+        .h(px(28.))
+        .px_2()
+        .rounded_md()
+        .border_1()
+        .text_xs()
+        .when(enabled && selected, |d| {
+            d.bg(rgb(SELECTED))
+                .border_color(rgb(SELECTED_LINE))
+                .text_color(rgb(ACCENT))
+                .font_weight(FontWeight::MEDIUM)
+        })
+        .when(enabled && !selected, |d| {
+            d.bg(transparent_black())
+                .border_color(transparent_black())
+                .text_color(rgb(SECONDARY))
+        })
+        .when(!enabled, |d| {
+            d.bg(transparent_black())
+                .border_color(transparent_black())
+                .text_color(rgb(MUTED))
+        })
+        .child(div().min_w_0().truncate().child(label))
+        .child(div().flex_none().text_color(rgb(tag_color)).child(tag))
+        .when(enabled, |d| {
+            d.cursor_pointer()
+                .when(!selected, |d| {
+                    d.hover(|s| s.bg(rgb(CONTROL)).text_color(rgb(TEXT)))
+                })
+                .on_click(on_click)
+        })
 }
 
 fn toggle_row(
@@ -2614,28 +2732,59 @@ fn toggle_row(
     enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> Div {
+    let (track_bg, track_border, thumb_bg) = if enabled {
+        if selected {
+            (ACCENT, ACCENT, 0x1c1f16)
+        } else {
+            (SHELL, LINE, SECONDARY)
+        }
+    } else {
+        (SHELL, SUBTLE_LINE, DISABLED_ICON)
+    };
+    let switch = div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .when(selected, |d| d.justify_end())
+        .when(!selected, |d| d.justify_start())
+        .w(px(34.))
+        .h(px(18.))
+        .p(px(2.))
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(track_border))
+        .bg(rgb(track_bg))
+        .child(div().w(px(12.)).h(px(12.)).rounded_full().bg(rgb(thumb_bg)))
+        .when(enabled, |d| {
+            d.cursor_pointer()
+                .hover(move |s| {
+                    if selected {
+                        s.bg(rgb(ACCENT_HOVER)).border_color(rgb(ACCENT_HOVER))
+                    } else {
+                        s.bg(rgb(CONTROL)).border_color(rgb(MUTED))
+                    }
+                })
+                .on_click(on_click)
+        });
     div()
         .flex()
         .items_center()
         .justify_between()
         .mt_1()
+        .py(px(2.))
         .gap_2()
         .child(
             div()
-                .text_color(rgb(if enabled { SECONDARY } else { MUTED }))
+                .text_xs()
+                .text_color(rgb(if enabled {
+                    if selected { TEXT } else { SECONDARY }
+                } else {
+                    MUTED
+                }))
                 .child(label),
         )
-        .child(button(
-            id,
-            if selected { "已开启" } else { "已关闭" },
-            if selected {
-                ButtonStyle::Selected
-            } else {
-                ButtonStyle::Normal
-            },
-            enabled,
-            on_click,
-        ))
+        .child(switch)
 }
 
 fn inspector_note(text: impl IntoElement) -> Div {
@@ -2698,7 +2847,7 @@ fn collapsible_group(
 }
 
 fn rule() -> Div {
-    div().my_3().h(px(1.)).bg(rgb(LINE))
+    div().my_3().h(px(1.)).bg(rgb(SUBTLE_LINE))
 }
 
 const UI_METERING_METHODS: [MeteringMethod; 3] = [

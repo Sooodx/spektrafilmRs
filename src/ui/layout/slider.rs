@@ -1,4 +1,7 @@
-use super::{ACCENT, ButtonStyle, Darkroom, HOVER, LINE, MUTED, SECONDARY, button};
+use super::{
+    ACCENT, CONTROL, Darkroom, HOVER, LINE, MUTED, PANEL, SECONDARY, SELECTED, SUBTLE_LINE, TEXT,
+    stepper_button,
+};
 use crate::{edit::EditInput, engine::Settings, photo::RawWhiteBalance};
 use gpui::{
     Bounds, Context, Div, FocusHandle, HitboxBehavior, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -374,16 +377,17 @@ impl Darkroom {
         let value = adjustment.current(self);
         let (min, max) = adjustment.range();
         let value_text = adjustment.format(value);
+        let modified = (value - adjustment.reference()).abs() > 1e-9;
         let [minus, plus] = [
-            ("adjustment-minus", "−", -1., value > min),
-            ("adjustment-plus", "+", 1., value < max),
+            ("adjustment-minus", false, -1., value > min),
+            ("adjustment-plus", true, 1., value < max),
         ]
-        .map(|(id_prefix, symbol, sign, can_step)| {
+        .map(|(id_prefix, is_plus, sign, can_step)| {
             let focus = focus.clone();
-            button(
+            stepper_button(
                 (id_prefix, adjustment as usize),
-                symbol,
-                ButtonStyle::Normal,
+                is_plus,
+                20.,
                 enabled && can_step,
                 cx.listener(move |this, _, window, cx| {
                     let value = adjustment.current(this);
@@ -396,10 +400,6 @@ impl Darkroom {
                     );
                 }),
             )
-            .w(px(30.))
-            .h(px(22.))
-            .px_0()
-            .text_base()
         });
 
         let track = canvas::<Option<gpui::Hitbox>>(
@@ -499,6 +499,8 @@ impl Darkroom {
             })
             .flex()
             .flex_col()
+            .mt(px(3.))
+            .gap(px(2.))
             .child(
                 div()
                     .flex()
@@ -507,20 +509,32 @@ impl Darkroom {
                     .line_height(px(16.))
                     .child(
                         div()
-                            .text_color(rgb(if enabled { SECONDARY } else { MUTED }))
+                            .text_xs()
+                            .text_color(rgb(if enabled {
+                                if modified { TEXT } else { SECONDARY }
+                            } else {
+                                MUTED
+                            }))
                             .child(label),
                     )
                     .child(
                         div()
                             .id(("adjustment-value", adjustment as usize))
                             .text_xs()
-                            .px_1()
-                            .rounded_sm()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded_full()
+                            .when(enabled && modified, |value| {
+                                value.bg(rgb(SELECTED)).text_color(rgb(ACCENT))
+                            })
+                            .when(enabled && !modified, |value| {
+                                value.text_color(rgb(SECONDARY))
+                            })
                             .when(enabled, |value| {
                                 let focus = focus.clone();
                                 value
                                     .cursor_pointer()
-                                    .hover(|style| style.bg(rgb(HOVER)))
+                                    .hover(|style| style.bg(rgb(HOVER)).text_color(rgb(TEXT)))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(
@@ -547,7 +561,7 @@ impl Darkroom {
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap(px(4.))
                     .child(minus)
                     .child(
                         div()
@@ -555,7 +569,7 @@ impl Darkroom {
                             .flex_1()
                             .min_w_0()
                             .h(px(22.))
-                            .rounded_md()
+                            .rounded_full()
                             .border_1()
                             .border_color(transparent_black())
                             .when(enabled, |track| {
@@ -563,7 +577,7 @@ impl Darkroom {
                                 track
                                     .track_focus(&focus)
                                     .cursor_pointer()
-                                    .hover(|style| style.bg(rgb(HOVER)))
+                                    .hover(|style| style.bg(rgb(CONTROL)))
                                     .focus(|style| style.border_color(rgb(ACCENT)))
                                     .on_key_down(cx.listener(
                                         move |this, event: &KeyDownEvent, window, cx| {
@@ -691,24 +705,39 @@ impl Track {
         let center = self.x_for(adjustment.reference(), adjustment);
         let thumb = self.x_for(value, adjustment);
         let mut bar = fill(
-            Bounds::new(point(self.left, y - px(2.)), size(self.width, px(4.))),
-            rgb(LINE),
+            Bounds::new(point(self.left, y - px(1.5)), size(self.width, px(3.))),
+            rgb(if enabled { LINE } else { SUBTLE_LINE }),
         );
-        bar.corner_radii = px(2.).into();
+        bar.corner_radii = px(1.5).into();
         window.paint_quad(bar);
-        window.paint_quad(fill(
-            Bounds::new(point(center - px(0.5), y - px(4.)), size(px(1.), px(8.))),
+
+        let mut tick = fill(
+            Bounds::new(point(center - px(0.5), y - px(3.5)), size(px(1.), px(7.))),
             rgb(MUTED),
-        ));
+        );
+        tick.corner_radii = px(0.5).into();
+        window.paint_quad(tick);
+
         if thumb != center {
-            window.paint_quad(fill(
+            let mut active = fill(
                 Bounds::new(
-                    point(thumb.min(center), y - px(2.)),
-                    size((thumb - center).abs(), px(4.)),
+                    point(thumb.min(center), y - px(1.5)),
+                    size((thumb - center).abs(), px(3.)),
                 ),
                 rgb(if enabled { ACCENT } else { LINE }),
-            ));
+            );
+            active.corner_radii = px(1.5).into();
+            window.paint_quad(active);
         }
+
+        // Crisp dark collar + bright circular thumb for optical separation from the track.
+        let mut collar = fill(
+            Bounds::new(point(thumb - px(6.5), y - px(6.5)), size(px(13.), px(13.))),
+            rgb(PANEL),
+        );
+        collar.corner_radii = px(6.5).into();
+        window.paint_quad(collar);
+
         let mut knob = fill(
             Bounds::new(point(thumb - px(5.), y - px(5.)), size(px(10.), px(10.))),
             rgb(if enabled { ACCENT } else { MUTED }),
