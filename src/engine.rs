@@ -11,6 +11,7 @@ mod spatial;
 #[cfg(test)]
 mod tests;
 
+use crate::photo::MeteringMethod;
 use rayon::prelude::*;
 use std::array;
 use std::borrow::Cow;
@@ -679,11 +680,36 @@ impl ScannerSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoExposureSettings {
+    pub enabled: bool,
+    pub method: MeteringMethod,
+}
+
+impl Default for AutoExposureSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            method: MeteringMethod::CenterWeighted,
+        }
+    }
+}
+
+impl AutoExposureSettings {
+    pub const fn off() -> Self {
+        Self {
+            enabled: false,
+            method: MeteringMethod::CenterWeighted,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     pub film: usize,
     pub paper: usize,
     pub output_path: OutputPath,
+    pub auto_exposure: AutoExposureSettings,
     pub camera_ev: f64,
     pub print_ev: f64,
     /// Apply camera exposure to the reference gray used for print normalization.
@@ -704,6 +730,7 @@ impl Default for Settings {
             film: 0,
             paper: 0,
             output_path: OutputPath::Print,
+            auto_exposure: AutoExposureSettings::default(),
             camera_ev: 0.0,
             print_ev: 0.0,
             print_exposure_compensation: true,
@@ -864,6 +891,7 @@ struct SpectralBand {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NegativeKey {
     film: usize,
+    auto_exposure_scale_bits: u64,
     camera_scale_bits: u64,
     filming_bw_scale_bits: u64,
     spatial: Option<SpatialNegativeKey>,
@@ -908,6 +936,7 @@ impl Default for SpatialOrigin {
 pub struct Engine {
     film_index: usize,
     film: &'static FilmCalibration,
+    auto_exposure_scale: f64,
     camera_scale: f64,
     filming_bw_scale: f64,
     scanner: ScannerSettings,
@@ -945,19 +974,38 @@ struct Printer {
 }
 
 impl Engine {
-    /// Create an engine with the default effect seed.
+    /// Create an engine with the default effect seed and no auto-exposure pre-gain.
     #[allow(dead_code)]
     pub fn new(settings: Settings) -> Result<Self, String> {
-        Self::new_with_seed(settings, 0)
+        Self::new_with_exposure(settings, 0, 0.0)
     }
 
+    #[allow(dead_code)]
     pub fn new_with_seed(settings: Settings, effect_seed: u64) -> Result<Self, String> {
+        Self::new_with_exposure(settings, effect_seed, 0.0)
+    }
+
+    /// Create an engine with an optional pre-filming auto-exposure shift in EV.
+    ///
+    /// Matches upstream `FilmingStage.auto_exposure`: the measured EV scales the
+    /// linear scene input before film spectral sampling and is NOT cancelled by
+    /// enlarger `print_exposure_compensation` (which only compensates manual
+    /// `settings.camera_ev`).
+    pub fn new_with_exposure(
+        settings: Settings,
+        effect_seed: u64,
+        auto_exposure_ev: f64,
+    ) -> Result<Self, String> {
         settings.spatial.validate()?;
         let film = FILM_CALIBRATIONS
             .get(settings.film)
             .ok_or_else(|| format!("Unknown film index {}", settings.film))?;
         let bw_applicable = settings.output_path == OutputPath::Print || film.positive;
         settings.scanner.validate(bw_applicable)?;
+        let auto_exposure_scale = auto_exposure_ev.exp2();
+        if !auto_exposure_scale.is_finite() || auto_exposure_scale <= 0.0 {
+            return Err("Auto exposure is outside the supported range".into());
+        }
         let camera_scale = settings.camera_ev.exp2();
         if !camera_scale.is_finite() || camera_scale <= 0.0 {
             return Err("Camera exposure is outside the supported range".into());
@@ -999,6 +1047,7 @@ impl Engine {
         Ok(Self {
             film_index: settings.film,
             film,
+            auto_exposure_scale,
             camera_scale,
             filming_bw_scale,
             scanner: settings.scanner,
@@ -1167,6 +1216,7 @@ impl Engine {
         let spatial = self.spatial;
         NegativeKey {
             film: self.film_index,
+            auto_exposure_scale_bits: self.auto_exposure_scale.to_bits(),
             camera_scale_bits: self.camera_scale.to_bits(),
             filming_bw_scale_bits: self.filming_bw_scale.to_bits(),
             spatial: spatial
@@ -1255,7 +1305,9 @@ impl Engine {
             return map_pixels(pixels, cancelled, |pixel| self.develop_negative(pixel));
         }
         map_pixels(pixels, cancelled, |pixel| {
-            self.film.raw(pixel).map(|raw| raw * self.camera_scale)
+            self.film
+                .raw(self.apply_auto_exposure(pixel))
+                .map(|raw| raw * self.camera_scale)
         })?;
         assert!(pixel_size_um.is_finite() && pixel_size_um > 0.0);
         if self.spatial.has_active_camera_diffusion() {
@@ -1377,7 +1429,9 @@ impl Engine {
 
         // Stage 1: linear film raw + camera diffusion + scatter & halation.
         map_pixels(&mut pixels, cancelled, |pixel| {
-            self.film.raw(pixel).map(|raw| raw * self.camera_scale)
+            self.film
+                .raw(self.apply_auto_exposure(pixel))
+                .map(|raw| raw * self.camera_scale)
         })?;
         if self.spatial.has_active_camera_diffusion() {
             diffusion::apply_cancellable(
@@ -1642,10 +1696,15 @@ impl Engine {
         }
     }
 
+    #[inline]
+    fn apply_auto_exposure(&self, linear_srgb: Channels) -> Channels {
+        linear_srgb.map(|value| value * self.auto_exposure_scale)
+    }
+
     fn film_log_exposure(&self, linear_srgb: Channels) -> Channels {
         self.film_raw_to_log(
             self.film
-                .raw(linear_srgb)
+                .raw(self.apply_auto_exposure(linear_srgb))
                 .map(|raw| raw * self.camera_scale),
         )
     }

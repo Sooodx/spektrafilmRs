@@ -14,7 +14,7 @@ use crate::{
     },
     photo::{
         CropRect, DisplayProfile, ExportFormat, ExportProgress, InputColor, InputEncoding,
-        MeteringMethod, Photo, RawWhiteBalance, Rotation, clamp_camera_ev_for_auto_exposure,
+        MeteringMethod, Photo, RawWhiteBalance, Rotation,
     },
 };
 use canvas::CanvasState;
@@ -68,11 +68,11 @@ pub(crate) struct Darkroom {
     print_rgb_gamma_expanded: bool,
     spatial_expanded: bool,
     scanner_expanded: bool,
-    metering_method: MeteringMethod,
     metering_picker_open: bool,
     metered_ev: Option<f64>,
     export_format: ExportFormat,
     export_color_space: OutputColorSpace,
+    export_dialog_open: bool,
     display_profile: Option<Arc<DisplayProfile>>,
     display_profile_loading: bool,
     display_profile_error: Option<String>,
@@ -176,11 +176,11 @@ impl Darkroom {
             print_rgb_gamma_expanded: false,
             spatial_expanded: false,
             scanner_expanded: false,
-            metering_method: MeteringMethod::CenterWeighted,
             metering_picker_open: false,
             metered_ev: None,
             export_format: ExportFormat::Tiff16,
             export_color_space: OutputColorSpace::Srgb,
+            export_dialog_open: false,
             display_profile: None,
             display_profile_loading: false,
             display_profile_error: None,
@@ -207,12 +207,16 @@ impl Darkroom {
         this
     }
 
+    fn has_open_dialog(&self) -> bool {
+        self.dialog_open || self.export_dialog_open
+    }
+
     fn choose_photo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.choose_input_file(OpenSelection::File, window, cx);
     }
 
     fn can_relocate(&self) -> bool {
-        !self.dialog_open && self.loads.pending().is_none() && self.missing_edit.is_some()
+        !self.has_open_dialog() && self.loads.pending().is_none() && self.missing_edit.is_some()
     }
 
     fn choose_relocation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -239,7 +243,7 @@ impl Darkroom {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.dialog_open {
+        if self.has_open_dialog() {
             return;
         }
         self.commit_edit_gesture(cx);
@@ -328,7 +332,7 @@ impl Darkroom {
                 self.apply_preset_path(path, window, cx);
             } else {
                 self.load_error = Some(
-                    if self.dialog_open {
+                    if self.has_open_dialog() {
                         "请先关闭当前对话框后再应用预设"
                     } else if self.crop_editor.is_some() {
                         "请先完成裁切，再应用预设"
@@ -438,7 +442,7 @@ impl Darkroom {
     }
 
     fn can_navigate_history(&self) -> bool {
-        self.photo.is_some() && !self.dialog_open && self.loads.accepts_photo_edit()
+        self.photo.is_some() && !self.has_open_dialog() && self.loads.accepts_photo_edit()
     }
 
     fn can_undo(&self) -> bool {
@@ -578,16 +582,36 @@ impl Darkroom {
         self.metered_ev = self.photo.as_ref().and_then(|loaded| {
             loaded
                 .photo
-                .measure_auto_exposure(self.rotation, self.crop, self.metering_method)
+                .measure_auto_exposure(self.rotation, self.crop, self.settings.auto_exposure.method)
                 .ok()
         });
     }
 
-    fn select_metering_method(&mut self, method: MeteringMethod, cx: &mut Context<Self>) {
-        if self.metering_method != method {
-            self.metering_method = method;
-            self.refresh_metered_ev();
-            cx.notify();
+    pub(super) fn effective_auto_exposure_ev(&self) -> f64 {
+        if self.settings.auto_exposure.enabled {
+            self.metered_ev.unwrap_or(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    fn select_metering_method(
+        &mut self,
+        method: MeteringMethod,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.auto_exposure.method != method {
+            self.commit_edit_gesture(cx);
+            let mut settings = self.settings;
+            settings.auto_exposure.method = method;
+            self.set_settings(settings, window);
+            self.record_history();
+            if self.settings.auto_exposure.enabled {
+                self.request_preview(window, cx);
+            } else {
+                cx.notify();
+            }
         }
     }
 
@@ -596,37 +620,27 @@ impl Darkroom {
         cx.notify();
     }
 
-    fn can_apply_auto_exposure(&self) -> bool {
-        self.photo.is_some()
-            && !self.dialog_open
-            && self.loads.accepts_photo_edit()
-            && self.crop_editor.is_none()
+    fn can_toggle_auto_exposure(&self) -> bool {
+        !self.has_open_dialog() && self.crop_editor.is_none()
     }
 
-    fn apply_auto_exposure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_apply_auto_exposure() {
+    fn toggle_auto_exposure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_toggle_auto_exposure() {
             return;
         }
         self.commit_edit_gesture(cx);
-        let had_metered = self.metered_ev.is_some();
-        if !had_metered {
+        let mut settings = self.settings;
+        settings.auto_exposure.enabled = !settings.auto_exposure.enabled;
+        self.set_settings(settings, window);
+        if settings.auto_exposure.enabled && self.metered_ev.is_none() {
             self.refresh_metered_ev();
         }
-        let Some(ev) = self.metered_ev else {
-            return;
-        };
-        let next_ev = clamp_camera_ev_for_auto_exposure(ev);
-        if self.settings.camera_ev != next_ev {
-            self.settings.camera_ev = next_ev;
-            self.record_history();
-            self.request_preview(window, cx);
-        } else if !had_metered {
-            cx.notify();
-        }
+        self.record_history();
+        self.request_preview(window, cx);
     }
 
     fn can_edit_crop(&self) -> bool {
-        self.photo.is_some() && !self.dialog_open && self.loads.accepts_photo_edit()
+        self.photo.is_some() && !self.has_open_dialog() && self.loads.accepts_photo_edit()
     }
 
     fn enter_crop_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1086,7 +1100,12 @@ impl Darkroom {
             self.paper_category = next_paper_category;
             self.paper_list_scroll.set_offset(Point::default());
         }
+        let metering_method_changed =
+            self.settings.auto_exposure.method != settings.auto_exposure.method;
         self.settings = settings;
+        if metering_method_changed {
+            self.refresh_metered_ev();
+        }
     }
 
     fn reset_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1350,12 +1369,19 @@ impl Darkroom {
         let photo = loaded.photo.clone();
         let settings = self.settings;
         let effect_seed = self.effect_seed;
+        let auto_exposure_ev = self.effective_auto_exposure_ev();
         let display_profile = self.display_profile.clone();
-        let cached = self.canvas.cached_engine(settings, effect_seed);
+        let cached = self
+            .canvas
+            .cached_engine(settings, effect_seed, auto_exposure_ev);
         let job = cx.background_executor().spawn(async move {
             let engine = match cached {
                 Some(engine) => engine,
-                None => Arc::new(Engine::new_with_seed(settings, effect_seed)?),
+                None => Arc::new(Engine::new_with_exposure(
+                    settings,
+                    effect_seed,
+                    auto_exposure_ev,
+                )?),
             };
             let image = photo
                 .preview_cancellable(PREVIEW_MAX_SIDE, rotation, crop, Some(&engine), &cancelled)
@@ -1372,7 +1398,12 @@ impl Darkroom {
                     if revision == this.preview_revision {
                         match result {
                             Ok((engine, image)) => {
-                                this.canvas.cache_engine(settings, effect_seed, engine);
+                                this.canvas.cache_engine(
+                                    settings,
+                                    effect_seed,
+                                    auto_exposure_ev,
+                                    engine,
+                                );
                                 if let Some(image) = image
                                     && let Some(old) = this.processed.replace(image)
                                 {
@@ -1410,7 +1441,7 @@ impl Darkroom {
 
     fn can_export(&self) -> bool {
         self.crop_editor.is_none()
-            && !self.dialog_open
+            && !self.has_open_dialog()
             && self.loads.pending().is_none()
             && self.photo.is_some()
             && !matches!(self.export, ExportState::Running { .. })
@@ -1418,7 +1449,7 @@ impl Darkroom {
 
     fn can_save_edit(&self) -> bool {
         self.crop_editor.is_none()
-            && !self.dialog_open
+            && !self.has_open_dialog()
             && !self.load_running
             && self.loads.pending().is_none()
             && self.photo.is_some()
@@ -1493,7 +1524,7 @@ impl Darkroom {
     }
 
     fn can_save_preset(&self) -> bool {
-        !self.dialog_open
+        !self.has_open_dialog()
             && !self.load_running
             && self.loads.pending().is_none()
             && self.photo.is_some()
@@ -1502,7 +1533,7 @@ impl Darkroom {
 
     fn can_apply_preset(&self) -> bool {
         self.crop_editor.is_none()
-            && !self.dialog_open
+            && !self.has_open_dialog()
             && self.photo.is_some()
             && self.loads.accepts_photo_edit()
             && !matches!(self.preset, PresetState::Saving | PresetState::Loading)
@@ -1685,8 +1716,30 @@ impl Darkroom {
         .detach();
     }
 
-    fn choose_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_export_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_export() {
+            return;
+        }
         self.commit_edit_gesture(cx);
+        self.set_compare_held(false, cx);
+        self.canvas.stop_drag();
+        self.export_dialog_open = true;
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
+    fn close_export_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.export_dialog_open {
+            self.export_dialog_open = false;
+            cx.notify();
+        }
+    }
+
+    fn choose_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.export_dialog_open {
+            return;
+        }
+        self.close_export_dialog(cx);
         let Some(loaded) = self.photo.as_ref().filter(|_| self.can_export()) else {
             return;
         };
@@ -1695,6 +1748,7 @@ impl Darkroom {
         let photo = loaded.photo.clone();
         let settings = self.settings;
         let effect_seed = self.effect_seed;
+        let auto_exposure_ev = self.effective_auto_exposure_ev();
         let format = self.export_format;
         let color_space = self.export_color_space;
         let rotation = self.rotation;
@@ -1768,6 +1822,7 @@ impl Darkroom {
                         &photo,
                         settings,
                         effect_seed,
+                        auto_exposure_ev,
                         &source,
                         path,
                         format,
@@ -1798,7 +1853,7 @@ impl Darkroom {
     }
 
     fn choose_display_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog_open || self.display_profile_loading {
+        if self.has_open_dialog() || self.display_profile_loading {
             return;
         }
         self.commit_edit_gesture(cx);
@@ -1879,7 +1934,7 @@ impl Darkroom {
     }
 
     fn reset_display_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog_open {
+        if self.has_open_dialog() {
             return;
         }
         let had_profile = self.display_profile.take().is_some();
@@ -1940,6 +1995,7 @@ fn export_photo(
     photo: &Photo,
     settings: Settings,
     effect_seed: u64,
+    auto_exposure_ev: f64,
     source: &Path,
     mut path: PathBuf,
     format: ExportFormat,
@@ -1965,7 +2021,7 @@ fn export_photo(
         return Err("请选择与原图不同的文件名".into());
     }
 
-    let engine = Engine::new_with_seed(settings, effect_seed)?;
+    let engine = Engine::new_with_exposure(settings, effect_seed, auto_exposure_ev)?;
     // The save dialog could only confirm overwrite for the exact path it returned.
     photo.export(
         &path,
@@ -2002,6 +2058,7 @@ fn save_preset(preset: &EditPreset, source: &Path, mut path: PathBuf) -> Result<
 
 fn reset_settings_for_path(mut settings: Settings) -> Settings {
     let defaults = Settings::default();
+    settings.auto_exposure = defaults.auto_exposure;
     settings.camera_ev = defaults.camera_ev;
     if settings.output_path == OutputPath::Print {
         settings.print_ev = defaults.print_ev;
@@ -2176,6 +2233,10 @@ mod tests {
             film: 2,
             paper: 3,
             output_path: OutputPath::Print,
+            auto_exposure: crate::engine::AutoExposureSettings {
+                enabled: false,
+                method: MeteringMethod::HighlightWeighted,
+            },
             camera_ev: 1.5,
             print_ev: -0.75,
             print_exposure_compensation: false,
@@ -2191,6 +2252,10 @@ mod tests {
         assert_eq!(print_reset.film, 2);
         assert_eq!(print_reset.paper, 3);
         assert_eq!(print_reset.output_path, OutputPath::Print);
+        assert_eq!(
+            print_reset.auto_exposure,
+            crate::engine::AutoExposureSettings::default()
+        );
         assert_eq!(print_reset.camera_ev, 0.0);
         assert_eq!(print_reset.print_ev, 0.0);
         assert!(print_reset.print_exposure_compensation);

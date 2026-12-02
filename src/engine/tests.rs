@@ -1315,3 +1315,100 @@ fn diffusion_filters_match_python_camera_and_enlarger_stages() {
     assert_eq!((cases, samples), (6, 252));
     println!("Diffusion filters Python max error ({samples} components): {max_error:.16e}");
 }
+
+#[test]
+fn auto_exposure_scales_scene_input_without_print_compensation_cancellation() {
+    assert!(Settings::default().auto_exposure.enabled);
+    assert!(Settings::default().print_exposure_compensation);
+
+    // Upstream FilmingStage.auto_exposure multiplies the linear scene by 2**autoexposure_ev
+    // before film sampling, while print_exposure_compensation only compensates camera_ev.
+    // Therefore a scene 2.5 EV darker with auto_exposure_ev=+2.5 must match an unshifted
+    // scene across both print_exposure_compensation states and non-zero camera_ev.
+    let shift_ev: f64 = 2.5;
+    let dark_factor = (-shift_ev).exp2();
+    let scene = [0.22, 0.17, 0.13];
+    let dark_scene = scene.map(|c| c * dark_factor);
+
+    for comp in [true, false] {
+        for camera_ev in [-1.0, 0.0, 1.25] {
+            for output_path in [OutputPath::Print, OutputPath::DirectScan] {
+                let settings = Settings {
+                    output_path,
+                    camera_ev,
+                    print_exposure_compensation: comp,
+                    ..Settings::default()
+                };
+                let reference = Engine::new_with_exposure(settings, 0, 0.0).unwrap();
+                let lifted = Engine::new_with_exposure(settings, 0, shift_ev).unwrap();
+                let unlifted = reference.pixel(dark_scene);
+                let expected = reference.pixel(scene);
+                let actual = lifted.pixel(dark_scene);
+
+                for c in 0..3 {
+                    assert!(
+                        (actual[c] - expected[c]).abs() < 1e-12,
+                        "comp={comp} camera_ev={camera_ev} path={output_path:?} ch{c}: got {} expected {}",
+                        actual[c],
+                        expected[c]
+                    );
+                }
+                // Confirm auto-exposure actually brightened the dark print instead of being cancelled.
+                if output_path == OutputPath::Print {
+                    let lifted_luma = actual.iter().sum::<f64>() / 3.0;
+                    let unlifted_luma = unlifted.iter().sum::<f64>() / 3.0;
+                    assert!(
+                        lifted_luma > unlifted_luma + 0.15,
+                        "comp={comp} camera_ev={camera_ev}: lifted={lifted_luma:.4} unlifted={unlifted_luma:.4}"
+                    );
+                }
+                assert!(reference.negative_key() != lifted.negative_key());
+            }
+        }
+    }
+
+    // Spatial development paths (full buffer and tiled) must match point-wise auto-exposure.
+    let spatial_settings = Settings {
+        camera_ev: 0.5,
+        print_exposure_compensation: true,
+        spatial: SpatialSettings {
+            halation_enabled: true,
+            ..SpatialSettings::default()
+        },
+        ..Settings::default()
+    };
+    let ref_spatial = Engine::new_with_exposure(spatial_settings, 7, 0.0).unwrap();
+    let lifted_spatial = Engine::new_with_exposure(spatial_settings, 7, shift_ev).unwrap();
+    let bright_buf = vec![scene; 16];
+    let dark_buf = vec![dark_scene; 16];
+    let expected_neg = ref_spatial.develop_negative_buffer(&bright_buf, 4, 4, 20.0);
+    let actual_neg = lifted_spatial.develop_negative_buffer(&dark_buf, 4, 4, 20.0);
+    for (a, e) in actual_neg.iter().zip(&expected_neg) {
+        for c in 0..3 {
+            assert!((a[c] - e[c]).abs() < 1e-12);
+        }
+    }
+    let tile_neg = lifted_spatial
+        .develop_negative_tile_cancellable(
+            dark_buf,
+            [0, 0, 4, 4],
+            [0, 0, 4, 4],
+            [4, 4],
+            20.0,
+            SpatialOrigin::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+    for (a, e) in tile_neg.iter().zip(&expected_neg) {
+        for c in 0..3 {
+            assert!((a[c] - e[c]).abs() < 1e-12);
+        }
+    }
+
+    for invalid_ev in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 2000.0, -2000.0] {
+        assert!(
+            Engine::new_with_exposure(Settings::default(), 0, invalid_ev).is_err(),
+            "expected error for auto_exposure_ev={invalid_ev}"
+        );
+    }
+}

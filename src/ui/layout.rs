@@ -23,15 +23,12 @@ use crate::{
         DiffusionFilterFamily, DiffusionFilterSettings, FILM_INFOS, FilmInfo, FilmKind,
         OutputColorSpace, OutputPath, PAPER_INFOS,
     },
-    photo::{
-        CropRect, DisplayProfile, InputEncoding, MeteringMethod, RawWhiteBalance, Rotation,
-        clamp_camera_ev_for_auto_exposure,
-    },
+    photo::{CropRect, DisplayProfile, InputEncoding, MeteringMethod, RawWhiteBalance, Rotation},
 };
 use gpui::{
     ClickEvent, Context, Div, ElementId, ExternalPaths, FontWeight, IntoElement, KeyDownEvent,
     KeyUpEvent, MouseButton, MouseDownEvent, Render, ScrollHandle, Stateful, Window, div,
-    prelude::*, px, rgb,
+    prelude::*, px, rgb, rgba,
 };
 use materials::{film_indices, paper_indices};
 use print_advanced::{print_advanced_status_summary, print_rgb_gamma_status};
@@ -68,6 +65,7 @@ impl Render for Darkroom {
         div()
             .id("darkroom")
             .track_focus(&self.focus)
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -77,6 +75,10 @@ impl Render for Darkroom {
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(Self::key_up))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                if this.export_dialog_open {
+                    cx.stop_propagation();
+                    return;
+                }
                 if let [path] = paths.paths() {
                     this.load(path.clone(), window, cx);
                 } else if !paths.paths().is_empty() {
@@ -94,6 +96,9 @@ impl Render for Darkroom {
                     .child(self.inspector(window, cx)),
             )
             .child(self.status_bar(cx))
+            .when(self.export_dialog_open, |root| {
+                root.children(self.export_dialog(cx))
+            })
     }
 }
 
@@ -101,6 +106,17 @@ impl Darkroom {
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let modifiers = &event.keystroke.modifiers;
+        if self.export_dialog_open {
+            match key {
+                "escape" => self.close_export_dialog(cx),
+                "enter" if !event.is_held && !modifiers.modified() => {
+                    self.choose_export(window, cx);
+                }
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.crop_editor.is_some() && !modifiers.modified() {
             match key {
                 "enter" => {
@@ -155,7 +171,7 @@ impl Darkroom {
                     self.redo(window, cx);
                 }
                 ("o", false) if !event.is_held => self.choose_photo(window, cx),
-                ("s", false) if !event.is_held => self.choose_export(window, cx),
+                ("s", false) if !event.is_held => self.open_export_dialog(window, cx),
                 ("0", false) if !event.is_held && can_zoom => self.fit_canvas(window, cx),
                 ("1", false) if !event.is_held && can_zoom => self.native_canvas(window, cx),
                 ("=" | "+", _) if can_zoom => self.zoom_canvas(1.25, None, window, cx),
@@ -167,6 +183,10 @@ impl Darkroom {
     }
 
     fn key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.export_dialog_open {
+            cx.stop_propagation();
+            return;
+        }
         if event.keystroke.key == "space" {
             self.set_compare_held(false, cx);
         }
@@ -199,7 +219,7 @@ impl Darkroom {
                         "open-photo",
                         "打开…",
                         ButtonStyle::Normal,
-                        !self.dialog_open,
+                        !self.has_open_dialog(),
                         cx.listener(|this, _, window, cx| this.choose_photo(window, cx)),
                     ))
                     .child(div().w(px(1.)).h_5().bg(rgb(LINE)))
@@ -244,7 +264,7 @@ impl Darkroom {
                         },
                         ButtonStyle::Primary,
                         self.can_export(),
-                        cx.listener(|this, _, window, cx| this.choose_export(window, cx)),
+                        cx.listener(|this, _, window, cx| this.open_export_dialog(window, cx)),
                     )),
             )
     }
@@ -791,7 +811,7 @@ impl Darkroom {
                                     "crop-cancel",
                                     "取消",
                                     ButtonStyle::Normal,
-                                    !self.dialog_open,
+                                    !self.has_open_dialog(),
                                     cx.listener(|this, _, window, cx| {
                                         this.cancel_crop_mode(window, cx)
                                     }),
@@ -1006,8 +1026,6 @@ impl Darkroom {
             .child(spatial)
             .child(rule())
             .child(scanner)
-            .child(rule())
-            .child(self.export_controls(cx))
             .child(rule())
             .child(self.display_profile_controls(cx))
     }
@@ -1940,8 +1958,9 @@ impl Darkroom {
     }
 
     fn light_meter_controls(&self, cx: &Context<Self>) -> Div {
+        let auto_exposure = self.settings.auto_exposure;
         let metered_ev = self.metered_ev.filter(|_| self.photo.is_some());
-        let readout_color = if is_metered_ev_muted(metered_ev, self.settings.camera_ev) {
+        let readout_color = if is_metered_ev_muted(metered_ev, auto_exposure.enabled) {
             MUTED
         } else {
             SECONDARY
@@ -1957,7 +1976,7 @@ impl Darkroom {
                     "metering-method-toggle",
                     format!(
                         "测光 · {} {}",
-                        self.metering_method.label(),
+                        auto_exposure.method.label(),
                         if self.metering_picker_open {
                             "▾"
                         } else {
@@ -1986,11 +2005,17 @@ impl Darkroom {
                     )
                     .child(
                         button(
-                            "apply-auto-exposure",
+                            "toggle-auto-exposure",
                             "自动曝光",
-                            ButtonStyle::Normal,
-                            self.can_apply_auto_exposure(),
-                            cx.listener(|this, _, window, cx| this.apply_auto_exposure(window, cx)),
+                            if auto_exposure.enabled {
+                                ButtonStyle::Selected
+                            } else {
+                                ButtonStyle::Normal
+                            },
+                            self.can_toggle_auto_exposure(),
+                            cx.listener(|this, _, window, cx| {
+                                this.toggle_auto_exposure(window, cx)
+                            }),
                         )
                         .h(px(26.))
                         .px_2(),
@@ -2004,14 +2029,14 @@ impl Darkroom {
                     button(
                         method.id(),
                         method.label(),
-                        if self.metering_method == method {
+                        if auto_exposure.method == method {
                             ButtonStyle::Selected
                         } else {
                             ButtonStyle::Normal
                         },
                         true,
-                        cx.listener(move |this, _, _, cx| {
-                            this.select_metering_method(method, cx);
+                        cx.listener(move |this, _, window, cx| {
+                            this.select_metering_method(method, window, cx);
                         }),
                     )
                     .flex_1()
@@ -2042,14 +2067,11 @@ impl Darkroom {
         div().flex().flex_col().gap_1().child(row).children(picker)
     }
 
-    fn export_controls(&self, cx: &Context<Self>) -> Div {
-        let enabled = !self.dialog_open;
-        let sub_label = |label: &'static str| {
-            div()
-                .text_xs()
-                .text_color(rgb(if enabled { SECONDARY } else { MUTED }))
-                .child(label)
-        };
+    fn export_dialog(&self, cx: &Context<Self>) -> Option<Div> {
+        let rect = self.active_rect()?;
+        let dimensions = crop_composition_summary(rect, self.rotation);
+        let sub_label =
+            |label: &'static str| div().text_xs().text_color(rgb(SECONDARY)).child(label);
         let format_rows = EXPORT_FORMAT_ROWS.into_iter().map(|row| {
             div().flex().gap_1().children(row.into_iter().map(|format| {
                 button(
@@ -2060,7 +2082,7 @@ impl Darkroom {
                     } else {
                         ButtonStyle::Normal
                     },
-                    enabled,
+                    true,
                     cx.listener(move |this, _, _, cx| {
                         if this.export_format != format {
                             this.export_format = format;
@@ -2086,7 +2108,7 @@ impl Darkroom {
                         } else {
                             ButtonStyle::Normal
                         },
-                        enabled,
+                        true,
                         cx.listener(move |this, _, _, cx| {
                             if this.export_color_space != color_space {
                                 this.export_color_space = color_space;
@@ -2100,18 +2122,86 @@ impl Darkroom {
                 }))
         });
 
-        group("全尺寸导出")
-            .child(sub_label("格式"))
-            .children(format_rows)
-            .child(sub_label("输出色域").mt_2())
-            .children(color_space_rows)
+        let card = div()
+            .id("export-dialog")
+            .occlude()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .max_w(px(420.))
+            .p_5()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(PANEL))
             .child(
-                inspector_note(export_spec_summary(
-                    self.export_format,
-                    self.export_color_space,
-                ))
-                .mt_1(),
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("导出成片"),
             )
+            .child(div().text_xs().text_color(rgb(SECONDARY)).child(dimensions))
+            .child(
+                div()
+                    .mt_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(sub_label("格式"))
+                    .children(format_rows)
+                    .child(sub_label("输出色域").mt_2())
+                    .children(color_space_rows)
+                    .child(
+                        inspector_note(export_spec_summary(
+                            self.export_format,
+                            self.export_color_space,
+                        ))
+                        .mt_1(),
+                    ),
+            )
+            .child(
+                div()
+                    .mt_2()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(button(
+                        "cancel-export-dialog",
+                        "取消",
+                        ButtonStyle::Normal,
+                        true,
+                        cx.listener(|this, _, _, cx| this.close_export_dialog(cx)),
+                    ))
+                    .child(button(
+                        "confirm-export-dialog",
+                        "选择保存位置…",
+                        ButtonStyle::Primary,
+                        true,
+                        cx.listener(|this, _, window, cx| this.choose_export(window, cx)),
+                    )),
+            );
+
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .child(
+                    div()
+                        .id("export-dialog-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(0x000000a0))
+                        .occlude()
+                        .on_click(cx.listener(|this, _, _, cx| this.close_export_dialog(cx))),
+                )
+                .child(card),
+        )
     }
 
     fn display_profile_controls(&self, cx: &Context<Self>) -> Div {
@@ -2143,7 +2233,7 @@ impl Darkroom {
                             "choose-display-icc",
                             "选择 ICC…",
                             ButtonStyle::Normal,
-                            !self.dialog_open && !self.display_profile_loading,
+                            !self.has_open_dialog() && !self.display_profile_loading,
                             cx.listener(|this, _, window, cx| {
                                 this.choose_display_profile(window, cx)
                             }),
@@ -2155,7 +2245,7 @@ impl Darkroom {
                             "reset-display-icc",
                             "恢复默认",
                             ButtonStyle::Normal,
-                            !self.dialog_open && self.display_profile.is_some(),
+                            !self.has_open_dialog() && self.display_profile.is_some(),
                             cx.listener(|this, _, window, cx| {
                                 this.reset_display_profile(window, cx)
                             }),
@@ -2477,6 +2567,8 @@ fn material_option_list(
                     .max_h(px(max_height))
                     .overflow_y_scroll()
                     .track_scroll(scroll)
+                    // Keep wheel events over the list from scrolling the inspector.
+                    .occlude()
                     .child(list),
             )
     } else {
@@ -2648,16 +2740,17 @@ fn export_spec_summary(format: ExportFormat, color_space: OutputColorSpace) -> S
 
 fn format_metered_ev(ev: Option<f64>) -> String {
     match ev {
-        Some(ev) => format!("{:+.2} EV", clamp_camera_ev_for_auto_exposure(ev)),
+        Some(ev) if ev.is_finite() => {
+            let display = if ev.abs() < 0.005 { 0.0 } else { ev };
+            format!("{display:+.2} EV")
+        }
+        Some(_) => "+0.00 EV".into(),
         None => "—".into(),
     }
 }
 
-fn is_metered_ev_muted(metered_ev: Option<f64>, camera_ev: f64) -> bool {
-    match metered_ev {
-        None => true,
-        Some(ev) => (clamp_camera_ev_for_auto_exposure(ev) - camera_ev).abs() < 1e-9,
-    }
+fn is_metered_ev_muted(metered_ev: Option<f64>, auto_exposure_enabled: bool) -> bool {
+    metered_ev.is_none() || !auto_exposure_enabled
 }
 
 pub(super) fn is_icc_profile_path(path: &Path) -> bool {
@@ -2737,33 +2830,28 @@ mod tests {
     }
 
     #[test]
-    fn format_metered_ev_handles_none_zero_signed_and_clamped_values() {
+    fn format_metered_ev_handles_none_zero_signed_and_non_finite_values() {
         assert_eq!(format_metered_ev(None), "—");
         assert_eq!(format_metered_ev(Some(0.0)), "+0.00 EV");
         assert_eq!(format_metered_ev(Some(-0.0)), "+0.00 EV");
-        assert_eq!(format_metered_ev(Some(-0.01)), "+0.00 EV");
-        assert_eq!(format_metered_ev(Some(0.84)), "+0.85 EV");
-        assert_eq!(format_metered_ev(Some(-1.23)), "-1.25 EV");
-        assert_eq!(format_metered_ev(Some(8.0)), "+8.00 EV");
-        assert_eq!(format_metered_ev(Some(12.5)), "+8.00 EV");
-        assert_eq!(format_metered_ev(Some(-8.0)), "-8.00 EV");
-        assert_eq!(format_metered_ev(Some(-12.5)), "-8.00 EV");
+        assert_eq!(format_metered_ev(Some(-0.004)), "+0.00 EV");
+        assert_eq!(format_metered_ev(Some(0.84)), "+0.84 EV");
+        assert_eq!(format_metered_ev(Some(-1.23)), "-1.23 EV");
+        assert_eq!(format_metered_ev(Some(12.5)), "+12.50 EV");
+        assert_eq!(format_metered_ev(Some(-12.5)), "-12.50 EV");
         assert_eq!(format_metered_ev(Some(f64::NAN)), "+0.00 EV");
         assert_eq!(format_metered_ev(Some(f64::INFINITY)), "+0.00 EV");
     }
 
     #[test]
-    fn metered_ev_readout_is_muted_when_missing_or_matching_camera_ev() {
-        assert!(is_metered_ev_muted(None, 0.0));
-        assert!(is_metered_ev_muted(None, 1.5));
-        assert!(is_metered_ev_muted(Some(0.0), 0.0));
-        assert!(is_metered_ev_muted(Some(-0.01), 0.0));
-        assert!(is_metered_ev_muted(Some(0.84), 0.85));
-        assert!(!is_metered_ev_muted(Some(0.84), 0.0));
-        assert!(is_metered_ev_muted(Some(12.0), 8.0));
-        assert!(!is_metered_ev_muted(Some(12.0), 7.75));
-        assert!(is_metered_ev_muted(Some(-12.0), -8.0));
-        assert!(!is_metered_ev_muted(Some(-1.23), -1.0));
+    fn metered_ev_readout_is_muted_when_missing_or_auto_exposure_is_off() {
+        assert!(is_metered_ev_muted(None, false));
+        assert!(is_metered_ev_muted(None, true));
+        assert!(is_metered_ev_muted(Some(0.0), false));
+        assert!(is_metered_ev_muted(Some(2.35), false));
+        assert!(!is_metered_ev_muted(Some(0.0), true));
+        assert!(!is_metered_ev_muted(Some(2.35), true));
+        assert!(!is_metered_ev_muted(Some(-1.23), true));
     }
 
     #[test]

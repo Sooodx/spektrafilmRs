@@ -85,7 +85,12 @@ pub fn measure_auto_exposure_ev(
         return 0.0;
     }
     let ev = -exposure.log2();
-    if ev.is_finite() { ev + 0.0 } else { 0.0 }
+    let scale = ev.exp2();
+    if ev.is_finite() && scale.is_finite() && scale > 0.0 {
+        ev + 0.0
+    } else {
+        0.0
+    }
 }
 
 fn mean(values: &[f64]) -> f64 {

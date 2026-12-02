@@ -3,10 +3,10 @@ use crate::{
         EditInput, EditParameters, EditPreset, EditRecord, edit_record_stem, is_edit_record_path,
         is_preset_path, open_record_source,
     },
-    engine::{Engine, OutputColorSpace, Settings},
+    engine::{AutoExposureSettings, Engine, OutputColorSpace, Settings},
     photo::{
         ExportFormat, ExportProgress, InputEncoding, MeteringMethod, Photo, RawWhiteBalance,
-        Rotation, clamp_camera_ev_for_auto_exposure, is_raw_path,
+        Rotation, is_raw_path,
     },
 };
 use std::{
@@ -32,8 +32,8 @@ const BATCH_HELP: &str = "用法：spektrafilm-desktop batch [选项] <输入>..
   -c, --color-space <色域>    srgb（默认）、display-p3、adobe-rgb、rec2020、prophoto-rgb
       --input-encoding <编码>  srgb（默认）、linear-srgb、linear-prophoto
       --raw-wb <白平衡>       camera、daylight、tungsten 或 KELVIN[:TINT]
-      --auto-exposure <测光>  center-weighted、average、median、partial、matrix、
-                              multi-zone、highlight-weighted
+      --auto-exposure <测光>  center-weighted（默认）、average、median、partial、matrix、
+                              multi-zone、highlight-weighted 或 off
       --seed <种子>           十进制或 0x 十六进制（默认 0）
       --suffix <后缀>         指定 -o 时默认为空，否则为 -暗房
   -r, --recursive             递归扫描目录
@@ -66,7 +66,7 @@ pub(crate) struct BatchOptions {
     color_space: OutputColorSpace,
     input_encoding: Option<InputEncoding>,
     raw_wb: Option<RawWhiteBalance>,
-    auto_exposure: Option<MeteringMethod>,
+    auto_exposure: Option<AutoExposureSettings>,
     seed: Option<u64>,
     suffix: Option<OsString>,
     recursive: bool,
@@ -171,12 +171,20 @@ fn parse_batch(mut args: impl Iterator<Item = OsString>) -> Result<Command, Stri
             Some("--raw-wb") => options.raw_wb = Some(parse_value(value()?, flag, parse_raw_wb)?),
             Some("--auto-exposure") => {
                 options.auto_exposure = Some(parse_value(value()?, flag, |value| {
-                    if value == "multizone" {
-                        return Some(MeteringMethod::MultiZone);
+                    if value == "off" {
+                        return Some(AutoExposureSettings::off());
                     }
-                    MeteringMethod::ALL
-                        .into_iter()
-                        .find(|method| method.id() == value)
+                    let method = if value == "multizone" {
+                        Some(MeteringMethod::MultiZone)
+                    } else {
+                        MeteringMethod::ALL
+                            .into_iter()
+                            .find(|method| method.id() == value)
+                    }?;
+                    Some(AutoExposureSettings {
+                        enabled: true,
+                        method,
+                    })
                 })?);
             }
             Some("--seed") => {
@@ -645,7 +653,7 @@ impl BatchOptions {
         preset: Option<EditPreset>,
         protected: &ProtectedSources,
         claimed: &mut OutputClaims,
-        cached_engine: &mut Option<(Settings, Engine)>,
+        cached_engine: &mut Option<(Settings, u64, Engine)>,
     ) -> Result<PathBuf, String> {
         let recipe = item.recipe.as_ref().map_err(Clone::clone)?;
         let output = self.output_path(item)?;
@@ -668,20 +676,39 @@ impl BatchOptions {
                     )
                 })?,
         };
-        if let Some(method) = self.auto_exposure {
-            let ev = photo.measure_auto_exposure(parameters.rotation, parameters.crop, method)?;
-            parameters.settings.camera_ev = clamp_camera_ev_for_auto_exposure(ev);
+        if let Some(auto_exposure) = self.auto_exposure {
+            parameters.settings.auto_exposure = auto_exposure;
         }
+        let auto_exposure_ev = if parameters.settings.auto_exposure.enabled {
+            photo.measure_auto_exposure(
+                parameters.rotation,
+                parameters.crop,
+                parameters.settings.auto_exposure.method,
+            )?
+        } else {
+            0.0
+        };
+        let auto_ev_bits = (auto_exposure_ev + 0.0).to_bits();
 
-        if cached_engine.as_ref().is_none_or(|(settings, engine)| {
-            *settings != parameters.settings || engine.effect_seed() != parameters.effect_seed
-        }) {
+        if cached_engine
+            .as_ref()
+            .is_none_or(|(settings, cached_auto_ev, engine)| {
+                *settings != parameters.settings
+                    || *cached_auto_ev != auto_ev_bits
+                    || engine.effect_seed() != parameters.effect_seed
+            })
+        {
             *cached_engine = Some((
                 parameters.settings,
-                Engine::new_with_seed(parameters.settings, parameters.effect_seed)?,
+                auto_ev_bits,
+                Engine::new_with_exposure(
+                    parameters.settings,
+                    parameters.effect_seed,
+                    auto_exposure_ev,
+                )?,
             ));
         }
-        let (_, engine) = cached_engine.as_ref().expect("批处理引擎已创建");
+        let (_, _, engine) = cached_engine.as_ref().expect("批处理引擎已创建");
         photo
             .export_checked(
                 &destination,

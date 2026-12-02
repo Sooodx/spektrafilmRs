@@ -106,7 +106,13 @@ fn parses_batch_flags_and_preserves_paths_and_explicit_empty_suffix() {
             tint: -15
         })
     );
-    assert_eq!(parsed.auto_exposure, Some(MeteringMethod::MultiZone));
+    assert_eq!(
+        parsed.auto_exposure,
+        Some(AutoExposureSettings {
+            enabled: true,
+            method: MeteringMethod::MultiZone,
+        })
+    );
     assert_eq!(parsed.seed, Some(0xab34));
     assert_eq!(parsed.suffix.as_deref(), Some(OsStr::new("")));
     assert!(parsed.recursive && parsed.overwrite);
@@ -144,7 +150,17 @@ fn parses_batch_flags_and_preserves_paths_and_explicit_empty_suffix() {
             tint: -15
         })
     );
-    assert_eq!(parsed.auto_exposure, Some(MeteringMethod::CenterWeighted));
+    assert_eq!(
+        parsed.auto_exposure,
+        Some(AutoExposureSettings {
+            enabled: true,
+            method: MeteringMethod::CenterWeighted,
+        })
+    );
+    assert_eq!(
+        batch_options(&["batch", "--auto-exposure=OFF", "a.png"]).auto_exposure,
+        Some(AutoExposureSettings::off())
+    );
     assert_eq!(parsed.seed, Some(u64::MAX));
     assert_eq!(parsed.suffix.as_deref(), Some(OsStr::new("-finished.raw")));
     assert!(parsed.recursive);
@@ -260,7 +276,23 @@ fn direct_export(
     format: ExportFormat,
     space: OutputColorSpace,
 ) {
-    let engine = Engine::new_with_seed(parameters.settings, parameters.effect_seed).unwrap();
+    let auto_exposure_ev = if parameters.settings.auto_exposure.enabled {
+        photo
+            .measure_auto_exposure(
+                parameters.rotation,
+                parameters.crop,
+                parameters.settings.auto_exposure.method,
+            )
+            .unwrap()
+    } else {
+        0.0
+    };
+    let engine = Engine::new_with_exposure(
+        parameters.settings,
+        parameters.effect_seed,
+        auto_exposure_ev,
+    )
+    .unwrap();
     photo
         .export(
             path,
@@ -329,11 +361,12 @@ fn batch_matches_direct_export_for_presets_metering_and_all_formats() {
     .unwrap();
 
     // The tagged PNG is sRGB even when the CLI requests a linear ProPhoto fallback.
+    // CLI --auto-exposure overrides auto-exposure without overwriting preset camera_ev.
     let photo = Photo::open(&path, InputEncoding::Srgb).unwrap();
-    let ev = photo
-        .measure_auto_exposure(Rotation::None, None, MeteringMethod::HighlightWeighted)
-        .unwrap();
-    settings.camera_ev = clamp_camera_ev_for_auto_exposure(ev);
+    settings.auto_exposure = AutoExposureSettings {
+        enabled: true,
+        method: MeteringMethod::HighlightWeighted,
+    };
     let parameters = EditParameters {
         settings,
         input: EditInput::Raster(InputEncoding::Srgb),
@@ -479,4 +512,33 @@ fn batch_matches_direct_raw_export_when_fixture_is_available() {
             (photo.width(), photo.height()),
         );
     }
+}
+
+#[test]
+fn batch_auto_exposure_brightens_dark_photo_with_print_compensation_and_supports_off() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let path = dir.join("dark.png");
+    let dark = RgbImage::from_fn(24, 18, |_, _| Rgb([36, 36, 36]));
+    dark.save(&path).unwrap();
+
+    let auto_dir = dir.join("auto");
+    let off_dir = dir.join("off");
+    run_export(&["-f", "jpeg"], &path, &auto_dir);
+    run_export(&["-f", "jpeg", "--auto-exposure=off"], &path, &off_dir);
+
+    let auto_img = image::open(auto_dir.join("dark.jpg")).unwrap().into_rgb8();
+    let off_img = image::open(off_dir.join("dark.jpg")).unwrap().into_rgb8();
+    let mean_luma = |img: &RgbImage| -> f64 {
+        img.pixels()
+            .map(|p| f64::from(p.0[0]) + f64::from(p.0[1]) + f64::from(p.0[2]))
+            .sum::<f64>()
+            / (img.pixels().len() as f64 * 3.0)
+    };
+    let auto_luma = mean_luma(&auto_img);
+    let off_luma = mean_luma(&off_img);
+    assert!(
+        auto_luma > off_luma + 40.0,
+        "default auto-exposure should lift a dark photo even with print_exposure_compensation=true (auto={auto_luma:.1}, off={off_luma:.1})"
+    );
 }

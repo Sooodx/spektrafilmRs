@@ -318,7 +318,7 @@ pub(super) struct CanvasState {
     original: HashMap<Tile, Arc<RenderImage>>,
     processed: HashMap<Tile, Arc<RenderImage>>,
     running: Option<DetailJob>,
-    engine: Option<(Settings, u64, Arc<Engine>)>,
+    engine: Option<(Settings, u64, u64, Arc<Engine>)>,
 }
 
 impl CanvasState {
@@ -329,15 +329,29 @@ impl CanvasState {
         }
     }
 
-    pub(super) fn cached_engine(&self, settings: Settings, seed: u64) -> Option<Arc<Engine>> {
+    pub(super) fn cached_engine(
+        &self,
+        settings: Settings,
+        seed: u64,
+        auto_exposure_ev: f64,
+    ) -> Option<Arc<Engine>> {
+        let auto_ev_bits = (auto_exposure_ev + 0.0).to_bits();
         self.engine
             .as_ref()
-            .filter(|(cached, cached_seed, _)| *cached == settings && *cached_seed == seed)
-            .map(|(_, _, engine)| Arc::clone(engine))
+            .filter(|(cached, cached_seed, cached_auto_ev, _)| {
+                *cached == settings && *cached_seed == seed && *cached_auto_ev == auto_ev_bits
+            })
+            .map(|(_, _, _, engine)| Arc::clone(engine))
     }
 
-    pub(super) fn cache_engine(&mut self, settings: Settings, seed: u64, engine: Arc<Engine>) {
-        self.engine = Some((settings, seed, engine));
+    pub(super) fn cache_engine(
+        &mut self,
+        settings: Settings,
+        seed: u64,
+        auto_exposure_ev: f64,
+        engine: Arc<Engine>,
+    ) {
+        self.engine = Some((settings, seed, (auto_exposure_ev + 0.0).to_bits(), engine));
     }
 
     pub(super) fn invalidate(&mut self, all: bool, window: &mut Window) {
@@ -667,14 +681,19 @@ impl Darkroom {
         let engine = if mode == ViewMode::Processed {
             let settings = self.settings;
             let seed = self.effect_seed;
-            if let Some(engine) = self.canvas.cached_engine(settings, seed) {
+            let auto_exposure_ev = self.effective_auto_exposure_ev();
+            if let Some(engine) = self.canvas.cached_engine(settings, seed, auto_exposure_ev) {
                 Some(engine)
             } else {
-                match Engine::new_with_seed(settings, seed) {
+                match Engine::new_with_exposure(settings, seed, auto_exposure_ev) {
                     Ok(engine) => {
                         let engine = Arc::new(engine);
-                        self.canvas
-                            .cache_engine(settings, seed, Arc::clone(&engine));
+                        self.canvas.cache_engine(
+                            settings,
+                            seed,
+                            auto_exposure_ev,
+                            Arc::clone(&engine),
+                        );
                         Some(engine)
                     }
                     Err(error) => {

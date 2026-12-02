@@ -32,15 +32,6 @@ pub(crate) use raw::{RawMetadata, RawWhiteBalance, is_raw_path};
 #[cfg(test)]
 mod raw_tests;
 
-/// Converts the measured EV to the range and increment used by camera exposure.
-#[allow(dead_code)] // Used when the UI applies a measurement.
-pub fn clamp_camera_ev_for_auto_exposure(ev: f64) -> f64 {
-    if !ev.is_finite() {
-        return 0.0;
-    }
-    (ev.clamp(-8.0, 8.0) * 20.0).round() / 20.0 + 0.0
-}
-
 /// Interpretation of untagged RGB files. An embedded profile takes precedence.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum InputEncoding {

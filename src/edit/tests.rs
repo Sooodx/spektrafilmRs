@@ -1733,3 +1733,84 @@ fn diffusion_filter_settings_round_trip_and_validate_in_v1_records_and_presets()
         }
     }
 }
+
+#[test]
+fn auto_exposure_settings_round_trip_and_default_off_for_legacy_v1_recipes() {
+    let directory = tempdir().unwrap();
+    let record_path = directory.path().join(RECORD_NAME);
+    let preset_path = directory.path().join(PRESET_NAME);
+    let source = directory.path().join("source.dng");
+
+    for method in MeteringMethod::ALL {
+        for enabled in [false, true] {
+            let mut rec = record(source.clone());
+            rec.parameters.settings.auto_exposure = AutoExposureSettings { enabled, method };
+            let preset = EditPreset::from_parameters(rec.parameters);
+            rec.write(&record_path, true).unwrap();
+            preset.write(&preset_path, None, true).unwrap();
+
+            for path in [&record_path, &preset_path] {
+                let stored: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                let omitted = !enabled && method == MeteringMethod::CenterWeighted;
+                assert_eq!(stored["settings"].get("auto_exposure").is_none(), omitted);
+            }
+            assert_eq!(
+                EditRecord::read(&record_path)
+                    .unwrap()
+                    .parameters
+                    .settings
+                    .auto_exposure,
+                AutoExposureSettings { enabled, method }
+            );
+            assert_eq!(
+                EditPreset::read(&preset_path)
+                    .unwrap()
+                    .settings
+                    .auto_exposure,
+                AutoExposureSettings { enabled, method }
+            );
+        }
+    }
+
+    // Legacy v1 files written without `auto_exposure` must load with auto-exposure disabled.
+    let mut rec = record(source);
+    rec.parameters.settings.auto_exposure = AutoExposureSettings::default();
+    rec.write(&record_path, true).unwrap();
+    EditPreset::from_parameters(rec.parameters)
+        .write(&preset_path, None, true)
+        .unwrap();
+    for path in [&record_path, &preset_path] {
+        let mut stored: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        stored["settings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("auto_exposure");
+        fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
+    }
+    assert_eq!(
+        EditRecord::read(&record_path)
+            .unwrap()
+            .parameters
+            .settings
+            .auto_exposure,
+        AutoExposureSettings::off()
+    );
+    assert_eq!(
+        EditPreset::read(&preset_path)
+            .unwrap()
+            .settings
+            .auto_exposure,
+        AutoExposureSettings::off()
+    );
+
+    // Reject unknown metering method or unknown nested field.
+    for bad in [
+        json!({"enabled": true, "method": "spot"}),
+        json!({"enabled": true, "method": "center-weighted", "extra": 1}),
+    ] {
+        let mut stored: Value = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+        stored["settings"]["auto_exposure"] = bad;
+        fs::write(&record_path, serde_json::to_vec(&stored).unwrap()).unwrap();
+        assert!(EditRecord::read(&record_path).is_err());
+    }
+}

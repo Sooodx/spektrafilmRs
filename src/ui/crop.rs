@@ -112,6 +112,7 @@ pub(super) struct CropEditor {
     pub(super) aspect: CropAspect,
     pub(super) hovered: Option<CropHandle>,
     pub(super) drag: Option<CropDrag>,
+    base: CropRect,
     swapped: bool,
 }
 
@@ -123,6 +124,7 @@ impl CropEditor {
             aspect: CropAspect::Free,
             hovered: None,
             drag: None,
+            base: draft,
             swapped: false,
         }
     }
@@ -130,12 +132,14 @@ impl CropEditor {
     pub(super) fn rotate_cw(&mut self, frame: [u32; 2]) {
         self.rotation = self.rotation.rotate_cw();
         self.draft = self.draft.rotate_cw(frame[0], frame[1]);
+        self.base = self.base.rotate_cw(frame[0], frame[1]);
         self.after_rotate();
     }
 
     pub(super) fn rotate_ccw(&mut self, frame: [u32; 2]) {
         self.rotation = self.rotation.rotate_ccw();
         self.draft = self.draft.rotate_ccw(frame[0], frame[1]);
+        self.base = self.base.rotate_ccw(frame[0], frame[1]);
         self.after_rotate();
     }
 
@@ -178,30 +182,30 @@ impl CropEditor {
         self.hovered = None;
         self.drag = None;
         if let Some(ratio) = self.aspect.ratio(image, self.swapped) {
-            let min = min_side(image);
-            let size = [self.draft.width, self.draft.height];
-            let fitted = locked_size(ratio, size, min, f64::INFINITY);
-            let container = if fitted.iter().all(|&side| side >= min) {
-                self.draft
-            } else {
-                CropRect::full(image[0], image[1])
-            };
-            let extent = [container.width, container.height];
-            let origin = [container.x, container.y];
-            let size = locked_size(ratio, extent, min, f64::INFINITY);
-            self.draft = rect(
-                [0, 1].map(|axis| origin[axis] + (extent[axis] - size[axis]) / 2),
-                size,
-            );
+            let area = f64::from(self.base.width) * f64::from(self.base.height);
+            let desired_scale = (area / (ratio[0] * ratio[1])).sqrt();
+            let size = locked_size(ratio, image, min_side(image), desired_scale);
+            let center = [
+                2 * i64::from(self.base.x) + i64::from(self.base.width),
+                2 * i64::from(self.base.y) + i64::from(self.base.height),
+            ];
+            let origin = [0, 1].map(|axis| {
+                ((center[axis] - i64::from(size[axis])) / 2)
+                    .clamp(0, i64::from(image[axis] - size[axis])) as u32
+            });
+            self.draft = rect(origin, size);
         }
     }
 
     pub(super) fn drag_to(&mut self, pointer: [f64; 2], image: [u32; 2]) -> bool {
         let Some(drag) = self.drag else { return false };
         let next = drag.update(pointer, image, self.aspect.ratio(image, self.swapped));
-        let changed = self.draft != next;
+        if self.draft == next {
+            return false;
+        }
         self.draft = next;
-        changed
+        self.base = next;
+        true
     }
 
     pub(super) fn stop_drag(&mut self) -> bool {
@@ -405,8 +409,6 @@ mod tests {
             let initial = rect([90, 70], [390, 264]);
             let mut editor = CropEditor::new(initial, Rotation::None);
             editor.select_aspect(aspect, image);
-            assert!(editor.draft.x >= initial.x && editor.draft.y >= initial.y);
-            assert!(editor.draft.width == initial.width || editor.draft.height == initial.height);
             assert_eq!(editor.can_swap(image), width != height);
             for swapped in [false, true] {
                 let base = editor.draft;
@@ -475,13 +477,99 @@ mod tests {
     }
 
     #[test]
+    fn repeated_orientation_flips_use_the_full_frame_anchor() {
+        let image = [3000, 2000];
+        let landscape = CropRect::full(image[0], image[1]);
+        let portrait = rect([833, 0], [1333, 2000]);
+        let mut editor = CropEditor::new(landscape, Rotation::None);
+        editor.select_aspect(CropAspect::Ratio(3, 2), image);
+        for _ in 0..10 {
+            editor.swap_orientation(image);
+            assert_eq!(editor.draft, portrait);
+            editor.swap_orientation(image);
+            assert_eq!(editor.draft, landscape);
+        }
+    }
+
+    #[test]
+    fn aspect_cycles_keep_the_full_frame_anchor_through_free_selection() {
+        let image = [3000, 2000];
+        let full = CropRect::full(image[0], image[1]);
+        let mut editor = CropEditor::new(full, Rotation::None);
+        for _ in 0..4 {
+            for (aspect, expected) in [
+                (CropAspect::Original, full),
+                (CropAspect::Ratio(3, 2), full),
+                (CropAspect::Ratio(4, 3), rect([166, 0], [2667, 2000])),
+                (CropAspect::Ratio(1, 1), rect([500, 0], [2000, 2000])),
+                (CropAspect::Ratio(16, 9), rect([0, 156], [3000, 1688])),
+                (CropAspect::Free, rect([0, 156], [3000, 1688])),
+                (CropAspect::Ratio(3, 2), full),
+            ] {
+                editor.select_aspect(aspect, image);
+                assert_eq!(editor.draft, expected, "{aspect:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn dragged_crop_flips_in_place_and_round_trips_after_edge_clamping() {
+        let image = [3000, 2000];
+        let mut editor = CropEditor::new(rect([0, 0], [1500, 1000]), Rotation::None);
+        editor.select_aspect(CropAspect::Ratio(3, 2), image);
+        drag(
+            &mut editor,
+            CropHandle::BottomRight,
+            [-300.0, -200.0],
+            image,
+        );
+        drag(&mut editor, CropHandle::Move, [500.0, 400.0], image);
+        let landscape = rect([500, 400], [1200, 800]);
+        assert_eq!(editor.draft, landscape);
+        for _ in 0..10 {
+            editor.swap_orientation(image);
+            assert_eq!(editor.draft, rect([700, 200], [800, 1200]));
+            editor.swap_orientation(image);
+            assert_eq!(editor.draft, landscape);
+        }
+
+        drag(&mut editor, CropHandle::Move, [3000.0, 2000.0], image);
+        let edge_landscape = rect([1800, 1200], [1200, 800]);
+        assert_eq!(editor.draft, edge_landscape);
+        editor.swap_orientation(image);
+        assert_eq!(editor.draft, rect([2000, 800], [800, 1200]));
+        editor.swap_orientation(image);
+        assert_eq!(editor.draft, edge_landscape);
+    }
+
+    #[test]
     fn ratio_selection_can_expand_from_a_tiny_crop_and_supports_tiny_images() {
         let mut editor = CropEditor::new(rect([42, 29], [2, 3]), Rotation::None);
         editor.select_aspect(CropAspect::Ratio(4, 3), [640, 480]);
-        assert_eq!(editor.draft, CropRect::full(640, 480));
+        assert_eq!(editor.draft, rect([32, 22], [21, 16]));
+        editor.reset(CropRect::full(15, 9));
+        editor.select_aspect(CropAspect::Ratio(4, 3), [15, 9]);
+        assert_eq!(editor.draft, rect([1, 0], [12, 9]));
         editor.reset(CropRect::full(1, 1));
         editor.select_aspect(CropAspect::Ratio(16, 9), [1, 1]);
         assert_eq!(editor.draft, CropRect::full(1, 1));
+    }
+
+    #[test]
+    fn changing_aspect_after_rotation_uses_the_rotated_anchor() {
+        let image = [3000, 2000];
+        let rotated = [2000, 3000];
+        let initial = rect([500, 400], [1200, 800]);
+        let mut editor = CropEditor::new(initial, Rotation::None);
+        editor.select_aspect(CropAspect::Ratio(1, 1), image);
+        assert_eq!(editor.draft, rect([610, 310], [980, 980]));
+
+        editor.rotate_cw(image);
+        editor.select_aspect(CropAspect::Original, rotated);
+        assert_eq!(editor.draft, rect([800, 500], [800, 1200]));
+        editor.rotate_ccw(rotated);
+        editor.select_aspect(CropAspect::Ratio(3, 2), image);
+        assert_eq!(editor.draft, initial);
     }
 
     #[test]

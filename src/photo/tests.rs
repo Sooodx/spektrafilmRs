@@ -129,32 +129,6 @@ fn auto_exposure_downsamples_the_crop_without_replacing_the_overview_thumbnail()
 }
 
 #[test]
-fn auto_exposure_clamps_and_rounds_camera_ev() {
-    for (input, expected) in [
-        (9.0, 8.0),
-        (-9.0, -8.0),
-        (7.99, 8.0),
-        (-7.99, -8.0),
-        (1.026, 1.05),
-        (-1.026, -1.05),
-        (1.024, 1.0),
-        (-1.024, -1.0),
-        (0.025, 0.05),
-        (-0.025, -0.05),
-        (-0.024, 0.0),
-        (-0.0, 0.0),
-        (f64::NAN, 0.0),
-        (f64::INFINITY, 0.0),
-        (f64::NEG_INFINITY, 0.0),
-    ] {
-        assert_eq!(
-            clamp_camera_ev_for_auto_exposure(input).to_bits(),
-            f64::to_bits(expected)
-        );
-    }
-}
-
-#[test]
 fn rotation_maps_asymmetric_pixels_and_crops_in_both_directions() {
     let image = image::GrayImage::from_raw(3, 2, vec![0, 1, 2, 3, 4, 5]).unwrap();
     let crop = CropRect {

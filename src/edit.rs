@@ -2,10 +2,13 @@
 
 use crate::{
     engine::{
-        DiffusionFilterFamily, DiffusionFilterSettings, FILM_INFOS, OutputPath, PAPER_INFOS,
-        PreflashSettings, PrintCurveMorphSettings, ScannerSettings, Settings, SpatialSettings,
+        AutoExposureSettings, DiffusionFilterFamily, DiffusionFilterSettings, FILM_INFOS,
+        OutputPath, PAPER_INFOS, PreflashSettings, PrintCurveMorphSettings, ScannerSettings,
+        Settings, SpatialSettings,
     },
-    photo::{CropRect, InputEncoding, Photo, RawWhiteBalance, Rotation, is_raw_path},
+    photo::{
+        CropRect, InputEncoding, MeteringMethod, Photo, RawWhiteBalance, Rotation, is_raw_path,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -494,6 +497,8 @@ struct StoredSettings {
     paper: String,
     #[serde(default, skip_serializing_if = "StoredOutputPath::is_print")]
     output_path: StoredOutputPath,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_exposure: Option<StoredAutoExposureSettings>,
     camera_ev: f64,
     print_ev: f64,
     print_exposure_compensation: bool,
@@ -507,6 +512,72 @@ struct StoredSettings {
     spatial: Option<StoredSpatialSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scanner: Option<StoredScannerSettings>,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum StoredMeteringMethod {
+    #[default]
+    CenterWeighted,
+    Average,
+    Median,
+    Partial,
+    Matrix,
+    MultiZone,
+    HighlightWeighted,
+}
+
+impl From<MeteringMethod> for StoredMeteringMethod {
+    fn from(method: MeteringMethod) -> Self {
+        match method {
+            MeteringMethod::CenterWeighted => Self::CenterWeighted,
+            MeteringMethod::Average => Self::Average,
+            MeteringMethod::Median => Self::Median,
+            MeteringMethod::Partial => Self::Partial,
+            MeteringMethod::Matrix => Self::Matrix,
+            MeteringMethod::MultiZone => Self::MultiZone,
+            MeteringMethod::HighlightWeighted => Self::HighlightWeighted,
+        }
+    }
+}
+
+impl From<StoredMeteringMethod> for MeteringMethod {
+    fn from(method: StoredMeteringMethod) -> Self {
+        match method {
+            StoredMeteringMethod::CenterWeighted => Self::CenterWeighted,
+            StoredMeteringMethod::Average => Self::Average,
+            StoredMeteringMethod::Median => Self::Median,
+            StoredMeteringMethod::Partial => Self::Partial,
+            StoredMeteringMethod::Matrix => Self::Matrix,
+            StoredMeteringMethod::MultiZone => Self::MultiZone,
+            StoredMeteringMethod::HighlightWeighted => Self::HighlightWeighted,
+        }
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct StoredAutoExposureSettings {
+    enabled: bool,
+    method: StoredMeteringMethod,
+}
+
+impl From<AutoExposureSettings> for StoredAutoExposureSettings {
+    fn from(settings: AutoExposureSettings) -> Self {
+        Self {
+            enabled: settings.enabled,
+            method: settings.method.into(),
+        }
+    }
+}
+
+impl From<StoredAutoExposureSettings> for AutoExposureSettings {
+    fn from(settings: StoredAutoExposureSettings) -> Self {
+        Self {
+            enabled: settings.enabled,
+            method: settings.method.into(),
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -839,6 +910,8 @@ impl StoredSettings {
                 OutputPath::Print => StoredOutputPath::Print,
                 OutputPath::DirectScan => StoredOutputPath::DirectScan,
             },
+            auto_exposure: (settings.auto_exposure != AutoExposureSettings::off())
+                .then(|| settings.auto_exposure.into()),
             camera_ev: settings.camera_ev,
             print_ev: settings.print_ev,
             print_exposure_compensation: settings.print_exposure_compensation,
@@ -866,6 +939,11 @@ impl StoredSettings {
                 StoredOutputPath::Print => OutputPath::Print,
                 StoredOutputPath::DirectScan => OutputPath::DirectScan,
             },
+            // v1 files saved before auto-exposure existed had no pre-filming gain.
+            auto_exposure: self
+                .auto_exposure
+                .map(Into::into)
+                .unwrap_or_else(AutoExposureSettings::off),
             camera_ev: self.camera_ev,
             print_ev: self.print_ev,
             print_exposure_compensation: self.print_exposure_compensation,
