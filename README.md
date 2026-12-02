@@ -1,4 +1,8 @@
-# spektrafilmRs
+<p align="center">
+  <img src="assets/spektrafilm-icon.png" alt="spektrafilmRs Logo" width="112" />
+</p>
+
+<h1 align="center">spektrafilmRs</h1>
 
 **spektrafilmRs** 是一款基于真实厂商光谱数据与化学显影模型的开源桌面虚拟暗房，使用 **Rust** 与 **GPUI** 原生构建。
 

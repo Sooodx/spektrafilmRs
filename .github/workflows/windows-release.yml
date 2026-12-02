@@ -7,6 +7,7 @@ on:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
+      - "assets/**"
       - "src/**"
       - "tests/**"
       - ".github/workflows/windows-release.yml"
@@ -105,6 +106,16 @@ jobs:
           Copy-Item "C:\spektrafilm-vcpkg\x64-windows\bin\*.dll" $stage
           Copy-Item "LICENSE" $stage
           Copy-Item "README.md" $stage
+
+          # Verify both Windows executables embed the application icon resource.
+          Add-Type -AssemblyName System.Drawing
+          foreach ($exe in @("spektrafilm-desktop.exe", "spektrafilm.exe")) {
+            $icon = [System.Drawing.Icon]::ExtractAssociatedIcon((Resolve-Path (Join-Path $stage $exe)))
+            if ($null -eq $icon -or $icon.Width -le 0) {
+              throw "Missing embedded Windows icon on $exe"
+            }
+            $icon.Dispose()
+          }
 
           # Verify the portable directory runs without vcpkg on PATH.
           $savedPath = $env:PATH

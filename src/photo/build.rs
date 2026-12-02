@@ -6,6 +6,8 @@ use std::{
 };
 
 const BRIDGE: &str = "src/photo/libraw_bridge.c";
+const WINDOWS_ICO: &str = "assets/spektrafilm.ico";
+const WINDOWS_RC: &str = "assets/spektrafilm.rc";
 
 struct ManualLibRaw {
     include_paths: Vec<PathBuf>,
@@ -16,6 +18,8 @@ struct ManualLibRaw {
 
 fn main() {
     println!("cargo:rerun-if-changed={BRIDGE}");
+    println!("cargo:rerun-if-changed={WINDOWS_ICO}");
+    println!("cargo:rerun-if-changed={WINDOWS_RC}");
     for var in [
         "LIBRAW_DIR",
         "LIBRAW_INCLUDE_DIR",
@@ -30,6 +34,7 @@ fn main() {
         println!("cargo:rerun-if-env-changed={var}");
     }
 
+    let target = env::var("TARGET").unwrap_or_default();
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
@@ -37,6 +42,10 @@ fn main() {
     let is_unix = env::var("CARGO_CFG_TARGET_FAMILY")
         .is_ok_and(|family| family.split(',').any(|name| name == "unix"));
     let is_msvc = target_env == "msvc";
+
+    if is_windows {
+        embed_windows_icon(is_msvc, &target);
+    }
 
     if let Some(libraw) = find_manual_libraw(is_windows, is_msvc, &target_arch) {
         let mut build = cc::Build::new();
@@ -537,4 +546,117 @@ fn has_windows_dll(lib_dir: &Path, lib_name: &str) -> bool {
             || dir.join("raw_r.dll").is_file()
             || dir.join("raw.dll").is_file()
     })
+}
+
+fn embed_windows_icon(is_msvc: bool, target: &str) {
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR must be set"));
+    if is_msvc {
+        let res_path = out_dir.join("spektrafilm-icon.res");
+        let compiled_with_rc = cc::windows_registry::find_tool(target, "rc.exe")
+            .map(|tool| tool.to_command())
+            .or_else(|| Some(Command::new("rc.exe")))
+            .is_some_and(|mut cmd| {
+                cmd.arg("/nologo")
+                    .arg("/i")
+                    .arg("assets")
+                    .arg("/fo")
+                    .arg(&res_path)
+                    .arg(WINDOWS_RC)
+                    .status()
+                    .is_ok_and(|status| status.success())
+            });
+        if !compiled_with_rc {
+            write_win32_icon_res(Path::new(WINDOWS_ICO), &res_path)
+                .unwrap_or_else(|err| panic!("failed to build Windows icon resource: {err}"));
+        }
+        println!("cargo:rustc-link-arg-bins={}", res_path.display());
+        return;
+    }
+
+    let obj_path = out_dir.join("spektrafilm-icon.o");
+    let candidates = [
+        format!("{target}-windres"),
+        "x86_64-w64-mingw32-windres".to_owned(),
+        "windres".to_owned(),
+    ];
+    for bin in candidates {
+        if Command::new(&bin)
+            .args(["-I", "assets", "-i", WINDOWS_RC, "-O", "coff", "-o"])
+            .arg(&obj_path)
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            println!("cargo:rustc-link-arg-bins={}", obj_path.display());
+            return;
+        }
+    }
+
+    let res_path = out_dir.join("spektrafilm-icon.res");
+    write_win32_icon_res(Path::new(WINDOWS_ICO), &res_path)
+        .unwrap_or_else(|err| panic!("failed to build Windows icon resource: {err}"));
+    println!("cargo:rustc-link-arg-bins={}", res_path.display());
+}
+
+/// Emit a standard Win32 binary `.res` file embedding ordinal `1` (`RT_GROUP_ICON`, matching
+/// both Windows Explorer's primary executable icon and GPUI's `LoadImageW(module, PCWSTR(1))`).
+fn write_win32_icon_res(ico_path: &Path, res_path: &Path) -> Result<(), String> {
+    let ico = fs::read(ico_path).map_err(|err| format!("{}: {err}", ico_path.display()))?;
+    if ico.len() < 6 {
+        return Err("ICO header is truncated".into());
+    }
+    let reserved = u16::from_le_bytes([ico[0], ico[1]]);
+    let kind = u16::from_le_bytes([ico[2], ico[3]]);
+    let count = u16::from_le_bytes([ico[4], ico[5]]);
+    let dir_end = 6 + usize::from(count) * 16;
+    if reserved != 0 || kind != 1 || count == 0 || dir_end > ico.len() {
+        return Err("invalid ICO directory header".into());
+    }
+
+    let push_record = |out: &mut Vec<u8>,
+                       res_type: u16,
+                       res_id: u16,
+                       memory_flags: u16,
+                       lang_id: u16,
+                       data: &[u8]| {
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&32_u32.to_le_bytes());
+        out.extend_from_slice(&0xFFFF_u16.to_le_bytes());
+        out.extend_from_slice(&res_type.to_le_bytes());
+        out.extend_from_slice(&0xFFFF_u16.to_le_bytes());
+        out.extend_from_slice(&res_id.to_le_bytes());
+        out.extend_from_slice(&0_u32.to_le_bytes());
+        out.extend_from_slice(&memory_flags.to_le_bytes());
+        out.extend_from_slice(&lang_id.to_le_bytes());
+        out.extend_from_slice(&0_u32.to_le_bytes());
+        out.extend_from_slice(&0_u32.to_le_bytes());
+        out.extend_from_slice(data);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+    };
+
+    const RT_ICON: u16 = 3;
+    const RT_GROUP_ICON: u16 = 14;
+    let mut res = Vec::with_capacity(ico.len() + 256);
+    // Leading 32-byte null resource header identifying a 32-bit `.res` stream.
+    push_record(&mut res, 0, 0, 0, 0, &[]);
+
+    let mut group_dir = Vec::with_capacity(6 + usize::from(count) * 14);
+    group_dir.extend_from_slice(&ico[0..6]);
+
+    for idx in 0..usize::from(count) {
+        let entry = &ico[6 + idx * 16..6 + (idx + 1) * 16];
+        let size = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
+        let offset = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
+        let payload = ico
+            .get(offset..offset.saturating_add(size))
+            .ok_or_else(|| format!("ICO entry {idx} exceeds file bounds"))?;
+        let icon_id = u16::try_from(idx + 1).map_err(|_| "too many ICO frames")?;
+        push_record(&mut res, RT_ICON, icon_id, 0x1010, 0x0409, payload);
+        group_dir.extend_from_slice(&entry[0..12]);
+        group_dir.extend_from_slice(&icon_id.to_le_bytes());
+    }
+
+    push_record(&mut res, RT_GROUP_ICON, 1, 0x1030, 0x0409, &group_dir);
+    fs::write(res_path, res).map_err(|err| format!("{}: {err}", res_path.display()))
 }

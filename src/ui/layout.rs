@@ -27,8 +27,8 @@ use crate::{
 };
 use gpui::{
     ClickEvent, Context, Div, ElementId, ExternalPaths, FontWeight, IntoElement, KeyDownEvent,
-    KeyUpEvent, MouseButton, MouseDownEvent, Render, ScrollHandle, Stateful, Window, div,
-    prelude::*, px, rgb, rgba, transparent_black,
+    KeyUpEvent, MouseButton, MouseDownEvent, Render, RenderImage, ScrollHandle, Stateful, Window,
+    div, img, prelude::*, px, rgb, rgba, transparent_black,
 };
 use materials::{film_indices, paper_indices};
 use print_advanced::{print_advanced_status_summary, print_rgb_gamma_status};
@@ -39,6 +39,7 @@ use spatial::{
     format_effect_seed, show_effect_seed_row, spatial_status_summary,
 };
 use std::path::Path;
+use std::sync::{Arc, LazyLock};
 
 const FILM_LIST_SCROLL_THRESHOLD: usize = 6;
 const FILM_LIST_MAX_HEIGHT: f32 = 216.;
@@ -213,9 +214,16 @@ impl Darkroom {
                     .gap_4()
                     .child(
                         div()
-                            .text_size(px(18.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("spektrafilm"),
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .child(img(app_logo()).size(px(24.)))
+                            .child(
+                                div()
+                                    .text_size(px(18.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("spektrafilm"),
+                            ),
                     )
                     .child(div().w(px(1.)).h_4().bg(rgb(LINE)))
                     .child(button(
@@ -490,6 +498,7 @@ impl Darkroom {
                     .flex_col()
                     .items_center()
                     .gap_2()
+                    .child(img(app_logo()).size(px(72.)).mb_2())
                     .child(
                         div()
                             .text_size(px(19.))
@@ -2939,6 +2948,39 @@ fn crop_composition_summary(draft: CropRect, rotation: Rotation) -> String {
     }
 }
 
+const APP_ICON_ICO: &[u8] = include_bytes!("../../assets/spektrafilm.ico");
+
+fn ico_png_frame(ico: &[u8]) -> Option<&[u8]> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if ico.len() < 6 || u16::from_le_bytes([ico[2], ico[3]]) != 1 {
+        return None;
+    }
+    let count = usize::from(u16::from_le_bytes([ico[4], ico[5]]));
+    if 6 + count * 16 > ico.len() {
+        return None;
+    }
+    (0..count)
+        .filter_map(|idx| {
+            let entry = &ico[6 + idx * 16..6 + (idx + 1) * 16];
+            let size = u32::from_le_bytes(entry[8..12].try_into().ok()?) as usize;
+            let offset = u32::from_le_bytes(entry[12..16].try_into().ok()?) as usize;
+            let slice = ico.get(offset..offset.checked_add(size)?)?;
+            slice.starts_with(PNG_SIG).then_some(slice)
+        })
+        .max_by_key(|slice| slice.len())
+}
+
+fn app_logo() -> Arc<RenderImage> {
+    static LOGO: LazyLock<Arc<RenderImage>> = LazyLock::new(|| {
+        let png = ico_png_frame(APP_ICON_ICO).expect("spektrafilm.ico contains 256px PNG frame");
+        let rgba = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+            .expect("valid embedded app logo PNG")
+            .into_rgba8();
+        super::render_image(rgba, None)
+    });
+    LOGO.clone()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3167,5 +3209,35 @@ mod tests {
             profile.name()
         );
         assert_eq!(display_profile_status(Some(&profile), false), "Studio P3");
+    }
+
+    #[test]
+    fn embedded_app_icon_contains_all_multi_dpi_sizes_and_renders_256px_logo() {
+        assert_eq!(&APP_ICON_ICO[0..4], &[0, 0, 1, 0]);
+        let count = usize::from(u16::from_le_bytes([APP_ICON_ICO[4], APP_ICON_ICO[5]]));
+        let sizes: Vec<u16> = (0..count)
+            .map(|idx| {
+                let entry = &APP_ICON_ICO[6 + idx * 16..6 + (idx + 1) * 16];
+                let w = if entry[0] == 0 {
+                    256
+                } else {
+                    u16::from(entry[0])
+                };
+                let h = if entry[1] == 0 {
+                    256
+                } else {
+                    u16::from(entry[1])
+                };
+                assert_eq!(w, h);
+                w
+            })
+            .collect();
+        assert_eq!(sizes, vec![16, 24, 32, 48, 64, 128, 256]);
+
+        let logo = app_logo();
+        assert_eq!(
+            logo.size(0),
+            gpui::size(gpui::DevicePixels(256), gpui::DevicePixels(256))
+        );
     }
 }
