@@ -2753,6 +2753,46 @@ fn openexr_half_and_untagged_import_and_invalid_samples() {
 }
 
 #[test]
+fn openexr_rejects_duplicate_chunk_offsets_that_hide_pixels() {
+    use exr::{
+        meta::MetaData,
+        prelude::{Encoding, Image, SpecificChannels, Vec2, WritableImage},
+    };
+
+    let mut bytes = Cursor::new(Vec::new());
+    let image = Image::from_encoded_channels(
+        (5, 32),
+        Encoding::SMALL_LOSSLESS,
+        SpecificChannels::rgba(|Vec2(_, y)| {
+            let alpha = if y < 16 { 1.0_f32 } else { 0.5 };
+            (0.25_f32, 0.5_f32, 2.0_f32, alpha)
+        }),
+    );
+    image.write().to_buffered(&mut bytes).unwrap();
+    bytes.set_position(0);
+    let metadata = MetaData::read_from_buffered(&mut bytes, false).unwrap();
+    assert_eq!(metadata.headers[0].chunk_count, 2);
+    let offset_table = bytes.position() as usize;
+    let mut bytes = bytes.into_inner();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("duplicate.exr");
+    std::fs::write(&path, &bytes).unwrap();
+    assert_eq!(
+        Photo::open(&path, InputEncoding::Srgb).err().as_deref(),
+        Some(TRANSPARENT_INPUT)
+    );
+
+    // Redirect the second ZIP scanline block to the valid first block.
+    bytes.copy_within(offset_table..offset_table + 8, offset_table + 8);
+    std::fs::write(&path, bytes).unwrap();
+    assert_eq!(
+        Photo::open(&path, InputEncoding::Srgb).err().as_deref(),
+        Some("OpenEXR 像素块不完整或存在重复覆盖")
+    );
+}
+
+#[test]
 fn opaque_float_tiff_preserves_extended_values_and_rejects_invalid_samples() {
     use image::Rgba;
 
@@ -2833,6 +2873,74 @@ fn float_export_is_atomic_with_cancellation_and_no_clobber() {
         );
     }
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn cancelling_during_encoding_discards_each_export() {
+    struct CancelOnWrite<'a> {
+        file: &'a mut File,
+        progress: &'a ExportProgress,
+    }
+
+    impl Write for CancelOnWrite<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            assert!(
+                !self.progress.is_cancelled(),
+                "wrote again after cancellation"
+            );
+            self.progress.cancel();
+            self.file.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.file.flush()
+        }
+    }
+
+    impl Seek for CancelOnWrite<'_> {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.file.seek(position)
+        }
+    }
+
+    let photo = preview_photo();
+    let engine = Engine::new(Settings::default()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for format in ExportFormat::ALL {
+        let path = dir
+            .path()
+            .join("cancelled")
+            .with_extension(format.extension());
+        let progress = ExportProgress::default();
+        let result = persist_export(
+            &path,
+            true,
+            &progress,
+            || panic!("cancelled export reached the commit callback"),
+            |file| {
+                photo.write_export(
+                    CancelOnWrite {
+                        file,
+                        progress: &progress,
+                    },
+                    &engine,
+                    format,
+                    OutputColorSpace::Srgb,
+                    Rotation::None,
+                    CropRect::full(photo.width(), photo.height()),
+                    &progress,
+                )
+            },
+        );
+        assert_eq!(progress.rows(), photo.height(), "{format:?}");
+        assert_eq!(result.err().as_deref(), Some(CANCELLED), "{format:?}");
+        assert!(!path.exists(), "{format:?}");
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "{format:?}"
+        );
+    }
 }
 
 #[test]
@@ -3417,4 +3525,419 @@ fn optical_diffusion_preview_timings() {
             "{family:?}: overview {overview_ms:.3} ms, 24 fit tiles {fit_ms:.3} ms, viewport {viewport_ms:.3} ms"
         );
     }
+}
+
+#[test]
+fn windowed_diffusion_tiles_and_ols_aligned_export_match_untiled_frame_without_seams() {
+    use crate::engine::{DiffusionFilterFamily, DiffusionFilterSettings};
+
+    // Rotated source -> 1620 × 52, crop 1600 × 36 so horizontal export crosses both 512 and
+    // OLS_TILE_SIDE (1536) boundaries with bright HDR highlights right on the seams.
+    let photo = Photo::from_raster(
+        Rgb32FImage::from_fn(52, 1620, |x, y| {
+            let near_seam = (508..516).contains(&y) || (1532..1540).contains(&y);
+            let bright = if near_seam && (x % 7 == 2) {
+                6.5
+            } else if y % 197 < 3 && x % 11 < 2 {
+                3.2
+            } else {
+                0.03
+            };
+            Rgb([
+                bright + (x % 29) as f32 * 0.004,
+                bright * 0.9 + (y % 71) as f32 * 0.001,
+                bright * 0.8 + ((x ^ y) % 37) as f32 * 0.002,
+            ])
+        }),
+        InputColor::Assumed(InputEncoding::LinearSrgb),
+        32,
+    );
+    let rotation = Rotation::Cw90;
+    let crop = CropRect {
+        x: 9,
+        y: 7,
+        width: 1600,
+        height: 36,
+    };
+    let engine = Engine::new_with_seed(
+        Settings {
+            film: 10,
+            spatial: SpatialSettings {
+                camera_diffusion: DiffusionFilterSettings {
+                    enabled: true,
+                    family: DiffusionFilterFamily::CineBloom,
+                    strength: 0.75,
+                    spatial_scale: 0.3,
+                    halo_warmth: 0.35,
+                },
+                enlarger_diffusion: DiffusionFilterSettings {
+                    enabled: true,
+                    family: DiffusionFilterFamily::BlackProMist,
+                    strength: 0.75,
+                    spatial_scale: 0.25,
+                    halo_warmth: -0.25,
+                },
+                halation_enabled: true,
+                halation_amount: 3.5,
+                scatter_enabled: true,
+                dir_diffusion_enabled: true,
+                grain_enabled: true,
+                print_glare_enabled: true,
+                print_glare_percent: 0.12,
+                ..SpatialSettings::default()
+            },
+            scanner: ScannerSettings {
+                unsharp_enabled: true,
+                unsharp_sigma: 1.4,
+                unsharp_amount: 0.65,
+                ..ScannerSettings::default()
+            },
+            ..Settings::default()
+        },
+        0x51a7_1a1e,
+    )
+    .unwrap();
+
+    let cancelled = AtomicBool::new(false);
+    let grid = SampleGrid {
+        rotation,
+        crop,
+        stride: 1,
+    };
+    let pixel_um = photo.full_pixel_size_um(&engine);
+    let full_dims = [crop.width, crop.height];
+    let mut full_neg = photo
+        .sample_grid(grid, CropRect::full(crop.width, crop.height), &cancelled)
+        .unwrap();
+    engine
+        .develop_negative_in_place_cancellable(
+            &mut full_neg,
+            crop.width as usize,
+            crop.height as usize,
+            pixel_um,
+            grid.origin(0, 0),
+            &cancelled,
+        )
+        .unwrap();
+    let full_print_raw = engine
+        .expose_and_diffuse_print_cancellable(
+            &full_neg,
+            [0, 0, crop.width, crop.height],
+            [0, 0, crop.width, crop.height],
+            full_dims,
+            pixel_um,
+            &cancelled,
+        )
+        .unwrap();
+
+    // Verify streaming `diffuse_enlarger_windowed_cancellable` matches `expose_and_diffuse_print_cancellable`.
+    let seam_interior = [1500, 4, 96, 28];
+    let streamed_print_raw = engine
+        .diffuse_enlarger_windowed_cancellable(
+            seam_interior,
+            full_dims,
+            pixel_um,
+            &cancelled,
+            |[wx, wy, ww, wh], cancelled| {
+                let win = CropRect {
+                    x: wx,
+                    y: wy,
+                    width: ww,
+                    height: wh,
+                };
+                let plan = SpatialTilePlan::new(grid, pixel_um, &engine);
+                let neg = photo
+                    .develop_tile_negative(plan, win, &engine, cancelled, false)
+                    .unwrap();
+                let mut raw = Arc::unwrap_or_clone(neg);
+                engine.map_print_linear_exposure_in_place(&mut raw, cancelled)?;
+                Some((win, raw))
+            },
+            |(win, raw), sx, sy| raw[win.pixel_index(sx, sy)],
+        )
+        .unwrap();
+    let mut max_stream_err = 0.0_f64;
+    for dy in 0..seam_interior[3] {
+        for dx in 0..seam_interior[2] {
+            let got = streamed_print_raw[(dy * seam_interior[2] + dx) as usize];
+            let exp = full_print_raw
+                [((seam_interior[1] + dy) * crop.width + (seam_interior[0] + dx)) as usize];
+            for c in 0..3 {
+                max_stream_err = max_stream_err.max((got[c] - exp[c]).abs());
+            }
+        }
+    }
+    assert!(
+        max_stream_err < 1e-8,
+        "streamed enlarger diffusion max_err={max_stream_err:e}"
+    );
+
+    let glare = grid
+        .print_glare(&engine, CropRect::full(crop.width, crop.height), &cancelled)
+        .unwrap();
+    let transform = engine.output_transform(OutputColorSpace::Srgb, false);
+    let mut expected_export: Vec<[f64; 3]> = full_print_raw
+        .iter()
+        .enumerate()
+        .map(|(idx, &raw)| {
+            let x = idx as u32 % crop.width;
+            let y = idx as u32 / crop.width;
+            engine.linear_output_from_print_raw_in(
+                raw,
+                glare.as_ref().map(|g| g.amount(x, y)),
+                &transform,
+            )
+        })
+        .collect();
+    let mut expected_preview: Vec<[f64; 3]> = full_print_raw
+        .iter()
+        .enumerate()
+        .map(|(idx, &raw)| {
+            let x = idx as u32 % crop.width;
+            let y = idx as u32 / crop.width;
+            engine.linear_output_from_print_raw(raw, glare.as_ref().map(|g| g.amount(x, y)))
+        })
+        .collect();
+    if let Some((sigma, amount)) = engine.unsharp_mask() {
+        crate::engine::apply_unsharp_mask_cancellable(
+            &mut expected_export,
+            crop.width as usize,
+            crop.height as usize,
+            sigma,
+            amount,
+            &cancelled,
+        )
+        .unwrap();
+        crate::engine::apply_unsharp_mask_cancellable(
+            &mut expected_preview,
+            crop.width as usize,
+            crop.height as usize,
+            sigma,
+            amount,
+            &cancelled,
+        )
+        .unwrap();
+    }
+
+    let progress = ExportProgress::default();
+    let exported = photo
+        .render_export(rotation, crop, &engine, &transform, &progress, |v| v)
+        .unwrap();
+    assert_eq!(progress.rows(), crop.height);
+    let mut max_export_err = 0.0_f64;
+    for y in 0..crop.height {
+        for x in 0..crop.width {
+            let got = exported[(x, y)].0;
+            let exp = expected_export[(y * crop.width + x) as usize];
+            for c in 0..3 {
+                max_export_err = max_export_err.max((got[c] - exp[c]).abs());
+            }
+        }
+    }
+    assert!(
+        max_export_err < 1e-8,
+        "tiled export max_err={max_export_err:e}"
+    );
+
+    // Check 1:1 preview_region tiles straddling both 512 and 1536 seams.
+    for x0 in [0_i64, 496, 1516] {
+        let tw = 64_u32;
+        let region = PreviewRegion {
+            x: x0,
+            y: 0,
+            width: tw,
+            height: crop.height,
+            stride: 1,
+        };
+        let tile = photo
+            .preview_region(rotation, Some(crop), region, Some(&engine), &cancelled)
+            .unwrap();
+        for y in 0..crop.height {
+            for dx in 0..tw {
+                let gx = (x0 as u32 + dx).min(crop.width - 1);
+                let exp = encode_scan(expected_preview[(y * crop.width + gx) as usize])
+                    .map(|v| (255.0 * v.clamp(0.0, 1.0)).round() as u8);
+                let got = tile[(dx, y)].0;
+                assert_eq!([got[0], got[1], got[2]], exp, "1:1 seam ({gx}, {y})");
+            }
+        }
+    }
+
+    // Also exercise the `stride > 1` windowed camera diffusion path.
+    let strided_grid = SampleGrid {
+        rotation,
+        crop,
+        stride: 2,
+    };
+    let (sw, sh) = strided_grid.dimensions();
+    let mut strided_neg = photo
+        .sample_grid(strided_grid, CropRect::full(sw, sh), &cancelled)
+        .unwrap();
+    engine
+        .develop_negative_in_place_cancellable(
+            &mut strided_neg,
+            sw as usize,
+            sh as usize,
+            pixel_um * 2.0,
+            strided_grid.origin(0, 0),
+            &cancelled,
+        )
+        .unwrap();
+    let strided_raw = engine
+        .expose_and_diffuse_print_cancellable(
+            &strided_neg,
+            [0, 0, sw, sh],
+            [0, 0, sw, sh],
+            [sw, sh],
+            pixel_um * 2.0,
+            &cancelled,
+        )
+        .unwrap();
+    let strided_glare = strided_grid
+        .print_glare(&engine, CropRect::full(sw, sh), &cancelled)
+        .unwrap();
+    let mut strided_preview: Vec<[f64; 3]> = strided_raw
+        .iter()
+        .enumerate()
+        .map(|(idx, &raw)| {
+            let x = idx as u32 % sw;
+            let y = idx as u32 / sw;
+            engine.linear_output_from_print_raw(raw, strided_glare.as_ref().map(|g| g.amount(x, y)))
+        })
+        .collect();
+    if let Some((sigma, amount)) = engine.unsharp_mask() {
+        crate::engine::apply_unsharp_mask_cancellable(
+            &mut strided_preview,
+            sw as usize,
+            sh as usize,
+            sigma / 2.0,
+            amount,
+            &cancelled,
+        )
+        .unwrap();
+    }
+    let strided_tile = photo
+        .preview_region(
+            rotation,
+            Some(crop),
+            PreviewRegion {
+                x: 240,
+                y: 0,
+                width: 48,
+                height: sh,
+                stride: 2,
+            },
+            Some(&engine),
+            &cancelled,
+        )
+        .unwrap();
+    for y in 0..sh {
+        for dx in 0..48 {
+            let gx = 240 + dx;
+            let exp = encode_scan(strided_preview[(y * sw + gx) as usize])
+                .map(|v| (255.0 * v.clamp(0.0, 1.0)).round() as u8);
+            let got = strided_tile[(dx, y)].0;
+            assert_eq!([got[0], got[1], got[2]], exp, "stride=2 ({gx}, {y})");
+        }
+    }
+}
+
+#[test]
+fn high_megapixel_spatial_tile_scratch_stays_within_export_budget() {
+    use crate::engine::{DiffusionFilterFamily, DiffusionFilterSettings};
+
+    const BUDGET: u64 = 256 * 1024 * 1024;
+    let cinebloom_warm = DiffusionFilterSettings {
+        enabled: true,
+        family: DiffusionFilterFamily::CineBloom,
+        strength: 1.0,
+        spatial_scale: 1.5,
+        halo_warmth: 0.5,
+    };
+    let cinebloom_cool = DiffusionFilterSettings {
+        halo_warmth: -0.4,
+        ..cinebloom_warm
+    };
+
+    let configs = [
+        SpatialSettings {
+            camera_diffusion: cinebloom_warm,
+            ..SpatialSettings::default()
+        },
+        SpatialSettings {
+            enlarger_diffusion: cinebloom_cool,
+            ..SpatialSettings::default()
+        },
+        SpatialSettings {
+            camera_diffusion: cinebloom_warm,
+            enlarger_diffusion: cinebloom_cool,
+            grain_enabled: true,
+            print_glare_enabled: true,
+            ..SpatialSettings::default()
+        },
+    ];
+
+    for spatial in configs {
+        let engine = Engine::new(Settings {
+            spatial,
+            scanner: ScannerSettings {
+                unsharp_enabled: true,
+                unsharp_sigma: 1.8,
+                unsharp_amount: 0.8,
+                ..ScannerSettings::default()
+            },
+            ..Settings::default()
+        })
+        .unwrap();
+
+        // 24 MP, 60 MP, and 100 MP exports use OLS-aligned tiles within the 256 MiB scratch budget.
+        for [w, h] in [[6000, 4000], [9504, 6336], [11648, 8736]] {
+            let pixel_um = 36_000.0 / f64::from(w);
+            assert!(!engine.fits_single_pass_spatial_export([w, h], pixel_um, BUDGET));
+            let tile_bytes =
+                engine.spatial_tile_scratch_bytes([OLS_TILE_SIDE, OLS_TILE_SIDE], [w, h], pixel_um);
+            assert!(
+                tile_bytes <= BUDGET,
+                "{w}x{h}: tile_bytes={tile_bytes} exceeds {BUDGET}"
+            );
+        }
+    }
+
+    // Adding wide physical IIR stages (halation + scatter + DIR) reports their window footprint
+    // so `render_spatial_export` throttles concurrent tile workers to 1 while staying sub-GiB on 24 MP.
+    let all_stages = Engine::new(Settings {
+        spatial: SpatialSettings {
+            camera_diffusion: cinebloom_warm,
+            enlarger_diffusion: cinebloom_cool,
+            halation_enabled: true,
+            scatter_enabled: true,
+            dir_diffusion_enabled: true,
+            grain_enabled: true,
+            print_glare_enabled: true,
+            ..SpatialSettings::default()
+        },
+        ..Settings::default()
+    })
+    .unwrap();
+    let all_24mp =
+        all_stages.spatial_tile_scratch_bytes([OLS_TILE_SIDE, OLS_TILE_SIDE], [6000, 4000], 6.0);
+    assert_eq!((BUDGET / all_24mp).max(1), 1);
+    assert!(all_24mp < 900 * 1024 * 1024, "all_24mp={all_24mp}");
+
+    // Moderate-resolution camera diffusion that fits in Direct 2D FFT uses a single untiled pass.
+    let moderate = Engine::new(Settings {
+        spatial: SpatialSettings {
+            camera_diffusion: DiffusionFilterSettings {
+                enabled: true,
+                family: DiffusionFilterFamily::CineBloom,
+                strength: 0.75,
+                spatial_scale: 1.0,
+                halo_warmth: 0.0,
+            },
+            ..SpatialSettings::default()
+        },
+        ..Settings::default()
+    })
+    .unwrap();
+    assert!(moderate.fits_single_pass_spatial_export([2000, 1333], 18.0, BUDGET));
 }

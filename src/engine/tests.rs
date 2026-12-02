@@ -1404,11 +1404,111 @@ fn auto_exposure_scales_scene_input_without_print_compensation_cancellation() {
             assert!((a[c] - e[c]).abs() < 1e-12);
         }
     }
+}
 
-    for invalid_ev in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 2000.0, -2000.0] {
-        assert!(
-            Engine::new_with_exposure(Settings::default(), 0, invalid_ev).is_err(),
-            "expected error for auto_exposure_ev={invalid_ev}"
+#[test]
+fn exposure_controls_reject_values_outside_supported_ev_range() {
+    let settings = Settings::default();
+    for ev in [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        512.01,
+        -512.01,
+        1023.0,
+        -1023.0,
+    ] {
+        assert_eq!(
+            Engine::new_with_exposure(settings, 0, ev).err().as_deref(),
+            Some("Auto exposure is outside the supported range"),
         );
+        assert_eq!(
+            Engine::new(Settings {
+                camera_ev: ev,
+                ..settings
+            })
+            .err()
+            .as_deref(),
+            Some("Camera exposure is outside the supported range"),
+        );
+        assert_eq!(
+            Engine::new(Settings {
+                print_ev: ev,
+                ..settings
+            })
+            .err()
+            .as_deref(),
+            Some("Print exposure is outside the supported range"),
+        );
+    }
+
+    for ev in [-512.0, 512.0] {
+        let settings = Settings {
+            camera_ev: ev,
+            print_ev: ev,
+            ..settings
+        };
+        assert!(Engine::new_with_exposure(settings, 0, ev).is_ok());
+    }
+}
+
+#[test]
+fn extreme_finite_highlights_reach_maximum_film_density() {
+    use super::{DiffusionFilterFamily, DiffusionFilterSettings};
+
+    for (camera_ev, auto_ev, scene) in [
+        (500.0, 0.0, [4.0; 3]),
+        (0.0, 500.0, [4.0; 3]),
+        (512.0, 512.0, [1e200; 3]),
+        (20.0, 0.0, [1e305; 3]),
+        (0.0, 20.0, [1e305; 3]),
+        (0.0, 0.0, [f64::MAX; 3]),
+    ] {
+        let settings = Settings {
+            camera_ev,
+            ..Settings::default()
+        };
+        let engine = Engine::new_with_exposure(settings, 0, auto_ev).unwrap();
+        let log = engine.film_log_exposure(scene);
+        assert!(log.into_iter().all(f64::is_finite), "{log:?}");
+        let maximum = engine.negative_density([f64::MAX.log10(); 3]);
+        assert_ne!(maximum, engine.develop_negative([0.0; 3]));
+        assert_eq!(engine.develop_negative(scene), maximum);
+
+        // Ensure spatial stages (2D FFT camera diffusion, halation, scatter, DIR)
+        // never overflow saturated highlights into inf/NaN.
+        let spatial_engine = Engine::new_with_exposure(
+            Settings {
+                camera_ev,
+                spatial: SpatialSettings {
+                    camera_diffusion: DiffusionFilterSettings {
+                        enabled: true,
+                        family: DiffusionFilterFamily::BlackProMist,
+                        strength: 0.75,
+                        spatial_scale: 1.0,
+                        halo_warmth: 0.25,
+                    },
+                    halation_enabled: true,
+                    scatter_enabled: true,
+                    dir_diffusion_enabled: true,
+                    ..SpatialSettings::default()
+                },
+                ..Settings::default()
+            },
+            0,
+            auto_ev,
+        )
+        .unwrap();
+        let patch = vec![scene; 16];
+        let developed = spatial_engine.develop_negative_buffer(&patch, 4, 4, 20.0);
+        assert!(
+            developed.iter().flatten().all(|v| v.is_finite()),
+            "non-finite spatial output for camera_ev={camera_ev}, auto_ev={auto_ev}: {developed:?}"
+        );
+        for pixel in developed {
+            for c in 0..3 {
+                assert!((pixel[c] - maximum[c]).abs() < 1e-9);
+            }
+        }
     }
 }

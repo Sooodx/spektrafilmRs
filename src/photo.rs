@@ -1,6 +1,7 @@
 use crate::engine::{
-    Engine, GlareField, NegativeKey, OutputColorSpace, OutputTransform, SpatialOrigin,
-    apply_unsharp_mask_cancellable, check_cancelled, crop_channels, encode_scan, encode_srgb,
+    Engine, GlareField, MAX_MATERIALIZED_ENLARGER_PIXELS, NegativeKey, OLS_TILE_SIDE,
+    OutputColorSpace, OutputTransform, SpatialOrigin, apply_unsharp_mask_cancellable,
+    check_cancelled, crop_channels, encode_scan, encode_srgb,
 };
 use image::{
     DynamicImage, ImageBuffer, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Rgb,
@@ -9,7 +10,8 @@ use image::{
 use moxcms::{ColorProfile, DataColorSpace, Layout, ProfileText, ToneReprCurve, TransformOptions};
 use rayon::prelude::*;
 use std::{
-    io::Cursor,
+    fs::File,
+    io::{self, BufWriter, Cursor, Seek, SeekFrom, Write},
     path::Path,
     sync::{
         Arc, Mutex,
@@ -268,7 +270,7 @@ pub struct Photo {
 // Above the overview size, the per-pixel path avoids allocating a density buffer.
 const MAX_CACHED_PREVIEW_PIXELS: u64 = 800 * 800;
 const MAX_CACHED_DETAIL_PIXELS: u64 = 2_048 * 1_536;
-const MAX_BATCH_PADDED_PIXELS: u64 = 36_000_000;
+const MAX_BATCH_MATERIALIZED_PIXELS: u64 = 12_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PreviewNegativeKey {
@@ -420,7 +422,8 @@ impl SampleGrid {
 struct SpatialTilePlan {
     grid: SampleGrid,
     pixel_um: f64,
-    neg_pad: u32,
+    camera_pad: u32,
+    post_camera_neg_pad: u32,
     enlarger_pad: u32,
     scan_pad: u32,
     unsharp: Option<(f64, f64)>,
@@ -438,15 +441,24 @@ impl SpatialTilePlan {
         Self {
             grid,
             pixel_um,
-            neg_pad: engine.spatial_padding_px(pixel_um, dims),
+            camera_pad: engine.camera_diffusion_padding_px(pixel_um, dims),
+            post_camera_neg_pad: engine.post_camera_spatial_padding_px(pixel_um),
             enlarger_pad: engine.enlarger_diffusion_padding_px(pixel_um, dims),
             scan_pad: unsharp.map_or(0, |(sigma, _)| engine.unsharp_padding_px(sigma)),
             unsharp,
         }
     }
 
+    fn neg_pad(self) -> u32 {
+        self.camera_pad.saturating_add(self.post_camera_neg_pad)
+    }
+
+    fn local_pad(self) -> u32 {
+        self.post_camera_neg_pad.saturating_add(self.scan_pad)
+    }
+
     fn total_pad(self) -> u32 {
-        self.neg_pad
+        self.neg_pad()
             .saturating_add(self.enlarger_pad)
             .saturating_add(self.scan_pad)
     }
@@ -642,7 +654,7 @@ impl ExportFormat {
 const EXPORT_WRITING: u8 = 0;
 const EXPORT_CANCELLED: u8 = 1;
 const EXPORT_COMMITTING: u8 = 2;
-const CANCELLED: &str = "已取消导出";
+const CANCELLED: &str = "导出已取消";
 
 #[derive(Default)]
 pub struct ExportProgress {
@@ -698,6 +710,86 @@ impl ExportProgress {
             .map(|_| ())
             .map_err(|_| CANCELLED.into())
     }
+}
+
+struct CancellableWriter<'a, W: Write> {
+    inner: BufWriter<W>,
+    progress: &'a ExportProgress,
+}
+
+impl<'a, W: Write> CancellableWriter<'a, W> {
+    fn encode(
+        writer: W,
+        progress: &'a ExportProgress,
+        encode: impl FnOnce(&mut Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut writer = Self {
+            inner: BufWriter::new(writer),
+            progress,
+        };
+        let result = encode(&mut writer).and_then(|()| writer.flush().map_err(|e| e.to_string()));
+        // Dropping a BufWriter would try to write any pending bytes after cancellation.
+        let _ = writer.inner.into_parts();
+        progress.check_cancelled()?;
+        result
+    }
+
+    fn check_cancelled(&self) -> io::Result<()> {
+        if self.progress.is_cancelled() {
+            return Err(io::Error::other(CANCELLED));
+        }
+        Ok(())
+    }
+}
+
+impl<W: Write> Write for CancellableWriter<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.check_cancelled()?;
+        let buffered = self.inner.buffer().len();
+        if buffered != 0 && bytes.len() > self.inner.capacity() - buffered {
+            // BufWriter can flush old bytes and write new bytes in one call.
+            self.inner.flush()?;
+            self.check_cancelled()?;
+        }
+        self.inner.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.check_cancelled()?;
+        self.inner.flush()
+    }
+}
+
+impl<W: Write + Seek> Seek for CancellableWriter<'_, W> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.check_cancelled()?;
+        self.inner.seek(position)
+    }
+}
+
+fn persist_export(
+    path: &Path,
+    replace_existing: bool,
+    progress: &ExportProgress,
+    before_commit: impl FnOnce() -> Result<(), String>,
+    encode: impl FnOnce(&mut File) -> Result<(), String>,
+) -> Result<(), String> {
+    progress.check_cancelled()?;
+    let directory = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut output = NamedTempFile::new_in(directory).map_err(|e| e.to_string())?;
+    encode(output.as_file_mut())?;
+    progress.begin_commit()?;
+    before_commit()?;
+    if replace_existing {
+        output.persist(path)
+    } else {
+        output.persist_noclobber(path)
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn decode_srgb(v: f32) -> f32 {
@@ -1368,12 +1460,14 @@ impl Photo {
         }
 
         let pad = plan.total_pad();
+        let local_pad = plan.local_pad();
         let padded_pixels = |rect: CropRect| rect.padded(pad, dims).pixels();
+        let materialized_pixels = |rect: CropRect| rect.padded(local_pad, dims).pixels();
         if let Some(union) = interiors
             .iter()
             .map(|&(_, rect)| rect)
             .reduce(CropRect::union)
-            && padded_pixels(union) > MAX_BATCH_PADDED_PIXELS
+            && materialized_pixels(union) > MAX_BATCH_MATERIALIZED_PIXELS
         {
             // Keep adjacent rows together when the viewport exceeds the batch limit.
             interiors.sort_by_key(|&(_, rect)| (rect.y, rect.x));
@@ -1385,7 +1479,7 @@ impl Photo {
             let mut count = 1;
             for &(_, rect) in &remaining[1..] {
                 let candidate = union.union(rect);
-                if padded_pixels(candidate) > MAX_BATCH_PADDED_PIXELS {
+                if materialized_pixels(candidate) > MAX_BATCH_MATERIALIZED_PIXELS {
                     break;
                 }
                 union = candidate;
@@ -1503,22 +1597,74 @@ impl Photo {
                 return Some(densities);
             }
         }
-        let neg_rect = enlarger_rect.padded(plan.neg_pad, (width, height));
-        let densities = self.sample_grid(grid, neg_rect, cancelled)?;
-        let densities = Arc::new(engine.develop_negative_tile_cancellable(
-            densities,
-            [neg_rect.x, neg_rect.y, neg_rect.width, neg_rect.height],
-            [
-                enlarger_rect.x,
-                enlarger_rect.y,
-                enlarger_rect.width,
-                enlarger_rect.height,
-            ],
-            [width, height],
-            plan.pixel_um,
-            grid.origin(0, 0),
-            cancelled,
-        )?);
+        let densities = if plan.camera_pad > 0 {
+            let post_cam_rect = enlarger_rect.padded(plan.post_camera_neg_pad, (width, height));
+            let post_cam_arr = [
+                post_cam_rect.x,
+                post_cam_rect.y,
+                post_cam_rect.width,
+                post_cam_rect.height,
+            ];
+            let raw = if grid.stride == 1 {
+                engine.diffuse_camera_windowed_cancellable(
+                    post_cam_arr,
+                    [width, height],
+                    plan.pixel_um,
+                    cancelled,
+                    |_, cancelled| check_cancelled(cancelled).ok(),
+                    |(), sx, sy| engine.film_raw_exposure(grid.sample(&self.linear, sx, sy)),
+                )?
+            } else {
+                engine.diffuse_camera_windowed_cancellable(
+                    post_cam_arr,
+                    [width, height],
+                    plan.pixel_um,
+                    cancelled,
+                    |[wx, wy, ww, wh], cancelled| {
+                        let win_rect = CropRect {
+                            x: wx,
+                            y: wy,
+                            width: ww,
+                            height: wh,
+                        };
+                        let mut samples = self.sample_grid(grid, win_rect, cancelled)?;
+                        engine.map_film_raw_exposure_in_place(&mut samples, cancelled)?;
+                        Some((win_rect, samples))
+                    },
+                    |(win_rect, samples), sx, sy| samples[win_rect.pixel_index(sx, sy)],
+                )?
+            };
+            Arc::new(engine.develop_post_camera_tile_cancellable(
+                raw,
+                post_cam_arr,
+                [
+                    enlarger_rect.x,
+                    enlarger_rect.y,
+                    enlarger_rect.width,
+                    enlarger_rect.height,
+                ],
+                plan.pixel_um,
+                grid.origin(0, 0),
+                cancelled,
+            )?)
+        } else {
+            let neg_rect = enlarger_rect.padded(plan.post_camera_neg_pad, (width, height));
+            let densities = self.sample_grid(grid, neg_rect, cancelled)?;
+            Arc::new(engine.develop_negative_tile_cancellable(
+                densities,
+                [neg_rect.x, neg_rect.y, neg_rect.width, neg_rect.height],
+                [
+                    enlarger_rect.x,
+                    enlarger_rect.y,
+                    enlarger_rect.width,
+                    enlarger_rect.height,
+                ],
+                [width, height],
+                plan.pixel_um,
+                grid.origin(0, 0),
+                cancelled,
+            )?)
+        };
         if let Some(key) = key {
             self.detail_negatives
                 .lock()
@@ -1538,25 +1684,55 @@ impl Photo {
     ) -> Option<SpatialTile> {
         let grid = plan.grid;
         let dims = grid.dimensions();
-        let enlarger_rect = interior.padded(plan.enlarger_pad, dims);
-        let densities =
-            self.develop_tile_negative(plan, enlarger_rect, engine, cancelled, cache_negative)?;
         let stage = if engine.has_active_enlarger_diffusion() {
-            let print_raw = engine.expose_and_diffuse_print_cancellable(
-                &densities,
-                [
-                    enlarger_rect.x,
-                    enlarger_rect.y,
-                    enlarger_rect.width,
-                    enlarger_rect.height,
-                ],
-                [interior.x, interior.y, interior.width, interior.height],
-                [dims.0, dims.1],
-                plan.pixel_um,
-                cancelled,
-            )?;
+            let enlarger_rect = interior.padded(plan.enlarger_pad, dims);
+            let print_raw = if enlarger_rect.pixels() <= MAX_MATERIALIZED_ENLARGER_PIXELS {
+                let densities = self.develop_tile_negative(
+                    plan,
+                    enlarger_rect,
+                    engine,
+                    cancelled,
+                    cache_negative,
+                )?;
+                engine.expose_and_diffuse_print_owned_cancellable(
+                    densities,
+                    [
+                        enlarger_rect.x,
+                        enlarger_rect.y,
+                        enlarger_rect.width,
+                        enlarger_rect.height,
+                    ],
+                    [interior.x, interior.y, interior.width, interior.height],
+                    [dims.0, dims.1],
+                    plan.pixel_um,
+                    cancelled,
+                )?
+            } else {
+                engine.diffuse_enlarger_windowed_cancellable(
+                    [interior.x, interior.y, interior.width, interior.height],
+                    [dims.0, dims.1],
+                    plan.pixel_um,
+                    cancelled,
+                    |[wx, wy, ww, wh], cancelled| {
+                        let win_rect = CropRect {
+                            x: wx,
+                            y: wy,
+                            width: ww,
+                            height: wh,
+                        };
+                        let densities =
+                            self.develop_tile_negative(plan, win_rect, engine, cancelled, false)?;
+                        let mut print_raw = Arc::unwrap_or_clone(densities);
+                        engine.map_print_linear_exposure_in_place(&mut print_raw, cancelled)?;
+                        Some((win_rect, print_raw))
+                    },
+                    |(win_rect, print_raw), sx, sy| print_raw[win_rect.pixel_index(sx, sy)],
+                )?
+            };
             SpatialTileStage::PrintRaw(print_raw)
         } else {
+            let densities =
+                self.develop_tile_negative(plan, interior, engine, cancelled, cache_negative)?;
             SpatialTileStage::Negative(densities)
         };
         Some(SpatialTile {
@@ -1613,12 +1789,30 @@ impl Photo {
         if format == ExportFormat::Jpeg && rect.width.max(rect.height) > u32::from(u16::MAX) {
             return Err("JPEG 的宽和高不能超过 65535 像素".into());
         }
-        progress.check_cancelled()?;
-        let directory = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let mut output = NamedTempFile::new_in(directory).map_err(|e| e.to_string())?;
+        persist_export(path, replace_existing, progress, before_commit, |writer| {
+            self.write_export(
+                writer,
+                engine,
+                format,
+                color_space,
+                rotation,
+                rect,
+                progress,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_export(
+        &self,
+        writer: impl Write + Seek,
+        engine: &Engine,
+        format: ExportFormat,
+        color_space: OutputColorSpace,
+        rotation: Rotation,
+        rect: CropRect,
+        progress: &ExportProgress,
+    ) -> Result<(), String> {
         let transform = engine.output_transform(color_space, !format.is_linear());
         let profile = || {
             output_profile(color_space, format.is_linear())
@@ -1631,52 +1825,43 @@ impl Photo {
             rect.height,
             color_space == OutputColorSpace::Srgb && !format.is_linear(),
         );
-        match format {
+        CancellableWriter::encode(writer, progress, |writer| match format {
             ExportFormat::Tiff16 => {
                 let rgb =
                     self.render_export(rotation, rect, engine, &transform, progress, |v| {
                         (65535. * v.clamp(0., 1.)).round() as u16
                     })?;
-                exif.write_tiff::<RGB16>(output.as_file_mut(), &profile()?, rgb.as_raw())
-                    .map_err(|e| e.to_string())?;
+                exif.write_tiff::<RGB16>(writer, &profile()?, rgb.as_raw())
+                    .map_err(|e| e.to_string())
             }
             ExportFormat::Tiff32F => {
                 let rgb =
                     self.render_export(rotation, rect, engine, &transform, progress, |v| v as f32)?;
                 validate_float_export(&rgb)?;
-                exif.write_tiff::<RGB32Float>(output.as_file_mut(), &profile()?, rgb.as_raw())
-                    .map_err(|e| e.to_string())?;
+                exif.write_tiff::<RGB32Float>(writer, &profile()?, rgb.as_raw())
+                    .map_err(|e| e.to_string())
             }
             ExportFormat::Exr => {
                 let rgb =
                     self.render_export(rotation, rect, engine, &transform, progress, |v| v as f32)?;
                 validate_float_export(&rgb)?;
-                openexr::encode(output.as_file_mut(), &rgb, color_space, progress)?;
+                openexr::encode(writer, &rgb, color_space)
             }
             ExportFormat::Jpeg => {
                 let rgb =
                     self.render_export(rotation, rect, engine, &transform, progress, |v| {
                         (255. * v.clamp(0., 1.)).round() as u8
                     })?;
-                let mut encoder = JpegEncoder::new_with_quality(output.as_file_mut(), 95);
+                let mut encoder = JpegEncoder::new_with_quality(writer, 95);
                 encoder
                     .set_icc_profile(profile()?)
                     .map_err(|e| e.to_string())?;
                 encoder
                     .set_exif_metadata(exif.jpeg_metadata()?)
                     .map_err(|e| e.to_string())?;
-                encoder.encode_image(&rgb).map_err(|e| e.to_string())?;
+                encoder.encode_image(&rgb).map_err(|e| e.to_string())
             }
-        }
-        progress.begin_commit()?;
-        before_commit()?;
-        if replace_existing {
-            output.persist(path)
-        } else {
-            output.persist_noclobber(path)
-        }
-        .map_err(|e| e.to_string())?;
-        Ok(())
+        })
     }
 
     fn render_export<T: image::Primitive + Send>(
@@ -1742,11 +1927,25 @@ impl Photo {
         let crop = grid.crop;
         let plan = SpatialTilePlan::new(grid, self.full_pixel_size_um(engine), engine);
         let total_pad = plan.total_pad();
-        let base = (total_pad.saturating_mul(2)).clamp(512, 2048);
+        let local_pad = plan.local_pad();
+        let diffusion_pad = plan.camera_pad.max(plan.enlarger_pad);
+        let single_pass_fits = engine.fits_single_pass_spatial_export(
+            [crop.width, crop.height],
+            plan.pixel_um,
+            SCRATCH_BUDGET_BYTES,
+        );
+        let base = if diffusion_pad > 0 && !single_pass_fits {
+            OLS_TILE_SIDE
+        } else {
+            (total_pad.saturating_mul(2)).clamp(512, 2048)
+        };
         let tile_side = |size: u32| {
-            if total_pad >= size.saturating_sub(base) {
-                // When padding reaches almost across an axis, render that axis
-                // in one pass to avoid nearly identical padded buffers.
+            if size <= base
+                || local_pad >= size.saturating_sub(base)
+                || (single_pass_fits && diffusion_pad.saturating_mul(3) >= size)
+            {
+                // Render the axis in one pass when materialized halo reaches across it,
+                // or when large-radius diffusion fits in a single Direct 2D FFT within budget.
                 size
             } else {
                 base
@@ -1790,14 +1989,9 @@ impl Photo {
         }
 
         // Developed pixels, DIR silver densities, and filter scratch. Limit
-        // concurrent tiles according to their padded footprint.
-        let padded_side =
-            |tile: u32, size| tile.saturating_add(total_pad.saturating_mul(2)).min(size);
+        // concurrent tiles according to their actual materialized + FFT footprint.
         let tile_bytes = engine.spatial_tile_scratch_bytes(
-            [
-                padded_side(tile_width, crop.width),
-                padded_side(tile_height, crop.height),
-            ],
+            [tile_width, tile_height],
             [crop.width, crop.height],
             plan.pixel_um,
         );

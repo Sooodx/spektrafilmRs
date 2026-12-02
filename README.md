@@ -81,6 +81,8 @@ sudo apt install build-essential pkg-config libraw-dev \
 - 通过 `vcpkg` 安装 LibRaw：`vcpkg install libraw:x64-windows`（并设置 `VCPKG_ROOT` 或 `LIBRAW_DIR` 环境变量）；
 - 构建脚本 [src/photo/build.rs](src/photo/build.rs) 会自动发现 `LIBRAW_DIR` / `vcpkg` 中的头文件与 `raw_r.lib`（也可手动指定 `LIBRAW_INCLUDE_DIR`、`LIBRAW_LIB_DIR`、`LIBRAW_LIB_NAME`、`LIBRAW_STATIC`）。动态链接运行时请将 `raw_r.dll` 放在可执行文件同目录或 `PATH` 中。
 
+设置 `LIBRAW_STATIC=1` 以静态链接 LibRaw。使用 `LIBRAW_DIR` 或 `vcpkg` 时，构建脚本会读取可用的 LibRaw `.pc` 文件。可通过 `LIBRAW_STATIC_LIBS=jpeg,lcms2,z,gomp` 补充依赖库，支持以逗号或空白分隔的库名，也支持 `-lfoo` 形式。
+
 ### 编译与启动
 建议使用 `--release` 模式运行，以获得完整的多核并行与 SIMD 渲染性能：
 

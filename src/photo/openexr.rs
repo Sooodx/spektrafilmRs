@@ -1,4 +1,4 @@
-use std::io::{self, BufRead, BufWriter, Seek, SeekFrom, Write};
+use std::io::{BufRead, Seek, Write};
 
 use exr::{
     meta::attribute::Chromaticities,
@@ -11,8 +11,19 @@ use image::{Rgb, Rgb32FImage};
 use moxcms::{ColorProfile, Matrix3d, Vector3d, XyY};
 use rayon::prelude::*;
 
-use super::{CANCELLED, ExportProgress, InputColor, NON_FINITE_INPUT, TRANSPARENT_INPUT};
+use super::{CancellableWriter, InputColor, NON_FINITE_INPUT, TRANSPARENT_INPUT};
 use crate::engine::OutputColorSpace;
+
+const INVALID_COVERAGE: &str = "OpenEXR 像素块不完整或存在重复覆盖";
+
+struct DecodedPixels {
+    rgb: Rgb32FImage,
+    coverage: Vec<u64>,
+    written_pixels: usize,
+    invalid_coverage: bool,
+    non_finite: bool,
+    transparent: bool,
+}
 
 fn chromaticities(color_space: OutputColorSpace) -> Chromaticities {
     let [red, green, blue, white] = color_space
@@ -41,6 +52,9 @@ pub(super) fn decode(reader: impl BufRead + Seek) -> Result<(Rgb32FImage, InputC
     image::Limits::default()
         .reserve_buffer(width, height, image::ColorType::Rgb32F)
         .map_err(|e| e.to_string())?;
+    let total_pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or(INVALID_COVERAGE)?;
 
     let mut bits_per_channel = 16;
     for channel in &header.channels.list {
@@ -59,24 +73,48 @@ pub(super) fn decode(reader: impl BufRead + Seek) -> Result<(Rgb32FImage, InputC
         .no_deep_data()
         .largest_resolution_level()
         .rgba_channels(
-            |_, _| (Rgb32FImage::new(width, height), false, false),
-            |(pixels, non_finite, transparent), position, (r, g, b, a): (f32, f32, f32, f32)| {
-                *non_finite |= [r, g, b, a].into_iter().any(|v| !v.is_finite());
-                *transparent |= a != 1.0;
-                pixels.put_pixel(position.x() as u32, position.y() as u32, Rgb([r, g, b]));
+            |_, _| DecodedPixels {
+                rgb: Rgb32FImage::new(width, height),
+                coverage: vec![0_u64; total_pixels.div_ceil(64)],
+                written_pixels: 0,
+                invalid_coverage: false,
+                non_finite: false,
+                transparent: false,
+            },
+            move |pixels, Vec2(x, y), (r, g, b, a): (f32, f32, f32, f32)| {
+                if x >= width as usize || y >= height as usize {
+                    pixels.invalid_coverage = true;
+                    return;
+                }
+                let index = y * width as usize + x;
+                let bit = 1_u64 << (index % 64);
+                let word = &mut pixels.coverage[index / 64];
+                if *word & bit != 0 {
+                    pixels.invalid_coverage = true;
+                } else {
+                    *word |= bit;
+                    pixels.written_pixels += 1;
+                }
+                pixels.non_finite |= [r, g, b, a].into_iter().any(|v| !v.is_finite());
+                pixels.transparent |= a != 1.0;
+                pixels.rgb.put_pixel(x as u32, y as u32, Rgb([r, g, b]));
             },
         )
         .first_valid_layer()
         .all_attributes()
         .from_chunks(chunks)
         .map_err(|e| e.to_string())?;
-    let (mut rgb, non_finite, transparent) = image.layer_data.channel_data.pixels;
-    if non_finite {
+    let pixels = image.layer_data.channel_data.pixels;
+    if pixels.invalid_coverage || pixels.written_pixels != total_pixels {
+        return Err(INVALID_COVERAGE.into());
+    }
+    if pixels.non_finite {
         return Err(NON_FINITE_INPUT.into());
     }
-    if transparent {
+    if pixels.transparent {
         return Err(TRANSPARENT_INPUT.into());
     }
+    let mut rgb = pixels.rgb;
 
     let name = if let Some(tag) = image.attributes.chromaticities {
         if tag != chromaticities(OutputColorSpace::Srgb) {
@@ -166,10 +204,9 @@ fn to_linear_srgb(source: Chromaticities) -> Result<Matrix3d, String> {
 }
 
 pub(super) fn encode(
-    writer: impl Write + Seek,
+    writer: &mut CancellableWriter<'_, impl Write + Seek>,
     rgb: &Rgb32FImage,
     color_space: OutputColorSpace,
-    progress: &ExportProgress,
 ) -> Result<(), String> {
     let size = (rgb.width() as usize, rgb.height() as usize);
     let channels = SpecificChannels::rgb(|position: Vec2<usize>| {
@@ -178,45 +215,5 @@ pub(super) fn encode(
     });
     let mut image = Image::from_encoded_channels(size, Encoding::SMALL_LOSSLESS, channels);
     image.attributes.chromaticities = Some(chromaticities(color_space));
-    let mut writer = CancellableWriter {
-        inner: BufWriter::new(writer),
-        progress,
-    };
-    let result = image.write().to_buffered(&mut writer);
-    progress.check_cancelled()?;
-    result.map_err(|e| e.to_string())?;
-    writer.flush().map_err(|e| e.to_string())
-}
-
-struct CancellableWriter<'a, W> {
-    inner: W,
-    progress: &'a ExportProgress,
-}
-
-impl<W> CancellableWriter<'_, W> {
-    fn check_cancelled(&self) -> io::Result<()> {
-        if self.progress.is_cancelled() {
-            return Err(io::Error::other(CANCELLED));
-        }
-        Ok(())
-    }
-}
-
-impl<W: Write> Write for CancellableWriter<'_, W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.check_cancelled()?;
-        self.inner.write(bytes)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.check_cancelled()?;
-        self.inner.flush()
-    }
-}
-
-impl<W: Seek> Seek for CancellableWriter<'_, W> {
-    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
-        self.check_cancelled()?;
-        self.inner.seek(position)
-    }
+    image.write().to_buffered(writer).map_err(|e| e.to_string())
 }
