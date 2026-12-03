@@ -3,6 +3,8 @@
 use rayon::prelude::*;
 use std::{ops::Range, sync::atomic::AtomicBool};
 
+use crate::photo::CropRect;
+
 use super::{
     Channels, FilmCalibration, SpatialOrigin, SpatialSettings, check_cancelled,
     rng::{GLARE_STREAM, Rng},
@@ -142,6 +144,13 @@ pub(crate) struct GlareField {
 }
 
 impl GlareField {
+    pub(super) fn scratch_bytes(rect: CropRect, dims: (u32, u32)) -> u64 {
+        let padded = rect.padded(filter_padding(GLARE_BLUR_PX), dims);
+        let retained = rect.pixels() * size_of::<f64>() as u64;
+        padded.pixels() * (2 * size_of::<f64>()) as u64
+            + retained.max(fir_worker_scratch_bytes(padded.width, padded.height))
+    }
+
     pub(super) fn new_cancellable(
         settings: SpatialSettings,
         seed: u64,
@@ -355,6 +364,17 @@ pub(super) fn gaussian_filter_2d_channel_cancellable(
     }
 }
 
+fn fir_worker_scratch_bytes(width: u32, height: u32) -> u64 {
+    u64::from(width) * (rayon::current_num_threads().min(height as usize) * size_of::<f64>()) as u64
+}
+
+pub(super) fn gaussian_worker_scratch_bytes(width: u32, height: u32) -> u64 {
+    let yvv_strips = u64::from(width.div_ceil(YVV_STRIP_WIDTH as u32))
+        * (u64::from(height) * size_of::<&mut [f64]>() as u64
+            + size_of::<Vec<&mut [f64]>>() as u64);
+    yvv_strips.max(fir_worker_scratch_bytes(width, height))
+}
+
 pub(crate) fn apply_unsharp_mask_cancellable(
     pixels: &mut [Channels],
     width: usize,
@@ -500,6 +520,8 @@ impl Yvv {
     }
 }
 
+const YVV_STRIP_WIDTH: usize = 64;
+
 fn yvv_filter_cancellable(
     data: &[f64],
     width: usize,
@@ -528,14 +550,13 @@ fn yvv_filter_cancellable(
 
     // Borrow disjoint strips from each row. Each worker keeps its column
     // states in cache and sweeps the original pixels in place.
-    const STRIP_WIDTH: usize = 64;
     let height = output.len() / width;
-    let mut strips: Vec<_> = (0..width.div_ceil(STRIP_WIDTH))
+    let mut strips: Vec<_> = (0..width.div_ceil(YVV_STRIP_WIDTH))
         .map(|_| Vec::with_capacity(height))
         .collect();
     for row in output.chunks_exact_mut(width) {
         check_cancelled(cancelled).ok()?;
-        for (strip, subrow) in strips.iter_mut().zip(row.chunks_mut(STRIP_WIDTH)) {
+        for (strip, subrow) in strips.iter_mut().zip(row.chunks_mut(YVV_STRIP_WIDTH)) {
             strip.push(subrow);
         }
     }
@@ -543,7 +564,7 @@ fn yvv_filter_cancellable(
         .into_par_iter()
         .try_for_each(|mut strip| {
             check_cancelled(cancelled)?;
-            let mut states = [[0.0; 3]; STRIP_WIDTH];
+            let mut states = [[0.0; 3]; YVV_STRIP_WIDTH];
             for (state, &sample) in states.iter_mut().zip(strip[0].iter()) {
                 *state = [sample; 3];
             }

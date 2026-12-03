@@ -208,9 +208,15 @@ fn rotated_jpeg_exports_upright_with_all_metadata() {
                 match (format, tiff.read_image().unwrap()) {
                     (ExportFormat::Tiff16, DecodingResult::U16(pixels)) => {
                         let expected = photo
-                            .render_export(rotation, crop, &engine, &output, &progress, |value| {
-                                (65535. * value.clamp(0., 1.)).round() as u16
-                            })
+                            .render_export(
+                                rotation,
+                                crop,
+                                &engine,
+                                &output,
+                                &progress,
+                                &std::env::temp_dir(),
+                                |value| (65535. * value.clamp(0., 1.)).round() as u16,
+                            )
                             .unwrap();
                         assert_eq!(&pixels, expected.as_raw());
                         let decoded = DynamicImage::from_decoder(image_tiff).unwrap().into_rgb16();
@@ -218,9 +224,15 @@ fn rotated_jpeg_exports_upright_with_all_metadata() {
                     }
                     (ExportFormat::Tiff32F, DecodingResult::F32(pixels)) => {
                         let expected = photo
-                            .render_export(rotation, crop, &engine, &output, &progress, |value| {
-                                value as f32
-                            })
+                            .render_export(
+                                rotation,
+                                crop,
+                                &engine,
+                                &output,
+                                &progress,
+                                &std::env::temp_dir(),
+                                |value| value as f32,
+                            )
                             .unwrap();
                         assert_eq!(&pixels, expected.as_raw());
                         let decoded = DynamicImage::from_decoder(image_tiff)

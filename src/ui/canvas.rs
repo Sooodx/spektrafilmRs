@@ -322,6 +322,12 @@ pub(super) struct CanvasState {
 }
 
 impl CanvasState {
+    pub(super) fn cancel_running(&self) {
+        if let Some(job) = &self.running {
+            job.cancelled.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn images(&self, mode: ViewMode) -> &HashMap<Tile, Arc<RenderImage>> {
         match mode {
             ViewMode::Original => &self.original,
@@ -656,7 +662,10 @@ impl Darkroom {
     }
 
     pub(super) fn start_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.canvas.running.is_some() || self.loads.pending().is_some() {
+        if self.canvas.running.is_some()
+            || self.loads.pending().is_some()
+            || matches!(self.export, super::ExportState::Running { .. })
+        {
             return;
         }
         let Some(loaded) = &self.photo else { return };

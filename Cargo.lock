@@ -4940,6 +4940,7 @@ dependencies = [
  "same-file",
  "serde",
  "serde_json",
+ "sysinfo",
  "tempfile",
  "tiff",
 ]

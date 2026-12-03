@@ -15,6 +15,7 @@ moxcms = { version = "0.8.1", features = ["extended_range", "in_place"] }
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+sysinfo = { version = "0.31.4", default-features = false, features = ["system"] }
 tempfile = "3"
 tiff = "0.11.3"
 

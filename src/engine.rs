@@ -11,7 +11,7 @@ mod spatial;
 #[cfg(test)]
 mod tests;
 
-use crate::photo::MeteringMethod;
+use crate::photo::{CropRect, MeteringMethod};
 use rayon::prelude::*;
 use std::array;
 use std::borrow::Cow;
@@ -19,7 +19,9 @@ use std::f64::consts::LN_10;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub(crate) use diffusion::OLS_TILE_SIDE;
+pub(crate) use diffusion::{
+    MAX_CACHED_SAMPLE_BLOCKS, OLS_TILE_HEIGHT, OLS_TILE_SIDE, SAMPLE_BLOCK_SIDE,
+};
 pub(crate) use spatial::GlareField;
 pub(crate) use spatial::apply_unsharp_mask_cancellable;
 
@@ -1124,6 +1126,22 @@ impl Engine {
             .has_active_enlarger_diffusion(self.output_path())
     }
 
+    fn active_camera_diffusion(&self) -> DiffusionFilterSettings {
+        if self.spatial.has_active_camera_diffusion() {
+            self.spatial.camera_diffusion
+        } else {
+            DiffusionFilterSettings::default()
+        }
+    }
+
+    fn active_enlarger_diffusion(&self) -> DiffusionFilterSettings {
+        if self.has_active_enlarger_diffusion() {
+            self.spatial.enlarger_diffusion
+        } else {
+            DiffusionFilterSettings::default()
+        }
+    }
+
     pub fn has_spatial_effects(&self) -> bool {
         self.has_active_film_spatial_effects()
             || self.has_active_enlarger_diffusion()
@@ -1195,83 +1213,155 @@ impl Engine {
             .saturating_add(self.post_camera_spatial_padding_px(pixel_size_um))
     }
 
+    /// Peak working buffers for scratch-file preparation and for final rendering.
+    /// The two passes run in sequence and have separate sample caches.
     pub(crate) fn spatial_tile_scratch_bytes(
         &self,
-        interior_dims: [u32; 2],
+        interior: CropRect,
         full_dims: [u32; 2],
         pixel_um: f64,
-    ) -> u64 {
+        separate_optical_stages: bool,
+    ) -> (u64, u64) {
         let [fw, fh] = full_dims;
-        let padded_dims = |[w, h]: [u32; 2], pad: u32| {
-            [
-                w.saturating_add(pad.saturating_mul(2)).min(fw),
-                h.saturating_add(pad.saturating_mul(2)).min(fh),
-            ]
-        };
-        let area = |[w, h]: [u32; 2]| u64::from(w) * u64::from(h);
         let scan_pad = self
             .unsharp_mask()
             .map_or(0, |(sigma, _)| self.unsharp_padding_px(sigma));
-        let scan_dims = padded_dims(interior_dims, scan_pad);
-        let scan_pixels = area(scan_dims);
+        let scan_rect = interior.padded(scan_pad, (fw, fh));
+        let scan_dims = [scan_rect.width, scan_rect.height];
+        let scan_bytes = scan_rect.pixels() * size_of::<Channels>() as u64;
         let post_cam_pad = self.post_camera_spatial_padding_px(pixel_um);
-
-        let neg_stage_bytes = |target_dims: [u32; 2]| -> u64 {
-            let post_cam_dims = padded_dims(target_dims, post_cam_pad);
-            let post_cam_pixels = area(post_cam_dims);
-            let film_bytes = post_cam_pixels
-                * if self.spatial.has_active_dir_diffusion() {
-                    80
-                } else {
-                    64
-                };
-            let cam_bytes = if self.spatial.has_active_camera_diffusion() {
-                post_cam_pixels * 24
-                    + diffusion::scratch_bytes(
-                        post_cam_dims,
-                        self.spatial.camera_diffusion,
-                        pixel_um,
-                        full_dims,
-                    )
-            } else {
-                0
-            };
-            film_bytes.max(cam_bytes)
+        let cache_bytes = diffusion::sample_cache_bytes(full_dims, MAX_CACHED_SAMPLE_BLOCKS as u64);
+        let cam_cache = if self.spatial.has_active_camera_diffusion() {
+            cache_bytes
+        } else {
+            0
         };
 
-        let mut bytes = if self.has_active_enlarger_diffusion() {
-            let enlarger_pad = self.enlarger_diffusion_padding_px(pixel_um, full_dims);
-            let enlarger_dims = padded_dims(scan_dims, enlarger_pad);
-            let enlarger_pixels = area(enlarger_dims);
-            if enlarger_pixels <= MAX_MATERIALIZED_ENLARGER_PIXELS {
-                neg_stage_bytes(enlarger_dims).max(
-                    enlarger_pixels * 24
-                        + diffusion::scratch_bytes(
-                            enlarger_dims,
-                            self.spatial.enlarger_diffusion,
-                            pixel_um,
-                            full_dims,
-                        ),
-                )
-            } else {
-                let win_dims = [1023.min(fw).max(1), 1023.min(fh).max(1)];
-                (scan_pixels * 24
-                    + diffusion::scratch_bytes(
-                        scan_dims,
-                        self.spatial.enlarger_diffusion,
+        let neg_stage_bytes = |post_cam_rect: CropRect| {
+            let film_bytes = self.film_stage_scratch_bytes(post_cam_rect);
+            if self.spatial.has_active_camera_diffusion() {
+                let cam_bytes = post_cam_rect.pixels() * size_of::<Channels>() as u64
+                    + diffusion::windowed_scratch_bytes(
+                        [post_cam_rect.width, post_cam_rect.height],
+                        self.active_camera_diffusion(),
                         pixel_um,
                         full_dims,
+                        0,
+                    );
+                (film_bytes + cache_bytes).max(cam_bytes)
+            } else {
+                film_bytes
+            }
+        };
+
+        let finish = self.spatial_export_finish_bytes(scan_rect, full_dims);
+        if separate_optical_stages {
+            // Scratch I/O uses one packed block alongside the exposure pixels.
+            let block_bytes = diffusion::sample_cache_bytes(full_dims, 1);
+            let prepare = neg_stage_bytes(interior.padded(post_cam_pad, (fw, fh)))
+                .max(interior.pixels() * size_of::<Channels>() as u64 + cache_bytes + block_bytes);
+            let render = scan_bytes
+                + diffusion::windowed_scratch_bytes(
+                    scan_dims,
+                    self.active_enlarger_diffusion(),
+                    pixel_um,
+                    full_dims,
+                    block_bytes,
+                );
+            return (prepare, render.max(finish + cache_bytes));
+        }
+
+        let (develop, retained) = if self.has_active_enlarger_diffusion() {
+            let enlarger_pad = self.enlarger_diffusion_padding_px(pixel_um, full_dims);
+            let enlarger_rect = scan_rect.padded(enlarger_pad, (fw, fh));
+            let enlarger_pixels = enlarger_rect.pixels();
+            if enlarger_pixels <= MAX_MATERIALIZED_ENLARGER_PIXELS {
+                let fft = diffusion::scratch_bytes(
+                    [enlarger_rect.width, enlarger_rect.height],
+                    self.active_enlarger_diffusion(),
+                    pixel_um,
+                    full_dims,
+                    diffusion::BoundaryReflect::for_tile(
+                        [
+                            enlarger_rect.x,
+                            enlarger_rect.y,
+                            enlarger_rect.width,
+                            enlarger_rect.height,
+                        ],
+                        full_dims,
+                    ),
+                );
+                let crop_bytes = if enlarger_rect == scan_rect {
+                    0
+                } else {
+                    scan_bytes
+                };
+                let develop = neg_stage_bytes(enlarger_rect.padded(post_cam_pad, (fw, fh))).max(
+                    enlarger_pixels * size_of::<Channels>() as u64
+                        + fft.max(crop_bytes)
+                        + cam_cache,
+                );
+                (develop, cam_cache)
+            } else {
+                let fill_bytes = if self.has_active_film_spatial_effects() {
+                    // With camera diffusion each cache miss develops a single
+                    // block. Otherwise it can develop three adjacent blocks.
+                    let width = if cam_cache > 0 {
+                        SAMPLE_BLOCK_SIDE
+                    } else {
+                        3 * SAMPLE_BLOCK_SIDE
+                    };
+                    let double_pad = post_cam_pad.saturating_mul(2);
+                    neg_stage_bytes(CropRect::full(
+                        width.saturating_add(double_pad).min(fw),
+                        SAMPLE_BLOCK_SIDE.saturating_add(double_pad).min(fh),
                     ))
-                .max(scan_pixels * 24 + neg_stage_bytes(win_dims))
+                    .saturating_sub(cam_cache)
+                } else {
+                    0
+                };
+                let window = diffusion::windowed_scratch_bytes(
+                    scan_dims,
+                    self.active_enlarger_diffusion(),
+                    pixel_um,
+                    full_dims,
+                    fill_bytes,
+                ) + cam_cache;
+                (scan_bytes + window, cache_bytes + cam_cache)
             }
         } else {
-            neg_stage_bytes(scan_dims)
+            (
+                neg_stage_bytes(scan_rect.padded(post_cam_pad, (fw, fh))),
+                cam_cache,
+            )
         };
+        (0, develop.max(finish + retained).max(1))
+    }
 
-        if self.unsharp_mask().is_some() {
-            bytes = bytes.max(scan_pixels * 72);
-        }
-        bytes.max(1)
+    fn film_stage_scratch_bytes(&self, rect: CropRect) -> u64 {
+        // RGB exposure plus RGB silver density and four scalar planes during DIR.
+        // Without DIR the largest overlap is the RGB frame and grain/film planes.
+        let per_pixel = if self.spatial.has_active_dir_diffusion() {
+            80
+        } else {
+            64
+        };
+        rect.pixels() * per_pixel + spatial::gaussian_worker_scratch_bytes(rect.width, rect.height)
+    }
+
+    fn spatial_export_finish_bytes(&self, rect: CropRect, [fw, fh]: [u32; 2]) -> u64 {
+        let scan_bytes = rect.pixels() * size_of::<Channels>() as u64;
+        let glare_peak = if self.has_active_print_glare() {
+            spatial::GlareField::scratch_bytes(rect, (fw, fh))
+        } else {
+            0
+        };
+        let unsharp = if self.unsharp_mask().is_some() {
+            2 * scan_bytes + 3 * spatial::gaussian_worker_scratch_bytes(rect.width, rect.height)
+        } else {
+            0
+        };
+        scan_bytes + glare_peak.max(unsharp)
     }
 
     pub(crate) fn fits_single_pass_spatial_export(
@@ -1283,7 +1373,7 @@ impl Engine {
         if self.spatial.has_active_camera_diffusion()
             && !diffusion::fits_direct_fft(
                 full_dims,
-                self.spatial.camera_diffusion,
+                self.active_camera_diffusion(),
                 pixel_um,
                 full_dims,
             )
@@ -1295,14 +1385,88 @@ impl Engine {
                 > MAX_MATERIALIZED_ENLARGER_PIXELS
                 || !diffusion::fits_direct_fft(
                     full_dims,
-                    self.spatial.enlarger_diffusion,
+                    self.active_enlarger_diffusion(),
                     pixel_um,
                     full_dims,
                 ))
         {
             return false;
         }
-        self.spatial_tile_scratch_bytes(full_dims, full_dims, pixel_um) <= budget_bytes
+        self.spatial_tile_scratch_bytes(
+            CropRect::full(full_dims[0], full_dims[1]),
+            full_dims,
+            pixel_um,
+            false,
+        )
+        .1 <= budget_bytes
+    }
+
+    /// Use a single exact FFT per optical stage when the frame and working
+    /// buffers fit the export budget. The tile path uses a smaller FFT budget.
+    pub(crate) fn full_frame_diffusion_export_steps(
+        &self,
+        dims: [u32; 2],
+        pixel_um: f64,
+        budget: u64,
+    ) -> Option<[u64; 2]> {
+        let filters = [
+            self.active_camera_diffusion(),
+            self.active_enlarger_diffusion(),
+        ];
+        let steps =
+            filters.map(|filter| diffusion::full_frame_progress_steps(dims, filter, pixel_um));
+        if steps == [0, 0] {
+            return None;
+        }
+        let pixels = u64::from(dims[0]) * u64::from(dims[1]);
+        let fft = filters
+            .map(|filter| diffusion::direct_fft_scratch_bytes(dims, filter, pixel_um, dims))
+            .into_iter()
+            .max()
+            .unwrap_or_default();
+        let rect = CropRect::full(dims[0], dims[1]);
+        let peak = (pixels * size_of::<Channels>() as u64 + fft)
+            .max(self.film_stage_scratch_bytes(rect))
+            .max(self.spatial_export_finish_bytes(rect, dims));
+        (peak <= budget).then_some(steps)
+    }
+
+    pub(crate) fn apply_full_frame_camera_diffusion(
+        &self,
+        raw: &mut [Channels],
+        dims: [u32; 2],
+        pixel_um: f64,
+        cancelled: &AtomicBool,
+        on_step: &mut dyn FnMut(),
+    ) -> Option<()> {
+        diffusion::apply_full_frame_with_progress(
+            raw,
+            dims,
+            self.active_camera_diffusion(),
+            pixel_um,
+            cancelled,
+            on_step,
+        )
+    }
+
+    pub(crate) fn apply_full_frame_enlarger_diffusion(
+        &self,
+        densities: &mut [Channels],
+        dims: [u32; 2],
+        pixel_um: f64,
+        cancelled: &AtomicBool,
+        on_step: &mut dyn FnMut(),
+    ) -> Option<()> {
+        self.map_print_linear_exposure_in_place(densities, cancelled)?;
+        on_step();
+        diffusion::apply_full_frame_with_progress(
+            densities,
+            dims,
+            self.active_enlarger_diffusion(),
+            pixel_um,
+            cancelled,
+            on_step,
+        )
     }
 
     pub(crate) fn negative_key(&self) -> NegativeKey {
@@ -1551,8 +1715,36 @@ impl Engine {
         map_pixels(pixels, cancelled, |pixel| self.film_raw_exposure(pixel))
     }
 
+    pub(crate) fn camera_diffusion_progress_steps(
+        &self,
+        out_dims: [u32; 2],
+        full_dims: [u32; 2],
+        pixel_size_um: f64,
+    ) -> u64 {
+        diffusion::windowed_progress_steps(
+            out_dims,
+            self.active_camera_diffusion(),
+            pixel_size_um,
+            full_dims,
+        )
+    }
+
+    pub(crate) fn enlarger_diffusion_progress_steps(
+        &self,
+        out_dims: [u32; 2],
+        full_dims: [u32; 2],
+        pixel_size_um: f64,
+    ) -> u64 {
+        diffusion::windowed_progress_steps(
+            out_dims,
+            self.active_enlarger_diffusion(),
+            pixel_size_um,
+            full_dims,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn diffuse_camera_windowed_cancellable<S: Sync>(
+    pub(crate) fn diffuse_camera_windowed_with_progress_cancellable<S: Sync>(
         &self,
         out_rect: [u32; 4],
         full_dims: [u32; 2],
@@ -1560,15 +1752,17 @@ impl Engine {
         cancelled: &AtomicBool,
         prepare_window: impl FnMut([u32; 4], &AtomicBool) -> Option<S>,
         sample: impl Fn(&S, u32, u32) -> Channels + Sync,
+        on_step: &mut dyn FnMut(),
     ) -> Option<Vec<Channels>> {
-        diffusion::convolve_windowed_cancellable(
+        diffusion::convolve_windowed_with_progress_cancellable(
             out_rect,
-            self.spatial.camera_diffusion,
+            self.active_camera_diffusion(),
             pixel_size_um,
             full_dims,
             cancelled,
             prepare_window,
             sample,
+            on_step,
         )
     }
 
@@ -1578,12 +1772,34 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn develop_post_camera_tile_cancellable(
         &self,
+        pixels: Vec<Channels>,
+        padded: [u32; 4],
+        interior: [u32; 4],
+        pixel_size_um: f64,
+        grid_origin: SpatialOrigin,
+        cancelled: &AtomicBool,
+    ) -> Option<Vec<Channels>> {
+        self.develop_post_camera_tile_with_progress_cancellable(
+            pixels,
+            padded,
+            interior,
+            pixel_size_um,
+            grid_origin,
+            cancelled,
+            &mut || {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn develop_post_camera_tile_with_progress_cancellable(
+        &self,
         mut pixels: Vec<Channels>,
         padded: [u32; 4],
         interior: [u32; 4],
         pixel_size_um: f64,
         grid_origin: SpatialOrigin,
         cancelled: &AtomicBool,
+        on_step: &mut dyn FnMut(),
     ) -> Option<Vec<Channels>> {
         check_cancelled(cancelled).ok()?;
         let [mut rx, mut ry, mut rw, mut rh] = padded;
@@ -1609,6 +1825,9 @@ impl Engine {
             let nbottom = (iy + ih).saturating_add(keep_pad).min(*ry + *rh);
             let nw = nright - nx;
             let nh = nbottom - ny;
+            if nx == *rx && ny == *ry && nw == *rw && nh == *rh {
+                return Some(pixels);
+            }
             let cropped = crop_channels(
                 pixels,
                 *rw as usize,
@@ -1634,9 +1853,12 @@ impl Engine {
             pixel_size_um,
             cancelled,
         )?;
+        on_step();
 
         // Stage 2: log exposure + DIR coupler development (point-wise or diffused).
         if self.spatial.has_active_dir_diffusion() {
+            // Keep the full developed window for the recursive DIR filter.
+            // Cropping the halation/scatter halo first moves the filter boundary inward.
             map_pixels(&mut pixels, cancelled, |pixel| self.film_raw_to_log(pixel))?;
             self.diffuse_negative_density_cancellable(
                 &mut pixels,
@@ -1654,6 +1876,7 @@ impl Engine {
                 self.negative_density(self.film_raw_to_log(pixel))
             })?;
         }
+        on_step();
 
         // Stage 3: film grain & dye clouds.
         if let Some(grain) = &self.grain {
@@ -1672,6 +1895,7 @@ impl Engine {
                 cancelled,
             )?;
         }
+        on_step();
 
         // Final crop to the requested interior rectangle.
         shrink(pixels, &mut rx, &mut ry, &mut rw, &mut rh, 0)
@@ -1786,7 +2010,7 @@ impl Engine {
             &mut raw,
             rw as usize,
             rh as usize,
-            self.spatial.enlarger_diffusion,
+            self.active_enlarger_diffusion(),
             pixel_size_um,
             full_dims,
             diffusion::BoundaryReflect::for_tile(padded, full_dims),
@@ -1804,6 +2028,14 @@ impl Engine {
             ih as usize,
             cancelled,
         )
+    }
+
+    #[inline]
+    pub(crate) fn print_linear_exposure(&self, film_density: Channels) -> Option<Channels> {
+        let OutputStage::Print { printer, .. } = &self.output else {
+            return None;
+        };
+        Some(printer.print_linear_exposure(film_density))
     }
 
     pub(crate) fn map_print_linear_exposure_in_place(
@@ -1840,7 +2072,7 @@ impl Engine {
                     &mut raw,
                     rw as usize,
                     rh as usize,
-                    self.spatial.enlarger_diffusion,
+                    self.active_enlarger_diffusion(),
                     pixel_size_um,
                     full_dims,
                     diffusion::BoundaryReflect::for_tile(padded, full_dims),
@@ -1871,6 +2103,7 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(crate) fn diffuse_enlarger_windowed_cancellable<S: Sync>(
         &self,
         out_rect: [u32; 4],
@@ -1880,17 +2113,40 @@ impl Engine {
         prepare_window: impl FnMut([u32; 4], &AtomicBool) -> Option<S>,
         sample: impl Fn(&S, u32, u32) -> Channels + Sync,
     ) -> Option<Vec<Channels>> {
+        self.diffuse_enlarger_windowed_with_progress_cancellable(
+            out_rect,
+            full_dims,
+            pixel_size_um,
+            cancelled,
+            prepare_window,
+            sample,
+            &mut || {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn diffuse_enlarger_windowed_with_progress_cancellable<S: Sync>(
+        &self,
+        out_rect: [u32; 4],
+        full_dims: [u32; 2],
+        pixel_size_um: f64,
+        cancelled: &AtomicBool,
+        prepare_window: impl FnMut([u32; 4], &AtomicBool) -> Option<S>,
+        sample: impl Fn(&S, u32, u32) -> Channels + Sync,
+        on_step: &mut dyn FnMut(),
+    ) -> Option<Vec<Channels>> {
         if !matches!(self.output, OutputStage::Print { .. }) {
             return None;
         }
-        diffusion::convolve_windowed_cancellable(
+        diffusion::convolve_windowed_with_progress_cancellable(
             out_rect,
-            self.spatial.enlarger_diffusion,
+            self.active_enlarger_diffusion(),
             pixel_size_um,
             full_dims,
             cancelled,
             prepare_window,
             sample,
+            on_step,
         )
     }
 

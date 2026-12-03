@@ -775,6 +775,7 @@ fn native_region_matches_full_render_including_source_edges() {
             &engine,
             &engine.output_transform(OutputColorSpace::Srgb, true),
             &ExportProgress::default(),
+            &std::env::temp_dir(),
             |v| (v.clamp(0., 1.) * 255.0).round() as u8,
         )
         .unwrap();
@@ -1034,6 +1035,7 @@ fn check_spatial_hdr_tiles(
             engine,
             &engine.output_transform(OutputColorSpace::Srgb, true),
             &progress,
+            &std::env::temp_dir(),
             &|value| value.clamp(0.0, 1.0),
             &mut unquantized,
         )
@@ -1235,6 +1237,7 @@ fn scanner_unsharp_tiles_and_float_files_match_rotated_untiled_frames() {
                 &engine,
                 &transform,
                 &ExportProgress::default(),
+                &std::env::temp_dir(),
                 &|v| v,
                 &mut tiled,
             )
@@ -1441,6 +1444,7 @@ fn spatial_export_is_bit_exact_across_runs_and_thread_counts() {
                     engine,
                     &engine.output_transform(OutputColorSpace::Srgb, true),
                     &ExportProgress::default(),
+                    &std::env::temp_dir(),
                     |v| v.clamp(0., 1.).to_bits(),
                 )
                 .unwrap()
@@ -1855,6 +1859,7 @@ fn direct_scan_ignores_glare_in_preview_regions_and_export() {
                 engine,
                 &engine.output_transform(OutputColorSpace::Srgb, true),
                 &ExportProgress::default(),
+                &std::env::temp_dir(),
                 |v| v.clamp(0., 1.).to_bits(),
             )
             .unwrap()
@@ -1896,6 +1901,7 @@ fn bypass_and_inactive_spatial_settings_keep_baseline_pixels() {
             &baseline,
             &baseline.output_transform(OutputColorSpace::Srgb, true),
             &ExportProgress::default(),
+            &std::env::temp_dir(),
             |v| (65535.0 * v.clamp(0., 1.)).round() as u16,
         )
         .unwrap();
@@ -1977,6 +1983,7 @@ fn bypass_and_inactive_spatial_settings_keep_baseline_pixels() {
                     &engine,
                     &engine.output_transform(OutputColorSpace::Srgb, true),
                     &ExportProgress::default(),
+                    &std::env::temp_dir(),
                     |v| (65535.0 * v.clamp(0., 1.)).round() as u16
                 )
                 .unwrap(),
@@ -2876,6 +2883,72 @@ fn float_export_is_atomic_with_cancellation_and_no_clobber() {
 }
 
 #[test]
+fn cancelling_diffusion_export_after_work_starts_preserves_target() {
+    use crate::engine::{DiffusionFilterFamily, DiffusionFilterSettings};
+    use std::time::{Duration, Instant};
+
+    let photo = Photo::from_raster(
+        Rgb32FImage::from_pixel(2600, 1800, Rgb([0.2, 0.3, 0.4])),
+        InputColor::Assumed(InputEncoding::LinearSrgb),
+        32,
+    );
+    let engine = Engine::new(Settings {
+        spatial: SpatialSettings {
+            camera_diffusion: DiffusionFilterSettings {
+                enabled: true,
+                family: DiffusionFilterFamily::CineBloom,
+                strength: 0.5,
+                spatial_scale: 0.65,
+                halo_warmth: 0.2,
+            },
+            halation_enabled: true,
+            ..SpatialSettings::default()
+        },
+        ..Settings::default()
+    })
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("existing.tif");
+    std::fs::write(&target, b"existing file").unwrap();
+    let progress = ExportProgress::default();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    std::thread::scope(|scope| {
+        let export = scope.spawn(|| {
+            pool.install(|| {
+                photo.export(
+                    &target,
+                    &engine,
+                    ExportFormat::Tiff16,
+                    OutputColorSpace::Srgb,
+                    Rotation::None,
+                    None,
+                    true,
+                    &progress,
+                )
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while progress.progress_per_mille(photo.height()) == 0
+            && !export.is_finished()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let before_cancel = progress.progress_per_mille(photo.height());
+        let rows_before_cancel = progress.rows();
+        progress.cancel();
+        assert_eq!(export.join().unwrap(), Err(CANCELLED.into()));
+        assert!((1..1000).contains(&before_cancel));
+        assert_eq!(rows_before_cancel, 0);
+    });
+    assert_eq!(std::fs::read(&target).unwrap(), b"existing file");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
 fn cancelling_during_encoding_discards_each_export() {
     struct CancelOnWrite<'a> {
         file: &'a mut File,
@@ -2917,12 +2990,13 @@ fn cancelling_during_encoding_discards_each_export() {
             true,
             &progress,
             || panic!("cancelled export reached the commit callback"),
-            |file| {
+            |file, directory| {
                 photo.write_export(
                     CancelOnWrite {
                         file,
                         progress: &progress,
                     },
+                    directory,
                     &engine,
                     format,
                     OutputColorSpace::Srgb,
@@ -3122,6 +3196,7 @@ fn diffusion_filters_tiles_and_exports_match_full_frame_without_seams() {
                 &engine,
                 &engine.output_transform(OutputColorSpace::Srgb, false),
                 &ExportProgress::default(),
+                &std::env::temp_dir(),
                 |v| v,
             )
             .unwrap();
@@ -3671,6 +3746,7 @@ fn windowed_diffusion_tiles_and_ols_aligned_export_match_untiled_frame_without_s
         max_stream_err < 1e-8,
         "streamed enlarger diffusion max_err={max_stream_err:e}"
     );
+    println!("streamed enlarger diffusion max error {max_stream_err:.16e}");
 
     let glare = grid
         .print_glare(&engine, CropRect::full(crop.width, crop.height), &cancelled)
@@ -3721,9 +3797,129 @@ fn windowed_diffusion_tiles_and_ols_aligned_export_match_untiled_frame_without_s
 
     let progress = ExportProgress::default();
     let exported = photo
-        .render_export(rotation, crop, &engine, &transform, &progress, |v| v)
+        .render_export(
+            rotation,
+            crop,
+            &engine,
+            &transform,
+            &progress,
+            &std::env::temp_dir(),
+            |v| v,
+        )
         .unwrap();
     assert_eq!(progress.rows(), crop.height);
+    let plan = SpatialTilePlan::new(grid, pixel_um, &engine);
+    let full_frame_progress = ExportProgress::default();
+    let mut full_frame_output = vec![0.0; crop.pixels() as usize * 3];
+    let steps = engine
+        .full_frame_diffusion_export_steps(full_dims, pixel_um, 256 * 1024 * 1024)
+        .unwrap();
+    photo
+        .render_full_frame_diffusion_export(
+            plan,
+            steps,
+            &engine,
+            &transform,
+            &full_frame_progress,
+            &|v| v,
+            &mut full_frame_output,
+        )
+        .unwrap();
+    assert_eq!(full_frame_progress.progress_per_mille(crop.height), 1000);
+    assert!(
+        full_frame_output
+            .iter()
+            .zip(exported.as_raw())
+            .all(|(a, b)| (a - b).abs() < 1e-8)
+    );
+    // Exercise the bounded two-stage path with partial edge blocks and a
+    // write/read seam through the scratch grid.
+    let rects = [
+        CropRect::full(1024, crop.height),
+        CropRect {
+            x: 1024,
+            ..CropRect::full(crop.width - 1024, crop.height)
+        },
+    ];
+    let scratch_progress = ExportProgress::default();
+    let neg_steps: u64 = rects
+        .iter()
+        .map(|rect| {
+            let padded = rect.padded(plan.post_camera_neg_pad, grid.dimensions());
+            engine.camera_diffusion_progress_steps(
+                [padded.width, padded.height],
+                full_dims,
+                pixel_um,
+            ) + 4
+        })
+        .sum();
+    let render_steps: u64 = rects
+        .iter()
+        .map(|rect| {
+            let padded = rect.padded(plan.scan_pad, grid.dimensions());
+            engine.enlarger_diffusion_progress_steps(
+                [padded.width, padded.height],
+                full_dims,
+                pixel_um,
+            ) + 3
+        })
+        .sum();
+    scratch_progress.set_work_total(neg_steps + render_steps);
+    let scratch_dir = tempfile::tempdir().unwrap();
+    let scratch = photo
+        .prepare_print_exposure_scratch(
+            scratch_dir.path(),
+            plan,
+            rects.into_iter(),
+            &engine,
+            &scratch_progress,
+        )
+        .unwrap();
+    assert!((1..1000).contains(&scratch_progress.progress_per_mille(crop.height)));
+    assert_eq!(scratch_progress.rows(), 0);
+    let mut print_cache = BlockSampleCache::default();
+    for rect in rects {
+        let padded = rect.padded(plan.scan_pad, grid.dimensions());
+        let tile = scratch
+            .diffuse_tile(plan, padded, &engine, &scratch_progress, &mut print_cache)
+            .unwrap();
+        let mut output = vec![[0.0; 3]; rect.pixels() as usize];
+        let mut rows: Vec<_> = output
+            .as_flattened_mut()
+            .chunks_exact_mut(rect.width as usize * 3)
+            .collect();
+        Photo::encode_spatial_export_tile(
+            plan,
+            rect,
+            tile,
+            &engine,
+            &transform,
+            &scratch_progress,
+            &|v| v,
+            &mut rows,
+        )
+        .unwrap();
+        for y in 0..rect.height {
+            for x in 0..rect.width {
+                let actual = output[(y * rect.width + x) as usize];
+                let expected = exported[(rect.x + x, rect.y + y)].0;
+                assert!(
+                    actual
+                        .into_iter()
+                        .zip(expected)
+                        .all(|(a, b)| (a - b).abs() < 1e-8)
+                );
+            }
+        }
+    }
+    scratch_progress.check_work_complete().unwrap();
+    scratch_progress.cancel();
+    assert!(matches!(
+        scratch.diffuse_tile(plan, rects[0], &engine, &scratch_progress, &mut print_cache),
+        Err(error) if error == CANCELLED
+    ));
+    drop(scratch);
+    assert_eq!(std::fs::read_dir(scratch_dir.path()).unwrap().count(), 0);
     let mut max_export_err = 0.0_f64;
     for y in 0..crop.height {
         for x in 0..crop.width {
@@ -3846,7 +4042,7 @@ fn windowed_diffusion_tiles_and_ols_aligned_export_match_untiled_frame_without_s
 fn high_megapixel_spatial_tile_scratch_stays_within_export_budget() {
     use crate::engine::{DiffusionFilterFamily, DiffusionFilterSettings};
 
-    const BUDGET: u64 = 256 * 1024 * 1024;
+    const BUDGET: u64 = TILE_SCRATCH_BUDGET_BYTES;
     let cinebloom_warm = DiffusionFilterSettings {
         enabled: true,
         family: DiffusionFilterFamily::CineBloom,
@@ -3894,17 +4090,61 @@ fn high_megapixel_spatial_tile_scratch_stays_within_export_budget() {
         for [w, h] in [[6000, 4000], [9504, 6336], [11648, 8736]] {
             let pixel_um = 36_000.0 / f64::from(w);
             assert!(!engine.fits_single_pass_spatial_export([w, h], pixel_um, BUDGET));
-            let tile_bytes =
-                engine.spatial_tile_scratch_bytes([OLS_TILE_SIDE, OLS_TILE_SIDE], [w, h], pixel_um);
-            assert!(
-                tile_bytes <= BUDGET,
-                "{w}x{h}: tile_bytes={tile_bytes} exceeds {BUDGET}"
+            let plan = SpatialTilePlan::new(
+                SampleGrid {
+                    rotation: Rotation::None,
+                    crop: CropRect::full(w, h),
+                    stride: 1,
+                },
+                pixel_um,
+                &engine,
             );
+            let separate = plan.camera_pad > 0 && plan.enlarger_pad > 0;
+            let tile_dims = plan.optical_export_tile_dims(&engine, separate);
+            assert!(tile_dims[0] <= OLS_TILE_SIDE);
+            assert!(tile_dims[1] <= OLS_TILE_HEIGHT);
+            assert!(
+                tile_dims
+                    .into_iter()
+                    .all(|dim| dim.is_multiple_of(SAMPLE_BLOCK_SIDE))
+            );
+            let (prepare, render) = plan.export_tile_scratch(&engine, tile_dims, separate);
+            assert_eq!(prepare > 0, separate);
+            assert!(
+                prepare.max(render) <= BUDGET,
+                "{w}x{h}, {tile_dims:?}: prepare={prepare}, render={render}, budget={BUDGET}"
+            );
+            println!("{w}x{h}, {tile_dims:?}: prepare={prepare}, render={render}");
         }
     }
 
-    // Adding wide physical IIR stages (halation + scatter + DIR) reports their window footprint
-    // so `render_spatial_export` throttles concurrent tile workers to 1 while staying sub-GiB on 24 MP.
+    // A machine's live buffers reduce its available FFT budget. Known
+    // headroom permits the 24 MP direct path. Low or unknown memory keeps the
+    // same image on the bounded tile path.
+    let dims = [6000, 4000];
+    let engine = Engine::new(Settings {
+        spatial: SpatialSettings {
+            camera_diffusion: cinebloom_warm,
+            enlarger_diffusion: cinebloom_cool,
+            ..SpatialSettings::default()
+        },
+        ..Settings::default()
+    })
+    .unwrap();
+    let gib = 1024_u64.pow(3);
+    let live_buffers = u64::from(dims[0]) * u64::from(dims[1]) * 18;
+    for (available, expect_full_frame) in [(0, false), (2 * gib, false), (8 * gib, true)] {
+        let budget = full_frame_scratch_budget(available, live_buffers);
+        assert!(budget <= FULL_FRAME_SCRATCH_BUDGET_BYTES);
+        assert_eq!(
+            engine
+                .full_frame_diffusion_export_steps(dims, 6.0, budget)
+                .is_some(),
+            expect_full_frame,
+        );
+    }
+
+    // The camera prepass owns the wider halo when both optical stages use scratch.
     let all_stages = Engine::new(Settings {
         spatial: SpatialSettings {
             camera_diffusion: cinebloom_warm,
@@ -3919,10 +4159,24 @@ fn high_megapixel_spatial_tile_scratch_stays_within_export_budget() {
         ..Settings::default()
     })
     .unwrap();
-    let all_24mp =
-        all_stages.spatial_tile_scratch_bytes([OLS_TILE_SIDE, OLS_TILE_SIDE], [6000, 4000], 6.0);
-    assert_eq!((BUDGET / all_24mp).max(1), 1);
-    assert!(all_24mp < 900 * 1024 * 1024, "all_24mp={all_24mp}");
+    let plan = SpatialTilePlan::new(
+        SampleGrid {
+            rotation: Rotation::None,
+            crop: CropRect::full(6000, 4000),
+            stride: 1,
+        },
+        6.0,
+        &all_stages,
+    );
+    let preferred = [OLS_TILE_SIDE, OLS_TILE_HEIGHT];
+    let (preferred_prepare, _) = plan.export_tile_scratch(&all_stages, preferred, true);
+    let tile_dims = plan.optical_export_tile_dims(&all_stages, true);
+    let (prepare, render) = plan.export_tile_scratch(&all_stages, tile_dims, true);
+    assert!(preferred_prepare > BUDGET);
+    assert!(prepare < preferred_prepare);
+    assert!(render <= BUDGET);
+    assert!(prepare < 900 * 1024 * 1024, "prepare={prepare}");
+    println!("6000x4000, all stages, {tile_dims:?}: prepare={prepare}, render={render}");
 
     // Moderate-resolution camera diffusion that fits in Direct 2D FFT uses a single untiled pass.
     let moderate = Engine::new(Settings {
@@ -3940,4 +4194,102 @@ fn high_megapixel_spatial_tile_scratch_stays_within_export_budget() {
     })
     .unwrap();
     assert!(moderate.fits_single_pass_spatial_export([2000, 1333], 18.0, BUDGET));
+}
+
+#[test]
+fn cgroup_available_memory_accounts_for_reclaimable_file_cache_and_ancestors() {
+    let dir = tempfile::tempdir().unwrap();
+    let v2_root = dir.path().join("cgroup2");
+    let v1_root = dir.path().join("cgroup1_mem");
+    let gib = 1024_u64.pow(3);
+
+    // 1. v2 with `memory.max = "max"` keeps the host MemAvailable unchanged.
+    let v2_leaf = v2_root.join("user.slice/app.scope");
+    std::fs::create_dir_all(&v2_leaf).unwrap();
+    std::fs::write(v2_root.join("memory.max"), "max\n").unwrap();
+    std::fs::write(v2_root.join("user.slice/memory.max"), "max\n").unwrap();
+    std::fs::write(v2_leaf.join("memory.max"), "max\n").unwrap();
+    assert_eq!(
+        cgroup_available_memory_from(16 * gib, "0::/user.slice/app.scope\n", &v2_root, &v1_root),
+        Some(16 * gib)
+    );
+
+    // 2. v2 finite limit with reclaimable `inactive_file` page cache.
+    std::fs::write(v2_leaf.join("memory.max"), format!("{}\n", 4 * gib)).unwrap();
+    std::fs::write(
+        v2_leaf.join("memory.current"),
+        format!("{}\n", 3 * gib + 512 * 1024 * 1024),
+    )
+    .unwrap();
+    std::fs::write(
+        v2_leaf.join("memory.stat"),
+        format!("anon {}\ninactive_file {}\n", gib, 2 * gib),
+    )
+    .unwrap();
+    // Working set = 3.5 GiB - 2.0 GiB = 1.5 GiB => headroom = 2.5 GiB.
+    assert_eq!(
+        cgroup_available_memory_from(16 * gib, "0::/user.slice/app.scope\n", &v2_root, &v1_root),
+        Some(2 * gib + 512 * 1024 * 1024)
+    );
+    // Still capped by host MemAvailable when host has less than cgroup headroom.
+    assert_eq!(
+        cgroup_available_memory_from(gib, "0::/user.slice/app.scope\n", &v2_root, &v1_root),
+        Some(gib)
+    );
+
+    // 3. v2 stricter ancestor limit overrides looser child headroom.
+    std::fs::write(
+        v2_root.join("user.slice/memory.max"),
+        format!("{}\n", 2 * gib),
+    )
+    .unwrap();
+    std::fs::write(
+        v2_root.join("user.slice/memory.current"),
+        format!("{}\n", gib + 512 * 1024 * 1024),
+    )
+    .unwrap();
+    // No memory.stat on ancestor -> reclaimable defaults to 0 => 0.5 GiB headroom.
+    assert_eq!(
+        cgroup_available_memory_from(16 * gib, "0::/user.slice/app.scope\n", &v2_root, &v1_root),
+        Some(512 * 1024 * 1024)
+    );
+
+    // 4. v1 memory controller with `total_inactive_file` and unlimited ancestor.
+    let v1_leaf = v1_root.join("container/worker");
+    std::fs::create_dir_all(&v1_leaf).unwrap();
+    std::fs::write(
+        v1_root.join("container/memory.limit_in_bytes"),
+        "9223372036854771712\n",
+    )
+    .unwrap();
+    std::fs::write(
+        v1_root.join("container/memory.usage_in_bytes"),
+        format!("{}\n", 3 * gib),
+    )
+    .unwrap();
+    std::fs::write(
+        v1_leaf.join("memory.limit_in_bytes"),
+        format!("{}\n", 4 * gib),
+    )
+    .unwrap();
+    std::fs::write(
+        v1_leaf.join("memory.usage_in_bytes"),
+        format!("{}\n", 3 * gib),
+    )
+    .unwrap();
+    std::fs::write(
+        v1_leaf.join("memory.stat"),
+        format!("cache {}\ntotal_inactive_file {}\n", 2 * gib, gib),
+    )
+    .unwrap();
+    // Working set = 3 GiB - 1 GiB = 2 GiB => headroom = 2 GiB.
+    assert_eq!(
+        cgroup_available_memory_from(
+            16 * gib,
+            "4:cpu,cpuacct:/container/worker\n7:memory:/container/worker\n",
+            &v2_root,
+            &v1_root,
+        ),
+        Some(2 * gib)
+    );
 }

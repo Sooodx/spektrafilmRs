@@ -211,6 +211,13 @@ impl BoundaryReflect {
             bottom: ry + rh >= fh,
         }
     }
+
+    fn padded_dims(self, [width, height]: [usize; 2], radius: usize) -> [usize; 2] {
+        [
+            width + radius * (usize::from(self.left) + usize::from(self.right)),
+            height + radius * (usize::from(self.top) + usize::from(self.bottom)),
+        ]
+    }
 }
 
 struct DiffusionKernel {
@@ -284,43 +291,114 @@ impl DiffusionKernel {
         self.eval_unnormalized(dx, dy, c) * inv_norm
     }
 
-    /// Compute reciprocal 2D sum-normalization factors without allocating the `(r+1)²` quadrant.
+    /// Compute reciprocal 2D sum-normalization factors using 8-fold octant symmetry
+    /// (`0 <= dx <= dy <= radius`) without allocating the `(r+1)²` quadrant.
     fn normalization<const N: usize>(&self, cancelled: &AtomicBool) -> Option<[f64; N]> {
-        let side = self.radius + 1;
-        let row_sums: Vec<[f64; N]> = (0..side)
+        let r = self.radius;
+        let pairs = (r + 2) / 2;
+        let pair_sums: Vec<[f64; N]> = (0..pairs)
             .into_par_iter()
-            .map(|dy| {
+            .map(|idx| {
                 check_cancelled(cancelled).ok()?;
-                let dy2 = (dy * dy) as f64;
                 let mut sum = [0.0; N];
-                for dx in 0..side {
-                    let dist = (dy2 + (dx * dx) as f64).sqrt();
-                    let mut point = [0.0; N];
-                    for (term, &(_, inv_l)) in self.terms[0].iter().enumerate() {
-                        let basis = (-dist * inv_l).exp();
-                        for (c, val) in point.iter_mut().enumerate() {
-                            *val += self.terms[c][term].0 * basis;
+                let mirror = r - idx;
+                for dy in [idx, mirror] {
+                    let dy2 = (dy * dy) as f64;
+                    for dx in 0..=dy {
+                        let dist = (dy2 + (dx * dx) as f64).sqrt();
+                        let mut point = [0.0; N];
+                        for (term, &(_, inv_l)) in self.terms[0].iter().enumerate() {
+                            let basis = (-dist * inv_l).exp();
+                            for (c, val) in point.iter_mut().enumerate() {
+                                *val += self.terms[c][term].0 * basis;
+                            }
+                        }
+                        let mult = if dy == 0 {
+                            1.0
+                        } else if dx == 0 || dx == dy {
+                            4.0
+                        } else {
+                            8.0
+                        };
+                        for (s, val) in sum.iter_mut().zip(point) {
+                            *s += val * mult;
                         }
                     }
-                    let mult = match (dx > 0, dy > 0) {
-                        (false, false) => 1.0,
-                        (true, true) => 4.0,
-                        _ => 2.0,
-                    };
-                    for (s, val) in sum.iter_mut().zip(point) {
-                        *s += val * mult;
+                    if idx == mirror {
+                        break;
                     }
                 }
                 Some(sum)
             })
             .collect::<Option<_>>()?;
         let mut total = [0.0; N];
-        for row in row_sums {
+        for row in pair_sums {
             for (t, s) in total.iter_mut().zip(row) {
                 *t += s;
             }
         }
         Some(total.map(|sum| if sum > 0.0 { 1.0 / sum } else { 1.0 }))
+    }
+
+    pub(super) const MAX_OCTANT_ENTRIES: usize = 4_500_000;
+
+    pub(super) fn octant_bytes(radius: usize) -> u64 {
+        let entries = (radius + 1).saturating_mul(radius + 2) / 2;
+        if entries <= Self::MAX_OCTANT_ENTRIES {
+            (entries * size_of::<f64>()) as u64
+        } else {
+            0
+        }
+    }
+
+    /// Precompute normalized PSF values on the `0 <= u <= v <= radius` octant so
+    /// partitioned OLS never repeats `sqrt` + 9 `exp` evaluations across blocks.
+    pub(super) fn octant_channel(
+        &self,
+        c: usize,
+        inv_norm: f64,
+        cancelled: &AtomicBool,
+    ) -> Option<Option<Vec<f64>>> {
+        let r = self.radius;
+        let entries = (r + 1).checked_mul(r + 2)? / 2;
+        if entries > Self::MAX_OCTANT_ENTRIES {
+            return Some(None);
+        }
+        let mut octant = vec![0.0_f64; entries];
+        // Chunk by ~8192 entries (~2 rows near the r=2998 cap, many rows near r=0) for balanced Rayon work.
+        let mut slices = Vec::new();
+        {
+            let mut rest = octant.as_mut_slice();
+            let mut v0 = 0_usize;
+            while v0 <= r {
+                let mut len = 0_usize;
+                let mut v_end = v0;
+                while v_end <= r && (len == 0 || len + (v_end + 1) <= 8192) {
+                    len += v_end + 1;
+                    v_end += 1;
+                }
+                let (head, tail) = rest.split_at_mut(len);
+                slices.push((v0, v_end, head));
+                rest = tail;
+                v0 = v_end;
+            }
+        }
+        slices
+            .into_par_iter()
+            .try_for_each(|(v0, v_end, dst)| {
+                check_cancelled(cancelled)?;
+                let mut offset = 0_usize;
+                for v in v0..v_end {
+                    let row = &mut dst[offset..offset + v + 1];
+                    for (u, slot) in row.iter_mut().enumerate() {
+                        *slot = self.eval_channel(u, v, c, inv_norm);
+                    }
+                    offset += v + 1;
+                }
+                Ok::<_, ()>(())
+            })
+            .ok()?;
+        Some(Some(octant))
     }
 
     /// Evaluate the normalized PSF quadrant for direct spatial-convolution reference tests.
@@ -687,6 +765,13 @@ struct FftPlan2d {
 }
 
 impl FftPlan2d {
+    fn scratch_bytes(nx: u64, ny: u64) -> u64 {
+        // Forward and inverse plans each hold one twiddle per mixed-radix
+        // butterfly offset. The stage counts are bounded by the all-radix-2 case.
+        2 * ((nx + ny - 2) * size_of::<Complex>() as u64
+            + u64::from(nx.ilog2() + ny.ilog2()) * size_of::<FftStage>() as u64)
+    }
+
     fn new(min_nx: usize, min_ny: usize) -> Self {
         let nx = next_smooth_even(min_nx);
         let ny = next_smooth_235(min_ny);
@@ -1197,6 +1282,12 @@ impl PsfCache {
                 return Some(spectrum);
             }
             if state.in_flight.contains(&key) {
+                // A Rayon leader can run another tile while joining its FFT tasks.
+                // Blocking that tile on the leader would deadlock the same worker.
+                if rayon::current_thread_index().is_some() {
+                    drop(state);
+                    return compute().map(Arc::new);
+                }
                 while state.in_flight.contains(&key) {
                     if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                         return None;
@@ -1249,10 +1340,11 @@ static PSF_CACHE: PsfCache = PsfCache::new();
 
 enum PsfSource {
     Spectrum(Arc<PsfSpectrum>),
-    // Large color kernels evaluate row spectra per channel and convolve columns on the fly.
-    UncachedColor {
+    // Large kernels evaluate row spectra per channel and convolve columns on the fly.
+    Uncached {
         inv_norm: [f64; 3],
         row_spectra: Vec<f64>,
+        rows_ready: bool,
     },
 }
 
@@ -1264,15 +1356,29 @@ impl PsfSource {
         cancelled: &AtomicBool,
     ) -> Option<Self> {
         let len = plan.ny * plan.half_w;
-        if !kernel.shared_channels && !PsfCache::fits(len, 3) {
-            return Some(Self::UncachedColor {
-                inv_norm: kernel.normalization::<3>(cancelled)?,
-                row_spectra: vec![0.0; (kernel.radius + 1) * plan.half_w],
-            });
+        let channels = if kernel.shared_channels { 1 } else { 3 };
+        if !PsfCache::fits(len, channels) {
+            return Self::uncached(kernel, plan, cancelled);
         }
         PSF_CACHE
             .get_or_compute(key, cancelled, || PsfSpectrum::new(kernel, plan, cancelled))
             .map(Self::Spectrum)
+    }
+
+    fn uncached(
+        kernel: &DiffusionKernel,
+        plan: &FftPlan2d,
+        cancelled: &AtomicBool,
+    ) -> Option<Self> {
+        Some(Self::Uncached {
+            inv_norm: if kernel.shared_channels {
+                [kernel.normalization::<1>(cancelled)?[0]; 3]
+            } else {
+                kernel.normalization::<3>(cancelled)?
+            },
+            row_spectra: vec![0.0; (kernel.radius + 1) * plan.half_w],
+            rows_ready: false,
+        })
     }
 
     fn convolve(
@@ -1285,11 +1391,15 @@ impl PsfSource {
     ) -> Option<()> {
         match self {
             Self::Spectrum(psf) => plan.convolve_columns(col_major, psf.channel(c), cancelled),
-            Self::UncachedColor {
+            Self::Uncached {
                 inv_norm,
                 row_spectra,
+                rows_ready,
             } => {
-                plan.transform_psf_rows(kernel, c, inv_norm[c], row_spectra, cancelled)?;
+                if !*rows_ready {
+                    plan.transform_psf_rows(kernel, c, inv_norm[c], row_spectra, cancelled)?;
+                    *rows_ready = kernel.shared_channels;
+                }
                 plan.convolve_columns_from_rows(col_major, row_spectra, cancelled)
             }
         }
@@ -1322,30 +1432,25 @@ fn direct_fft_working_bytes(
         even_rows + row_strip
     };
     let thread_scratch = rayon::current_num_threads() as u64 * 2 * nx.max(ny) * complex_bytes;
-    col_major + psf_bytes + thread_scratch
+    let source_indices = (buf_w as u64 + buf_h as u64) * size_of::<usize>() as u64;
+    col_major + psf_bytes + thread_scratch + FftPlan2d::scratch_bytes(nx, ny) + source_indices
 }
 
-pub(crate) const OLS_TILE_SIDE: u32 = (ols::MAX_ACC_BLOCKS * ols::DEFAULT_OLS_BLOCK) as u32;
+pub(crate) const SAMPLE_BLOCK_SIDE: u32 = ols::DEFAULT_OLS_BLOCK as u32;
+pub(crate) const MAX_CACHED_SAMPLE_BLOCKS: usize = 9;
+pub(crate) const OLS_TILE_SIDE: u32 = (ols::MAX_ACC_W * ols::DEFAULT_OLS_BLOCK) as u32;
+pub(crate) const OLS_TILE_HEIGHT: u32 = (ols::MAX_ACC_H * ols::DEFAULT_OLS_BLOCK) as u32;
 
 pub(super) fn fits_direct_fft(
-    [width, height]: [u32; 2],
+    dims: [u32; 2],
     settings: DiffusionFilterSettings,
     pixel_um: f64,
     full_dims: [u32; 2],
 ) -> bool {
-    let radius = radius_px(settings, pixel_um, full_dims) as usize;
-    if radius == 0 || width == 0 || height == 0 {
-        return true;
-    }
-    let buf_w = width as usize + 2 * radius;
-    let buf_h = height as usize + 2 * radius;
-    let shared_channels = effective_warmth(settings) == 0.0;
-    direct_fft_working_bytes(buf_w, buf_h, radius, shared_channels) <= DIRECT_FFT_BUDGET_BYTES
+    direct_fft_scratch_bytes(dims, settings, pixel_um, full_dims) <= DIRECT_FFT_BUDGET_BYTES
 }
 
-/// Estimate peak FFT scratch bytes for an output region of `[width, height]`,
-/// bounded by partitioned Overlap-Save when direct FFT exceeds `DIRECT_FFT_BUDGET_BYTES`.
-pub(super) fn scratch_bytes(
+pub(super) fn direct_fft_scratch_bytes(
     [width, height]: [u32; 2],
     settings: DiffusionFilterSettings,
     pixel_um: f64,
@@ -1357,12 +1462,122 @@ pub(super) fn scratch_bytes(
     }
     let buf_w = width as usize + 2 * radius;
     let buf_h = height as usize + 2 * radius;
+    direct_fft_working_bytes(buf_w, buf_h, radius, effective_warmth(settings) == 0.0)
+}
+
+fn direct_fft_progress_steps(buf_h: usize, out_h: usize) -> u64 {
+    let strip_cap = STRIP_ROWS.min(buf_h);
+    // PSF preparation, then forward strips, columns and inverse strips per channel.
+    1 + 3 * (buf_h.div_ceil(strip_cap) + 1 + out_h.div_ceil(strip_cap)) as u64
+}
+
+pub(super) fn full_frame_progress_steps(
+    dims: [u32; 2],
+    settings: DiffusionFilterSettings,
+    pixel_um: f64,
+) -> u64 {
+    let radius = radius_px(settings, pixel_um, dims) as usize;
+    if radius == 0 {
+        return 0;
+    }
+    let height = dims[1] as usize;
+    direct_fft_progress_steps(height + 2 * radius, height)
+}
+
+/// Estimate peak FFT scratch for a materialized region, including the one
+/// original channel retained while the in-place OLS path writes its results.
+pub(super) fn scratch_bytes(
+    [width, height]: [u32; 2],
+    settings: DiffusionFilterSettings,
+    pixel_um: f64,
+    full_dims: [u32; 2],
+    reflect: BoundaryReflect,
+) -> u64 {
+    let radius = radius_px(settings, pixel_um, full_dims) as usize;
+    if radius == 0 || width == 0 || height == 0 {
+        return 0;
+    }
+    let [buf_w, buf_h] = reflect.padded_dims([width as usize, height as usize], radius);
     let shared_channels = effective_warmth(settings) == 0.0;
     let direct = direct_fft_working_bytes(buf_w, buf_h, radius, shared_channels);
     if direct <= DIRECT_FFT_BUDGET_BYTES {
         direct
     } else {
-        ols::working_bytes(width)
+        ols::working_bytes(width, height, radius)
+            + u64::from(width) * u64::from(height) * size_of::<f64>() as u64
+    }
+}
+
+pub(super) fn windowed_scratch_bytes(
+    [width, height]: [u32; 2],
+    settings: DiffusionFilterSettings,
+    pixel_um: f64,
+    full_dims: [u32; 2],
+    window_fill_bytes: u64,
+) -> u64 {
+    let radius = radius_px(settings, pixel_um, full_dims);
+    if radius == 0 || width == 0 || height == 0 {
+        return 0;
+    }
+    let halo = [
+        width.saturating_add(2 * radius),
+        height.saturating_add(2 * radius),
+    ];
+    let direct = direct_fft_scratch_bytes([width, height], settings, pixel_um, full_dims);
+    let (working, window) = if direct <= DIRECT_FFT_BUDGET_BYTES {
+        // The direct path fills its window before allocating FFT buffers.
+        (direct.max(window_fill_bytes), halo)
+    } else {
+        (
+            ols::working_bytes(width, height, radius as usize) + window_fill_bytes,
+            [2 * SAMPLE_BLOCK_SIDE - 1; 2],
+        )
+    };
+    let max_blocks = |len: u32, full: u32| {
+        len.min(full)
+            .saturating_add(SAMPLE_BLOCK_SIDE - 1)
+            .div_ceil(SAMPLE_BLOCK_SIDE)
+            .min(full.div_ceil(SAMPLE_BLOCK_SIDE))
+    };
+    let blocks = u64::from(max_blocks(window[0], full_dims[0]))
+        * u64::from(max_blocks(window[1], full_dims[1]));
+    working + sample_cache_bytes(full_dims, blocks.max(MAX_CACHED_SAMPLE_BLOCKS as u64))
+}
+
+pub(super) fn sample_cache_bytes(full_dims: [u32; 2], blocks: u64) -> u64 {
+    let frame_blocks = full_dims.map(|dim| u64::from(dim.div_ceil(SAMPLE_BLOCK_SIDE)));
+    blocks.min(frame_blocks[0] * frame_blocks[1])
+        * full_dims
+            .map(|dim| u64::from(dim.min(SAMPLE_BLOCK_SIDE)))
+            .into_iter()
+            .product::<u64>()
+        * size_of::<Channels>() as u64
+}
+
+/// Number of `on_step` progress ticks emitted by `convolve_windowed_with_progress_cancellable`.
+pub(super) fn windowed_progress_steps(
+    [width, height]: [u32; 2],
+    settings: DiffusionFilterSettings,
+    pixel_um: f64,
+    full_dims: [u32; 2],
+) -> u64 {
+    let radius = radius_px(settings, pixel_um, full_dims) as usize;
+    if radius == 0 || width == 0 || height == 0 {
+        return 1;
+    }
+    let buf_w = width as usize + 2 * radius;
+    let buf_h = height as usize + 2 * radius;
+    let shared_channels = effective_warmth(settings) == 0.0;
+    if direct_fft_working_bytes(buf_w, buf_h, radius, shared_channels) <= DIRECT_FFT_BUDGET_BYTES {
+        1 + direct_fft_progress_steps(buf_h, height as usize)
+    } else {
+        1 + ols::progress_steps(
+            width,
+            height,
+            radius,
+            ols::DEFAULT_OLS_BLOCK,
+            shared_channels,
+        )
     }
 }
 
@@ -1390,12 +1605,7 @@ pub(crate) fn apply_cancellable(
     }
 
     let r = kernel.radius;
-    let pad_left = if reflect.left { r } else { 0 };
-    let pad_right = if reflect.right { r } else { 0 };
-    let pad_top = if reflect.top { r } else { 0 };
-    let pad_bottom = if reflect.bottom { r } else { 0 };
-    let buf_w = width + pad_left + pad_right;
-    let buf_h = height + pad_top + pad_bottom;
+    let [buf_w, buf_h] = reflect.padded_dims([width, height], r);
 
     if direct_fft_working_bytes(buf_w, buf_h, r, kernel.shared_channels) > DIRECT_FFT_BUDGET_BYTES {
         let inv_norm = kernel.normalization::<3>(cancelled)?;
@@ -1411,9 +1621,64 @@ pub(crate) fn apply_cancellable(
         );
     }
 
+    apply_direct(
+        pixels,
+        [width, height],
+        &kernel,
+        settings,
+        pixel_um,
+        full_dims,
+        reflect,
+        cancelled,
+        &mut || {},
+    )
+}
+
+pub(super) fn apply_full_frame_with_progress(
+    pixels: &mut [Channels],
+    dims: [u32; 2],
+    settings: DiffusionFilterSettings,
+    pixel_um: f64,
+    cancelled: &AtomicBool,
+    on_step: &mut dyn FnMut(),
+) -> Option<()> {
+    check_cancelled(cancelled).ok()?;
+    let Some(kernel) = DiffusionKernel::new(settings, pixel_um, dims) else {
+        return Some(());
+    };
+    apply_direct(
+        pixels,
+        dims.map(|v| v as usize),
+        &kernel,
+        settings,
+        pixel_um,
+        dims,
+        BoundaryReflect::ALL,
+        cancelled,
+        on_step,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_direct(
+    pixels: &mut [Channels],
+    [width, height]: [usize; 2],
+    kernel: &DiffusionKernel,
+    settings: DiffusionFilterSettings,
+    pixel_um: f64,
+    full_dims: [u32; 2],
+    reflect: BoundaryReflect,
+    cancelled: &AtomicBool,
+    on_step: &mut dyn FnMut(),
+) -> Option<()> {
+    let r = kernel.radius;
+    let pad_left = if reflect.left { r } else { 0 };
+    let pad_top = if reflect.top { r } else { 0 };
+    let [buf_w, buf_h] = reflect.padded_dims([width, height], r);
     let plan = FftPlan2d::new(buf_w, buf_h);
     let key = PsfCacheKey::new(settings, pixel_um, full_dims, &plan);
-    let mut psf = PsfSource::new(&kernel, &plan, key, cancelled)?;
+    let mut psf = PsfSource::new(kernel, &plan, key, cancelled)?;
+    on_step();
     let half_w = plan.half_w;
     let strip_cap = STRIP_ROWS.min(buf_h.max(height));
     let mut row_strip = vec![Complex::default(); strip_cap * half_w];
@@ -1455,9 +1720,11 @@ pub(crate) fn apply_cancellable(
                 buf_h,
                 cancelled,
             )?;
+            on_step();
         }
 
-        psf.convolve(c, &kernel, &plan, &mut col_major, cancelled)?;
+        psf.convolve(c, kernel, &plan, &mut col_major, cancelled)?;
+        on_step();
 
         for y0 in (0..height).step_by(strip_cap) {
             let strip_h = (height - y0).min(strip_cap);
@@ -1473,6 +1740,7 @@ pub(crate) fn apply_cancellable(
             let spec = &row_strip[..strip_h * half_w];
             let dst_rows = &mut pixels[y0 * width..(y0 + strip_h) * width];
             plan.real_rows_inverse_blend(spec, dst_rows, width, pad_left, c, keep, p_s, cancelled)?;
+            on_step();
         }
     }
 
@@ -1484,7 +1752,30 @@ pub(crate) fn apply_cancellable(
 /// a full-halo input buffer. Automatically uses Slim Direct 2D FFT below
 /// `DIRECT_FFT_BUDGET_BYTES` and 2D Partitioned Overlap-Save above it.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn convolve_windowed_cancellable<S: Sync>(
+#[cfg(test)]
+fn convolve_windowed_cancellable<S: Sync>(
+    out_rect: [u32; 4],
+    settings: DiffusionFilterSettings,
+    pixel_um: f64,
+    full_dims: [u32; 2],
+    cancelled: &AtomicBool,
+    prepare_window: impl FnMut([u32; 4], &AtomicBool) -> Option<S>,
+    sample: impl Fn(&S, u32, u32) -> Channels + Sync,
+) -> Option<Vec<Channels>> {
+    convolve_windowed_with_progress_cancellable(
+        out_rect,
+        settings,
+        pixel_um,
+        full_dims,
+        cancelled,
+        prepare_window,
+        sample,
+        &mut || {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn convolve_windowed_with_progress_cancellable<S: Sync>(
     out_rect: [u32; 4],
     settings: DiffusionFilterSettings,
     pixel_um: f64,
@@ -1492,6 +1783,7 @@ pub(crate) fn convolve_windowed_cancellable<S: Sync>(
     cancelled: &AtomicBool,
     mut prepare_window: impl FnMut([u32; 4], &AtomicBool) -> Option<S>,
     sample: impl Fn(&S, u32, u32) -> Channels + Sync,
+    on_step: &mut dyn FnMut(),
 ) -> Option<Vec<Channels>> {
     check_cancelled(cancelled).ok()?;
     let [ox, oy, ow, oh] = out_rect;
@@ -1513,6 +1805,7 @@ pub(crate) fn convolve_windowed_cancellable<S: Sync>(
                 Ok::<_, ()>(())
             })
             .ok()?;
+        on_step();
         return Some(out);
     };
 
@@ -1525,6 +1818,7 @@ pub(crate) fn convolve_windowed_cancellable<S: Sync>(
     let mut out = vec![[0.0; 3]; len];
     if direct_fft_working_bytes(buf_w, buf_h, r, kernel.shared_channels) > DIRECT_FFT_BUDGET_BYTES {
         let inv_norm = kernel.normalization::<3>(cancelled)?;
+        on_step();
         ols::convolve_windowed_ols(
             &mut out,
             out_rect,
@@ -1535,6 +1829,7 @@ pub(crate) fn convolve_windowed_cancellable<S: Sync>(
             cancelled,
             &mut prepare_window,
             &sample,
+            on_step,
         )?;
         return Some(out);
     }
@@ -1569,9 +1864,11 @@ pub(crate) fn convolve_windowed_cancellable<S: Sync>(
         })
         .ok()?;
 
+    on_step();
     let plan = FftPlan2d::new(buf_w, buf_h);
     let key = PsfCacheKey::new(settings, pixel_um, full_dims, &plan);
     let mut psf = PsfSource::new(&kernel, &plan, key, cancelled)?;
+    on_step();
     let half_w = plan.half_w;
     let strip_cap = STRIP_ROWS.min(buf_h);
     let mut row_strip = vec![Complex::default(); strip_cap * half_w];
@@ -1609,9 +1906,11 @@ pub(crate) fn convolve_windowed_cancellable<S: Sync>(
                 buf_h,
                 cancelled,
             )?;
+            on_step();
         }
 
         psf.convolve(c, &kernel, &plan, &mut col_major, cancelled)?;
+        on_step();
 
         for y0 in (0..oh_u).step_by(strip_cap) {
             let strip_h = (oh_u - y0).min(strip_cap);
@@ -1627,6 +1926,7 @@ pub(crate) fn convolve_windowed_cancellable<S: Sync>(
             let spec = &row_strip[..strip_h * half_w];
             let dst_rows = &mut out[y0 * ow_u..(y0 + strip_h) * ow_u];
             plan.real_rows_inverse_blend(spec, dst_rows, ow_u, r, c, keep, p_s, cancelled)?;
+            on_step();
         }
     }
 
@@ -1861,6 +2161,77 @@ mod tests {
     }
 
     #[test]
+    fn rayon_worker_computes_an_in_flight_spectrum_without_blocking_the_leader() {
+        use std::sync::{atomic::Ordering, mpsc};
+
+        let cache = PsfCache::default();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let leader_cancelled = AtomicBool::new(false);
+        let waiter_cancelled = AtomicBool::new(false);
+        let dims = [24, 20];
+        let pixel_um = 40.0;
+        let plan = FftPlan2d::new(32, 30);
+        let settings = DiffusionFilterSettings {
+            enabled: true,
+            ..DiffusionFilterSettings::default()
+        };
+        let kernel = DiffusionKernel::new(settings, pixel_um, dims).unwrap();
+        let key = PsfCacheKey::new(settings, pixel_um, dims, &plan);
+
+        std::thread::scope(|scope| {
+            let (in_flight, ready) = mpsc::channel();
+            let (finish, may_finish) = mpsc::channel();
+            let (done, waiter_done) = mpsc::channel();
+            let leader = scope.spawn({
+                let pool = &pool;
+                let cache = &cache;
+                let plan = &plan;
+                let kernel = &kernel;
+                let leader_cancelled = &leader_cancelled;
+                move || {
+                    cache.get_or_compute(key, leader_cancelled, || {
+                        in_flight.send(()).unwrap();
+                        may_finish.recv().unwrap();
+                        pool.install(|| PsfSpectrum::new(kernel, plan, leader_cancelled))
+                    })
+                }
+            });
+            ready.recv().unwrap();
+            let waiter = scope.spawn({
+                let pool = &pool;
+                let cache = &cache;
+                let plan = &plan;
+                let kernel = &kernel;
+                let waiter_cancelled = &waiter_cancelled;
+                move || {
+                    let computed = pool.install(|| {
+                        cache.get_or_compute(key, waiter_cancelled, || {
+                            PsfSpectrum::new(kernel, plan, waiter_cancelled)
+                        })
+                    });
+                    done.send(computed).unwrap();
+                }
+            });
+
+            // In the deadlocking implementation the only worker parks on
+            // this key. Cancel it on timeout so the regression can fail cleanly.
+            let result = waiter_done.recv_timeout(Duration::from_secs(3));
+            waiter_cancelled.store(true, Ordering::Relaxed);
+            finish.send(()).unwrap();
+            let published = leader.join().unwrap().unwrap();
+            waiter.join().unwrap();
+            let computed = result
+                .expect("Rayon worker waited on an in-flight PSF")
+                .unwrap();
+            assert_eq!(computed.channel(0), published.channel(0));
+            assert!(Arc::ptr_eq(&published, &cache.lookup(key).unwrap()));
+        });
+    }
+
+    #[test]
     fn concurrent_cache_misses_deduplicate_work_and_recover_from_cancelled_leader() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2078,7 +2449,7 @@ mod tests {
     #[test]
     fn partitioned_ols_matches_direct_fft_across_multi_chunk_blocks_and_boundaries() {
         // Use `block_side = 16` (`32x32` FFT) with `width = 105, height = 74` and a PSF radius
-        // of `36` (`k_side = 73`, `p_count = 5 > MAX_PSF_CHUNK = 4`, `bx_count = 7 > MAX_ACC_BLOCKS = 6`)
+        // of `36` (`k_side = 73`, five partitions, seven horizontal and five vertical output blocks)
         // so both PSF chunking and output-accumulator chunking are exercised simultaneously.
         let width = 105_u32;
         let height = 74_u32;
@@ -2164,6 +2535,7 @@ mod tests {
             for rect in [[0, 0, 35, 29], [19, 13, 67, 41], [70, 45, 35, 29]] {
                 let [ox, oy, ow, oh] = rect;
                 let mut ols_win = vec![[0.0; 3]; (ow * oh) as usize];
+                let mut steps = 0;
                 ols::convolve_windowed_ols(
                     &mut ols_win,
                     rect,
@@ -2177,8 +2549,13 @@ mod tests {
                         Some(())
                     },
                     &|(), x, y| src[(y * width + x) as usize],
+                    &mut || steps += 1,
                 )
                 .unwrap();
+                assert_eq!(
+                    steps,
+                    ols::progress_steps(ow, oh, kernel.radius, 16, kernel.shared_channels)
+                );
 
                 let mut max_win_err = 0.0_f64;
                 for dy in 0..oh {
@@ -2200,6 +2577,83 @@ mod tests {
     }
 
     #[test]
+    fn uncached_psf_source_matches_cached_spectrum_for_shared_and_tinted_kernels() {
+        let dims = [24_u32, 20];
+        let pixel_um = 40.0;
+        let cancelled = AtomicBool::new(false);
+        let plan = FftPlan2d::new(40, 36);
+        let base_cols: Vec<Complex> = (0..plan.half_w * plan.ny)
+            .map(|i| {
+                let re = ((i * 17 + 3) % 29) as f64 * 0.05 - 0.7;
+                let im = ((i * 13 + 7) % 31) as f64 * 0.04 - 0.6;
+                Complex::new(re, im)
+            })
+            .collect();
+
+        for (family, halo_warmth, expect_shared) in [
+            (DiffusionFilterFamily::Glimmerglass, 0.0, true),
+            (DiffusionFilterFamily::BlackProMist, 0.35, false),
+        ] {
+            let settings = DiffusionFilterSettings {
+                enabled: true,
+                family,
+                strength: 0.75,
+                spatial_scale: 1.0,
+                halo_warmth,
+            };
+            let kernel = DiffusionKernel::new(settings, pixel_um, dims).unwrap();
+            assert_eq!(kernel.shared_channels, expect_shared);
+
+            let mut cached = PsfSource::Spectrum(Arc::new(
+                PsfSpectrum::new(&kernel, &plan, &cancelled).unwrap(),
+            ));
+            let mut uncached = PsfSource::uncached(&kernel, &plan, &cancelled).unwrap();
+            let mut channel_outputs = Vec::new();
+
+            for c in 0..3 {
+                let mut cached_cols = base_cols.clone();
+                let mut uncached_cols = base_cols.clone();
+                cached
+                    .convolve(c, &kernel, &plan, &mut cached_cols, &cancelled)
+                    .unwrap();
+                uncached
+                    .convolve(c, &kernel, &plan, &mut uncached_cols, &cancelled)
+                    .unwrap();
+
+                let PsfSource::Uncached { rows_ready, .. } = &uncached else {
+                    unreachable!("expected uncached PSF source");
+                };
+                assert_eq!(*rows_ready, expect_shared);
+
+                let max_err = cached_cols
+                    .iter()
+                    .zip(&uncached_cols)
+                    .map(|(a, b)| (a.re - b.re).abs().max((a.im - b.im).abs()))
+                    .fold(0.0_f64, f64::max);
+                assert!(
+                    max_err < 1e-12,
+                    "{family:?} channel {c}: uncached vs cached max_err={max_err:e}"
+                );
+                channel_outputs.push(uncached_cols);
+            }
+
+            let red_blue_diff = channel_outputs[0]
+                .iter()
+                .zip(&channel_outputs[2])
+                .map(|(r, b)| (r.re - b.re).abs().max((r.im - b.im).abs()))
+                .fold(0.0_f64, f64::max);
+            if expect_shared {
+                assert!(red_blue_diff == 0.0, "shared channels should match exactly");
+            } else {
+                assert!(
+                    red_blue_diff > 1e-5,
+                    "warmth-tinted kernel should produce distinct channel spectra"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn scratch_bytes_stays_bounded_for_24mp_and_60mp_cinebloom() {
         let settings = DiffusionFilterSettings {
             enabled: true,
@@ -2208,15 +2662,27 @@ mod tests {
             spatial_scale: 1.0,
             halo_warmth: 0.35,
         };
-        for ([w, h], pixel_um) in [([6000, 4000], 6.0), ([9504, 6336], 3.79)] {
+        for ([w, h], pixel_um) in [
+            ([6000, 4000], 6.0),
+            ([8988, 5992], 4.0),
+            ([9504, 6336], 3.79),
+        ] {
             let r = radius_px(settings, pixel_um, [w, h]);
             assert!(r >= 1999, "expected large radius, got {r}");
             for tile_w in [512, 1536, 3072, w] {
-                let bytes = scratch_bytes([tile_w, h.min(1024)], settings, pixel_um, [w, h]);
+                let bytes = ols::working_bytes(tile_w, h.min(1024), r as usize);
                 assert!(
                     bytes <= DIRECT_FFT_BUDGET_BYTES,
                     "{w}x{h} tile_w={tile_w}: scratch_bytes={bytes} exceeds {DIRECT_FFT_BUDGET_BYTES}"
                 );
+                for threads in [1, 16, 64, 256] {
+                    let bytes =
+                        ols::working_bytes_with_threads(tile_w, h.min(1024), r as usize, threads);
+                    assert!(
+                        bytes <= DIRECT_FFT_BUDGET_BYTES,
+                        "{w}x{h} tile_w={tile_w} threads={threads}: scratch_bytes={bytes} exceeds {DIRECT_FFT_BUDGET_BYTES}"
+                    );
+                }
             }
         }
     }

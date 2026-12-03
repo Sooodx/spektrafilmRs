@@ -1,7 +1,8 @@
 use crate::engine::{
-    Engine, GlareField, MAX_MATERIALIZED_ENLARGER_PIXELS, NegativeKey, OLS_TILE_SIDE,
-    OutputColorSpace, OutputTransform, SpatialOrigin, apply_unsharp_mask_cancellable,
-    check_cancelled, crop_channels, encode_scan, encode_srgb,
+    Engine, GlareField, MAX_CACHED_SAMPLE_BLOCKS, MAX_MATERIALIZED_ENLARGER_PIXELS, NegativeKey,
+    OLS_TILE_HEIGHT, OLS_TILE_SIDE, OutputColorSpace, OutputTransform, SAMPLE_BLOCK_SIDE,
+    SpatialOrigin, apply_unsharp_mask_cancellable, check_cancelled, crop_channels, encode_scan,
+    encode_srgb,
 };
 use image::{
     DynamicImage, ImageBuffer, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Rgb,
@@ -10,12 +11,13 @@ use image::{
 use moxcms::{ColorProfile, DataColorSpace, Layout, ProfileText, ToneReprCurve, TransformOptions};
 use rayon::prelude::*;
 use std::{
+    cmp::Reverse,
     fs::File,
-    io::{self, BufWriter, Cursor, Seek, SeekFrom, Write},
+    io::{self, BufWriter, Cursor, Read, Seek, SeekFrom, Write},
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
     },
 };
 use tempfile::NamedTempFile;
@@ -214,7 +216,7 @@ impl CropRect {
         (width, height)
     }
 
-    fn padded(self, pad: u32, (width, height): (u32, u32)) -> Self {
+    pub(crate) fn padded(self, pad: u32, (width, height): (u32, u32)) -> Self {
         let x = self.x.saturating_sub(pad);
         let y = self.y.saturating_sub(pad);
         let right = (self.x + self.width).saturating_add(pad).min(width);
@@ -240,7 +242,7 @@ impl CropRect {
         }
     }
 
-    fn pixels(self) -> u64 {
+    pub(crate) fn pixels(self) -> u64 {
         u64::from(self.width) * u64::from(self.height)
     }
 
@@ -462,6 +464,77 @@ impl SpatialTilePlan {
             .saturating_add(self.enlarger_pad)
             .saturating_add(self.scan_pad)
     }
+
+    fn export_tile_scratch(
+        self,
+        engine: &Engine,
+        [tile_width, tile_height]: [u32; 2],
+        separate_optical_stages: bool,
+    ) -> (u64, u64) {
+        let (width, height) = self.grid.dimensions();
+        let mut peak = (0, 0);
+        // The clipped halos of edge tiles can select a different FFT path.
+        for y in (0..height).step_by(tile_height as usize) {
+            for x in (0..width).step_by(tile_width as usize) {
+                let rect = CropRect {
+                    x,
+                    y,
+                    width: tile_width.min(width - x),
+                    height: tile_height.min(height - y),
+                };
+                let (prepare, render) = engine.spatial_tile_scratch_bytes(
+                    rect,
+                    [width, height],
+                    self.pixel_um,
+                    separate_optical_stages,
+                );
+                peak = (peak.0.max(prepare), peak.1.max(render));
+            }
+        }
+        peak
+    }
+
+    fn optical_export_tile_dims(self, engine: &Engine, separate_optical_stages: bool) -> [u32; 2] {
+        let (width, height) = self.grid.dimensions();
+        let preferred = [width.min(OLS_TILE_SIDE), height.min(OLS_TILE_HEIGHT)];
+        let footprint = |dims| {
+            let (prepare, render) = self.export_tile_scratch(engine, dims, separate_optical_stages);
+            prepare.max(render)
+        };
+        let preferred_bytes = footprint(preferred);
+        if preferred_bytes <= TILE_SCRATCH_BUDGET_BYTES {
+            return preferred;
+        }
+
+        // Preserve sample-block alignment for scratch-file reads and writes.
+        let mut best = preferred;
+        let key = |bytes: u64, [w, h]: [u32; 2]| {
+            let over_budget = bytes > TILE_SCRATCH_BUDGET_BYTES;
+            (
+                over_budget,
+                if over_budget { bytes } else { 0 },
+                Reverse(u64::from(w) * u64::from(h)),
+            )
+        };
+        let mut best_key = key(preferred_bytes, preferred);
+        for h in 1..=OLS_TILE_HEIGHT / SAMPLE_BLOCK_SIDE {
+            for w in 1..=OLS_TILE_SIDE / SAMPLE_BLOCK_SIDE {
+                let dims = [
+                    width.min(w * SAMPLE_BLOCK_SIDE),
+                    height.min(h * SAMPLE_BLOCK_SIDE),
+                ];
+                let bytes = footprint(dims);
+                // A single padded tile can exceed the worker budget for very
+                // wide recursive halos. Minimize its working set in that case.
+                let candidate_key = key(bytes, dims);
+                if candidate_key < best_key {
+                    best = dims;
+                    best_key = candidate_key;
+                }
+            }
+        }
+        best
+    }
 }
 
 enum SpatialTileStage {
@@ -568,6 +641,7 @@ impl SpatialTile {
                 pixels
             }
         };
+        drop(glare);
         apply_unsharp_mask_cancellable(
             &mut pixels,
             rect.width as usize,
@@ -651,6 +725,103 @@ impl ExportFormat {
     }
 }
 
+const TILE_SCRATCH_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
+const FULL_FRAME_SCRATCH_BUDGET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+fn full_frame_scratch_budget(available: u64, live_image_bytes: u64) -> u64 {
+    // Leave half the currently available memory for the system and concurrent jobs,
+    // and reserve the image buffers, including output pages that may be untouched.
+    (available / 2)
+        .saturating_sub(live_image_bytes)
+        .min(FULL_FRAME_SCRATCH_BUDGET_BYTES)
+}
+
+fn available_export_memory() -> u64 {
+    let mut system = sysinfo::System::new();
+    system.refresh_memory_specifics(sysinfo::MemoryRefreshKind::new().with_ram());
+    let available = system.available_memory();
+    #[cfg(target_os = "linux")]
+    let available = linux_cgroup_available_memory(available).unwrap_or(0);
+    available
+}
+
+#[cfg(target_os = "linux")]
+fn linux_cgroup_available_memory(available: u64) -> Option<u64> {
+    let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    cgroup_available_memory_from(
+        available,
+        &groups,
+        Path::new("/sys/fs/cgroup"),
+        Path::new("/sys/fs/cgroup/memory"),
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn cgroup_available_memory_from(
+    mut available: u64,
+    proc_cgroup: &str,
+    v2_root: &Path,
+    v1_memory_root: &Path,
+) -> Option<u64> {
+    // A host's MemAvailable can exceed the process's cgroup limit. Check its
+    // group and ancestors for v2 and for the memory controller on v1.
+    for line in proc_cgroup.lines() {
+        let mut fields = line.splitn(3, ':');
+        fields.next()?;
+        let controllers = fields.next()?;
+        let path = Path::new(fields.next()?);
+        let (root, limit_name, used_name, reclaimable_key) = if controllers.is_empty() {
+            (v2_root, "memory.max", "memory.current", "inactive_file")
+        } else if controllers.split(',').any(|name| name == "memory") {
+            (
+                v1_memory_root,
+                "memory.limit_in_bytes",
+                "memory.usage_in_bytes",
+                "total_inactive_file",
+            )
+        } else {
+            continue;
+        };
+        let group = root.join(path.strip_prefix("/").ok()?);
+        for dir in group.ancestors().take_while(|dir| dir.starts_with(root)) {
+            let limit = match std::fs::read_to_string(dir.join(limit_name)) {
+                Ok(limit) if limit.trim() == "max" => continue,
+                Ok(limit) => limit.trim().parse::<u64>().ok()?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            let used = std::fs::read_to_string(dir.join(used_name))
+                .ok()?
+                .trim()
+                .parse::<u64>()
+                .ok()?;
+            if limit.saturating_sub(used) < available {
+                let reclaimable = read_cgroup_stat_value(&dir.join("memory.stat"), reclaimable_key);
+                let working_set = used.saturating_sub(reclaimable);
+                available = available.min(limit.saturating_sub(working_set));
+            }
+        }
+    }
+    Some(available)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_cgroup_stat_value(path: &Path, key: &str) -> u64 {
+    let Ok(stat) = std::fs::read_to_string(path) else {
+        return 0;
+    };
+    for line in stat.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() == Some(key) {
+            return parts
+                .next()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0);
+        }
+    }
+    0
+}
+
 const EXPORT_WRITING: u8 = 0;
 const EXPORT_CANCELLED: u8 = 1;
 const EXPORT_COMMITTING: u8 = 2;
@@ -661,11 +832,51 @@ pub struct ExportProgress {
     phase: AtomicU8,
     cancelled: AtomicBool,
     rows: AtomicU32,
+    work_done: AtomicU64,
+    work_total: AtomicU64,
 }
 
 impl ExportProgress {
     pub fn rows(&self) -> u32 {
         self.rows.load(Ordering::Relaxed)
+    }
+
+    pub fn progress_per_mille(&self, height: u32) -> u16 {
+        let rows = self.rows();
+        if rows >= height {
+            return 1000;
+        }
+        let total = self.work_total.load(Ordering::Relaxed);
+        let done = self.work_done.load(Ordering::Relaxed);
+        let (done, total) = if total == 0 {
+            (u64::from(rows), u64::from(height))
+        } else {
+            (done.min(total), total)
+        };
+        if done == 0 {
+            return 0;
+        }
+        ((999 * u128::from(done) / u128::from(total)) as u16).max(1)
+    }
+
+    fn set_work_total(&self, total: u64) {
+        debug_assert!(total > 0);
+        let previous = self.work_total.swap(total, Ordering::Relaxed);
+        debug_assert_eq!(previous, 0);
+    }
+
+    fn add_work(&self, delta: u64) {
+        let previous = self.work_done.fetch_add(delta, Ordering::Relaxed);
+        debug_assert!(previous + delta <= self.work_total.load(Ordering::Relaxed));
+    }
+
+    fn check_work_complete(&self) -> Result<(), String> {
+        self.check_cancelled()?;
+        debug_assert_eq!(
+            self.work_done.load(Ordering::Relaxed),
+            self.work_total.load(Ordering::Relaxed)
+        );
+        Ok(())
     }
 
     pub fn can_cancel(&self) -> bool {
@@ -772,7 +983,7 @@ fn persist_export(
     replace_existing: bool,
     progress: &ExportProgress,
     before_commit: impl FnOnce() -> Result<(), String>,
-    encode: impl FnOnce(&mut File) -> Result<(), String>,
+    encode: impl FnOnce(&mut File, &Path) -> Result<(), String>,
 ) -> Result<(), String> {
     progress.check_cancelled()?;
     let directory = path
@@ -780,7 +991,7 @@ fn persist_export(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let mut output = NamedTempFile::new_in(directory).map_err(|e| e.to_string())?;
-    encode(output.as_file_mut())?;
+    encode(output.as_file_mut(), directory)?;
     progress.begin_commit()?;
     before_commit()?;
     if replace_existing {
@@ -936,6 +1147,273 @@ fn convert_input(
         return Err(NON_FINITE_INPUT.into());
     }
     Ok(color)
+}
+
+struct SampleBlockEntry {
+    bx: u32,
+    by: u32,
+    stride: u32,
+    samples: Arc<Vec<[f64; 3]>>,
+}
+
+#[derive(Default)]
+struct BlockSampleCache {
+    // Most recently used entry last.
+    entries: Vec<SampleBlockEntry>,
+}
+
+struct BlockWindow {
+    bx0: u32,
+    by0: u32,
+    bx_span: usize,
+    blocks: Vec<(u32, Arc<Vec<[f64; 3]>>)>,
+}
+
+impl BlockWindow {
+    #[inline]
+    fn sample(&self, sx: u32, sy: u32) -> [f64; 3] {
+        let bx = (sx / SAMPLE_BLOCK_SIDE - self.bx0) as usize;
+        let by = (sy / SAMPLE_BLOCK_SIDE - self.by0) as usize;
+        let lx = (sx % SAMPLE_BLOCK_SIDE) as usize;
+        let ly = (sy % SAMPLE_BLOCK_SIDE) as usize;
+        let (stride, ref data) = self.blocks[by * self.bx_span + bx];
+        data[ly * stride as usize + lx]
+    }
+}
+
+impl BlockSampleCache {
+    fn get_promote(&mut self, bx: u32, by: u32) -> Option<(u32, Arc<Vec<[f64; 3]>>)> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|entry| entry.bx == bx && entry.by == by)?;
+        let entry = self.entries.remove(pos);
+        let out = (entry.stride, Arc::clone(&entry.samples));
+        self.entries.push(entry);
+        Some(out)
+    }
+
+    fn contains(&self, bx: u32, by: u32) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.bx == bx && entry.by == by)
+    }
+
+    fn prepare_window(
+        &mut self,
+        [wx, wy, ww, wh]: [u32; 4],
+        cancelled: &AtomicBool,
+        mut fill_missing: impl FnMut(u32, u32, u32, &AtomicBool, &mut Self) -> Option<()>,
+    ) -> Option<BlockWindow> {
+        check_cancelled(cancelled).ok()?;
+        let bx0 = wx / SAMPLE_BLOCK_SIDE;
+        let bx1 = (wx + ww - 1) / SAMPLE_BLOCK_SIDE;
+        let by0 = wy / SAMPLE_BLOCK_SIDE;
+        let by1 = (wy + wh - 1) / SAMPLE_BLOCK_SIDE;
+        let bx_span = (bx1 - bx0 + 1) as usize;
+        let by_span = (by1 - by0 + 1) as usize;
+        let window_blocks = bx_span * by_span;
+        let mut blocks = Vec::with_capacity(window_blocks);
+
+        // Make room for the entire window before allocating any misses.
+        // Keep all existing blocks that overlap it and then the most recent
+        // blocks outside it, so peak live samples obey the cache budget.
+        let outside = |entry: &SampleBlockEntry| {
+            !(bx0..=bx1).contains(&entry.bx) || !(by0..=by1).contains(&entry.by)
+        };
+        let mut excess = self
+            .entries
+            .iter()
+            .filter(|entry| outside(entry))
+            .count()
+            .saturating_sub(MAX_CACHED_SAMPLE_BLOCKS.saturating_sub(window_blocks));
+        if excess > 0 {
+            self.entries.retain(|entry| {
+                if excess > 0 && outside(entry) {
+                    excess -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+
+        for by in by0..=by1 {
+            for bx in bx0..=bx1 {
+                if let Some(found) = self.get_promote(bx, by) {
+                    blocks.push(found);
+                } else {
+                    fill_missing(bx, by, bx1, cancelled, self)?;
+                    let found = self
+                        .get_promote(bx, by)
+                        .expect("fill_missing must insert requested block");
+                    blocks.push(found);
+                }
+            }
+        }
+        if self.entries.len() > MAX_CACHED_SAMPLE_BLOCKS {
+            let drop_count = self.entries.len() - MAX_CACHED_SAMPLE_BLOCKS;
+            self.entries.drain(0..drop_count);
+        }
+        Some(BlockWindow {
+            bx0,
+            by0,
+            bx_span,
+            blocks,
+        })
+    }
+}
+
+#[derive(Default)]
+struct TileSampleCaches {
+    cam_raw: BlockSampleCache,
+    print_raw: BlockSampleCache,
+}
+
+/// A file-backed linear print exposure grid for two large optical filters.
+/// Develop the camera stage once per tile, then let the enlarger read bounded
+/// sample windows without repeating the camera FFT on cache misses.
+struct PrintExposureScratch<'a> {
+    file: Mutex<File>,
+    directory: &'a Path,
+    dims: (u32, u32),
+}
+
+impl PrintExposureScratch<'_> {
+    fn block_offset(dims: (u32, u32), bx: u32, by: u32) -> u64 {
+        let cols = u64::from(dims.0.div_ceil(SAMPLE_BLOCK_SIDE));
+        let index = u64::from(by) * cols + u64::from(bx);
+        index * u64::from(SAMPLE_BLOCK_SIDE).pow(2) * size_of::<[f64; 3]>() as u64
+    }
+
+    fn write_tile(
+        &mut self,
+        rect: CropRect,
+        raw: &[[f64; 3]],
+        progress: &ExportProgress,
+    ) -> Result<(), String> {
+        debug_assert_eq!(rect.x % SAMPLE_BLOCK_SIDE, 0);
+        debug_assert_eq!(rect.y % SAMPLE_BLOCK_SIDE, 0);
+        debug_assert!(
+            rect.width.is_multiple_of(SAMPLE_BLOCK_SIDE) || rect.x + rect.width == self.dims.0
+        );
+        debug_assert!(
+            rect.height.is_multiple_of(SAMPLE_BLOCK_SIDE) || rect.y + rect.height == self.dims.1
+        );
+        let file = self.file.get_mut().unwrap();
+        let mut bytes = Vec::with_capacity(
+            rect.width.min(SAMPLE_BLOCK_SIDE) as usize
+                * rect.height.min(SAMPLE_BLOCK_SIDE) as usize
+                * size_of::<[f64; 3]>(),
+        );
+        for y in (0..rect.height).step_by(SAMPLE_BLOCK_SIDE as usize) {
+            let bh = (rect.height - y).min(SAMPLE_BLOCK_SIDE) as usize;
+            for x in (0..rect.width).step_by(SAMPLE_BLOCK_SIDE as usize) {
+                let bw = (rect.width - x).min(SAMPLE_BLOCK_SIDE) as usize;
+                bytes.clear();
+                for dy in 0..bh {
+                    progress.check_cancelled()?;
+                    let start = (y as usize + dy) * rect.width as usize + x as usize;
+                    for sample in raw[start..start + bw].as_flattened() {
+                        bytes.extend_from_slice(&sample.to_ne_bytes());
+                    }
+                }
+                let bx = (rect.x + x) / SAMPLE_BLOCK_SIDE;
+                let by = (rect.y + y) / SAMPLE_BLOCK_SIDE;
+                file.seek(SeekFrom::Start(Self::block_offset(self.dims, bx, by)))
+                    .and_then(|_| file.write_all(&bytes))
+                    .map_err(|error| Self::io_error(self.directory, error))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_block(&self, bx: u32, by: u32) -> io::Result<SampleBlockEntry> {
+        let bw = (self.dims.0 - bx * SAMPLE_BLOCK_SIDE).min(SAMPLE_BLOCK_SIDE);
+        let bh = (self.dims.1 - by * SAMPLE_BLOCK_SIDE).min(SAMPLE_BLOCK_SIDE);
+        let count = bw as usize * bh as usize;
+        let mut bytes = vec![0; count * size_of::<[f64; 3]>()];
+        // Hold the file lock for the seek and read only. This section never
+        // enters the Rayon pool.
+        {
+            let mut file = self.file.lock().unwrap();
+            file.seek(SeekFrom::Start(Self::block_offset(self.dims, bx, by)))?;
+            file.read_exact(&mut bytes)?;
+        }
+        let samples = bytes
+            .as_chunks::<24>()
+            .0
+            .iter()
+            .map(|pixel| {
+                let channels = pixel.as_chunks::<8>().0;
+                [channels[0], channels[1], channels[2]].map(f64::from_ne_bytes)
+            })
+            .collect();
+        Ok(SampleBlockEntry {
+            bx,
+            by,
+            stride: bw,
+            samples: Arc::new(samples),
+        })
+    }
+
+    fn io_error(directory: &Path, error: io::Error) -> String {
+        format!(
+            "无法在「{}」读写扩散临时文件，请检查目录权限和磁盘空间：{error}",
+            directory.display()
+        )
+    }
+
+    fn diffuse_tile(
+        &self,
+        plan: SpatialTilePlan,
+        interior: CropRect,
+        engine: &Engine,
+        progress: &ExportProgress,
+        cache: &mut BlockSampleCache,
+    ) -> Result<SpatialTile, String> {
+        let mut io_error = None;
+        let cancelled = &progress.cancelled;
+        let print_raw = engine
+            .diffuse_enlarger_windowed_with_progress_cancellable(
+                [interior.x, interior.y, interior.width, interior.height],
+                [self.dims.0, self.dims.1],
+                plan.pixel_um,
+                cancelled,
+                |win, cancelled| {
+                    cache.prepare_window(win, cancelled, |bx, by, _, _, cache| {
+                        match self.read_block(bx, by) {
+                            Ok(block) => {
+                                cache.entries.push(block);
+                                Some(())
+                            }
+                            Err(error) => {
+                                io_error = Some(error);
+                                None
+                            }
+                        }
+                    })
+                },
+                |win, sx, sy| win.sample(sx, sy),
+                &mut || progress.add_work(1),
+            )
+            .ok_or_else(|| {
+                io_error.map_or_else(
+                    || CANCELLED.to_owned(),
+                    |error| Self::io_error(self.directory, error),
+                )
+            })?;
+        let glare = plan
+            .grid
+            .print_glare(engine, interior, cancelled)
+            .ok_or_else(|| CANCELLED.to_owned())?;
+        progress.add_work(1);
+        Ok(SpatialTile {
+            rect: interior,
+            stage: SpatialTileStage::PrintRaw(print_raw),
+            glare,
+        })
+    }
 }
 
 impl Photo {
@@ -1572,6 +2050,7 @@ impl Photo {
         Some(samples)
     }
 
+    #[cfg(test)]
     fn develop_tile_negative(
         &self,
         plan: SpatialTilePlan,
@@ -1579,6 +2058,29 @@ impl Photo {
         engine: &Engine,
         cancelled: &AtomicBool,
         cache_negative: bool,
+    ) -> Option<Arc<Vec<[f64; 3]>>> {
+        let mut cam_cache = BlockSampleCache::default();
+        self.develop_tile_negative_with_caches(
+            plan,
+            enlarger_rect,
+            engine,
+            cancelled,
+            cache_negative,
+            &mut cam_cache,
+            &mut || {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn develop_tile_negative_with_caches(
+        &self,
+        plan: SpatialTilePlan,
+        enlarger_rect: CropRect,
+        engine: &Engine,
+        cancelled: &AtomicBool,
+        cache_negative: bool,
+        cam_cache: &mut BlockSampleCache,
+        on_step: &mut dyn FnMut(),
     ) -> Option<Arc<Vec<[f64; 3]>>> {
         let grid = plan.grid;
         let (width, height) = grid.dimensions();
@@ -1605,36 +2107,47 @@ impl Photo {
                 post_cam_rect.width,
                 post_cam_rect.height,
             ];
-            let raw = if grid.stride == 1 {
-                engine.diffuse_camera_windowed_cancellable(
-                    post_cam_arr,
-                    [width, height],
-                    plan.pixel_um,
-                    cancelled,
-                    |_, cancelled| check_cancelled(cancelled).ok(),
-                    |(), sx, sy| engine.film_raw_exposure(grid.sample(&self.linear, sx, sy)),
-                )?
-            } else {
-                engine.diffuse_camera_windowed_cancellable(
-                    post_cam_arr,
-                    [width, height],
-                    plan.pixel_um,
-                    cancelled,
-                    |[wx, wy, ww, wh], cancelled| {
-                        let win_rect = CropRect {
-                            x: wx,
-                            y: wy,
-                            width: ww,
-                            height: wh,
-                        };
-                        let mut samples = self.sample_grid(grid, win_rect, cancelled)?;
-                        engine.map_film_raw_exposure_in_place(&mut samples, cancelled)?;
-                        Some((win_rect, samples))
-                    },
-                    |(win_rect, samples), sx, sy| samples[win_rect.pixel_index(sx, sy)],
-                )?
-            };
-            Arc::new(engine.develop_post_camera_tile_cancellable(
+            let raw = engine.diffuse_camera_windowed_with_progress_cancellable(
+                post_cam_arr,
+                [width, height],
+                plan.pixel_um,
+                cancelled,
+                |win, cancelled| {
+                    cam_cache.prepare_window(win, cancelled, |bx, by, _, cancelled, cache| {
+                        let x0 = bx * SAMPLE_BLOCK_SIDE;
+                        let y0 = by * SAMPLE_BLOCK_SIDE;
+                        let bw = (width - x0).min(SAMPLE_BLOCK_SIDE);
+                        let bh = (height - y0).min(SAMPLE_BLOCK_SIDE);
+                        let mut samples = vec![[0.0; 3]; bw as usize * bh as usize];
+                        samples
+                            .par_chunks_exact_mut(bw as usize)
+                            .enumerate()
+                            .try_for_each(|(dy, row)| {
+                                check_cancelled(cancelled)?;
+                                let gy = y0 + dy as u32;
+                                for (dx, dst) in row.iter_mut().enumerate() {
+                                    *dst = engine.film_raw_exposure(grid.sample(
+                                        &self.linear,
+                                        x0 + dx as u32,
+                                        gy,
+                                    ));
+                                }
+                                Ok::<_, ()>(())
+                            })
+                            .ok()?;
+                        cache.entries.push(SampleBlockEntry {
+                            bx,
+                            by,
+                            stride: bw,
+                            samples: Arc::new(samples),
+                        });
+                        Some(())
+                    })
+                },
+                |win, sx, sy| win.sample(sx, sy),
+                on_step,
+            )?;
+            Arc::new(engine.develop_post_camera_tile_with_progress_cancellable(
                 raw,
                 post_cam_arr,
                 [
@@ -1646,11 +2159,12 @@ impl Photo {
                 plan.pixel_um,
                 grid.origin(0, 0),
                 cancelled,
+                on_step,
             )?)
         } else {
             let neg_rect = enlarger_rect.padded(plan.post_camera_neg_pad, (width, height));
             let densities = self.sample_grid(grid, neg_rect, cancelled)?;
-            Arc::new(engine.develop_negative_tile_cancellable(
+            let out = Arc::new(engine.develop_negative_tile_cancellable(
                 densities,
                 [neg_rect.x, neg_rect.y, neg_rect.width, neg_rect.height],
                 [
@@ -1663,7 +2177,9 @@ impl Photo {
                 plan.pixel_um,
                 grid.origin(0, 0),
                 cancelled,
-            )?)
+            )?);
+            on_step();
+            out
         };
         if let Some(key) = key {
             self.detail_negatives
@@ -1682,19 +2198,47 @@ impl Photo {
         cancelled: &AtomicBool,
         cache_negative: bool,
     ) -> Option<SpatialTile> {
+        let mut caches = TileSampleCaches::default();
+        self.develop_spatial_tile_with_caches(
+            plan,
+            interior,
+            engine,
+            cancelled,
+            cache_negative,
+            &mut caches,
+            &mut || {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn develop_spatial_tile_with_caches(
+        &self,
+        plan: SpatialTilePlan,
+        interior: CropRect,
+        engine: &Engine,
+        cancelled: &AtomicBool,
+        cache_negative: bool,
+        caches: &mut TileSampleCaches,
+        on_step: &mut dyn FnMut(),
+    ) -> Option<SpatialTile> {
         let grid = plan.grid;
         let dims = grid.dimensions();
+        let (width, height) = dims;
         let stage = if engine.has_active_enlarger_diffusion() {
             let enlarger_rect = interior.padded(plan.enlarger_pad, dims);
             let print_raw = if enlarger_rect.pixels() <= MAX_MATERIALIZED_ENLARGER_PIXELS {
-                let densities = self.develop_tile_negative(
+                // A previous streamed tile may have left print exposures cached.
+                caches.print_raw.entries.clear();
+                let densities = self.develop_tile_negative_with_caches(
                     plan,
                     enlarger_rect,
                     engine,
                     cancelled,
                     cache_negative,
+                    &mut caches.cam_raw,
+                    on_step,
                 )?;
-                engine.expose_and_diffuse_print_owned_cancellable(
+                let out = engine.expose_and_diffuse_print_owned_cancellable(
                     densities,
                     [
                         enlarger_rect.x,
@@ -1706,39 +2250,148 @@ impl Photo {
                     [dims.0, dims.1],
                     plan.pixel_um,
                     cancelled,
-                )?
+                )?;
+                on_step();
+                out
             } else {
-                engine.diffuse_enlarger_windowed_cancellable(
+                let cam_cache = &mut caches.cam_raw;
+                let print_cache = &mut caches.print_raw;
+                let total_cols = width.div_ceil(SAMPLE_BLOCK_SIDE);
+                engine.diffuse_enlarger_windowed_with_progress_cancellable(
                     [interior.x, interior.y, interior.width, interior.height],
                     [dims.0, dims.1],
                     plan.pixel_um,
                     cancelled,
-                    |[wx, wy, ww, wh], cancelled| {
-                        let win_rect = CropRect {
-                            x: wx,
-                            y: wy,
-                            width: ww,
-                            height: wh,
-                        };
-                        let densities =
-                            self.develop_tile_negative(plan, win_rect, engine, cancelled, false)?;
-                        let mut print_raw = Arc::unwrap_or_clone(densities);
-                        engine.map_print_linear_exposure_in_place(&mut print_raw, cancelled)?;
-                        Some((win_rect, print_raw))
+                    |win, cancelled| {
+                        print_cache.prepare_window(
+                            win,
+                            cancelled,
+                            |bx, by, bx1, cancelled, cache| {
+                                let y0 = by * SAMPLE_BLOCK_SIDE;
+                                let bh = (height - y0).min(SAMPLE_BLOCK_SIDE);
+                                if !engine.has_active_film_spatial_effects() {
+                                    let x0 = bx * SAMPLE_BLOCK_SIDE;
+                                    let bw = (width - x0).min(SAMPLE_BLOCK_SIDE);
+                                    let mut samples = vec![[0.0; 3]; bw as usize * bh as usize];
+                                    samples
+                                        .par_chunks_exact_mut(bw as usize)
+                                        .enumerate()
+                                        .try_for_each(|(dy, row)| {
+                                            check_cancelled(cancelled)?;
+                                            let gy = y0 + dy as u32;
+                                            for (dx, dst) in row.iter_mut().enumerate() {
+                                                let density = engine.develop_negative(grid.sample(
+                                                    &self.linear,
+                                                    x0 + dx as u32,
+                                                    gy,
+                                                ));
+                                                *dst =
+                                                    engine.print_linear_exposure(density).expect(
+                                                        "enlarger diffusion requires Print stage",
+                                                    );
+                                            }
+                                            Ok::<_, ()>(())
+                                        })
+                                        .ok()?;
+                                    cache.entries.push(SampleBlockEntry {
+                                        bx,
+                                        by,
+                                        stride: bw,
+                                        samples: Arc::new(samples),
+                                    });
+                                    return Some(());
+                                }
+
+                                // Group up to 3 missing horizontal blocks into one negative pass when
+                                // camera OLS isn't active, amortizing halation/DIR halos across blocks.
+                                let max_span = if plan.camera_pad > 0 { 1 } else { 3 };
+                                let mut bx_end = bx + 1;
+                                while bx_end < total_cols
+                                    && bx_end <= bx1
+                                    && bx_end - bx < max_span
+                                    && !cache.contains(bx_end, by)
+                                {
+                                    bx_end += 1;
+                                }
+                                let x0 = bx * SAMPLE_BLOCK_SIDE;
+                                let x1 = (bx_end * SAMPLE_BLOCK_SIDE).min(width);
+                                let strip_w = x1 - x0;
+                                let strip_rect = CropRect {
+                                    x: x0,
+                                    y: y0,
+                                    width: strip_w,
+                                    height: bh,
+                                };
+                                let densities = self.develop_tile_negative_with_caches(
+                                    plan,
+                                    strip_rect,
+                                    engine,
+                                    cancelled,
+                                    false,
+                                    cam_cache,
+                                    &mut || {},
+                                )?;
+                                let mut strip_raw = Arc::unwrap_or_clone(densities);
+                                engine.map_print_linear_exposure_in_place(
+                                    &mut strip_raw,
+                                    cancelled,
+                                )?;
+
+                                if bx_end - bx == 1 {
+                                    cache.entries.push(SampleBlockEntry {
+                                        bx,
+                                        by,
+                                        stride: strip_w,
+                                        samples: Arc::new(strip_raw),
+                                    });
+                                } else {
+                                    for cur_bx in bx..bx_end {
+                                        let sub_x0 = (cur_bx - bx) * SAMPLE_BLOCK_SIDE;
+                                        let sub_w = (x1 - cur_bx * SAMPLE_BLOCK_SIDE)
+                                            .min(SAMPLE_BLOCK_SIDE);
+                                        let mut block_vec =
+                                            Vec::with_capacity(sub_w as usize * bh as usize);
+                                        for row in 0..bh as usize {
+                                            let start = row * strip_w as usize + sub_x0 as usize;
+                                            block_vec.extend_from_slice(
+                                                &strip_raw[start..start + sub_w as usize],
+                                            );
+                                        }
+                                        cache.entries.push(SampleBlockEntry {
+                                            bx: cur_bx,
+                                            by,
+                                            stride: sub_w,
+                                            samples: Arc::new(block_vec),
+                                        });
+                                    }
+                                }
+                                Some(())
+                            },
+                        )
                     },
-                    |(win_rect, print_raw), sx, sy| print_raw[win_rect.pixel_index(sx, sy)],
+                    |win, sx, sy| win.sample(sx, sy),
+                    on_step,
                 )?
             };
             SpatialTileStage::PrintRaw(print_raw)
         } else {
-            let densities =
-                self.develop_tile_negative(plan, interior, engine, cancelled, cache_negative)?;
+            let densities = self.develop_tile_negative_with_caches(
+                plan,
+                interior,
+                engine,
+                cancelled,
+                cache_negative,
+                &mut caches.cam_raw,
+                on_step,
+            )?;
             SpatialTileStage::Negative(densities)
         };
+        let glare = grid.print_glare(engine, interior, cancelled)?;
+        on_step();
         Some(SpatialTile {
             rect: interior,
             stage,
-            glare: grid.print_glare(engine, interior, cancelled)?,
+            glare,
         })
     }
 
@@ -1789,23 +2442,31 @@ impl Photo {
         if format == ExportFormat::Jpeg && rect.width.max(rect.height) > u32::from(u16::MAX) {
             return Err("JPEG 的宽和高不能超过 65535 像素".into());
         }
-        persist_export(path, replace_existing, progress, before_commit, |writer| {
-            self.write_export(
-                writer,
-                engine,
-                format,
-                color_space,
-                rotation,
-                rect,
-                progress,
-            )
-        })
+        persist_export(
+            path,
+            replace_existing,
+            progress,
+            before_commit,
+            |writer, directory| {
+                self.write_export(
+                    writer,
+                    directory,
+                    engine,
+                    format,
+                    color_space,
+                    rotation,
+                    rect,
+                    progress,
+                )
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn write_export(
         &self,
         writer: impl Write + Seek,
+        directory: &Path,
         engine: &Engine,
         format: ExportFormat,
         color_space: OutputColorSpace,
@@ -1827,31 +2488,55 @@ impl Photo {
         );
         CancellableWriter::encode(writer, progress, |writer| match format {
             ExportFormat::Tiff16 => {
-                let rgb =
-                    self.render_export(rotation, rect, engine, &transform, progress, |v| {
-                        (65535. * v.clamp(0., 1.)).round() as u16
-                    })?;
+                let rgb = self.render_export(
+                    rotation,
+                    rect,
+                    engine,
+                    &transform,
+                    progress,
+                    directory,
+                    |v| (65535. * v.clamp(0., 1.)).round() as u16,
+                )?;
                 exif.write_tiff::<RGB16>(writer, &profile()?, rgb.as_raw())
                     .map_err(|e| e.to_string())
             }
             ExportFormat::Tiff32F => {
-                let rgb =
-                    self.render_export(rotation, rect, engine, &transform, progress, |v| v as f32)?;
+                let rgb = self.render_export(
+                    rotation,
+                    rect,
+                    engine,
+                    &transform,
+                    progress,
+                    directory,
+                    |v| v as f32,
+                )?;
                 validate_float_export(&rgb)?;
                 exif.write_tiff::<RGB32Float>(writer, &profile()?, rgb.as_raw())
                     .map_err(|e| e.to_string())
             }
             ExportFormat::Exr => {
-                let rgb =
-                    self.render_export(rotation, rect, engine, &transform, progress, |v| v as f32)?;
+                let rgb = self.render_export(
+                    rotation,
+                    rect,
+                    engine,
+                    &transform,
+                    progress,
+                    directory,
+                    |v| v as f32,
+                )?;
                 validate_float_export(&rgb)?;
                 openexr::encode(writer, &rgb, color_space)
             }
             ExportFormat::Jpeg => {
-                let rgb =
-                    self.render_export(rotation, rect, engine, &transform, progress, |v| {
-                        (255. * v.clamp(0., 1.)).round() as u8
-                    })?;
+                let rgb = self.render_export(
+                    rotation,
+                    rect,
+                    engine,
+                    &transform,
+                    progress,
+                    directory,
+                    |v| (255. * v.clamp(0., 1.)).round() as u8,
+                )?;
                 let mut encoder = JpegEncoder::new_with_quality(writer, 95);
                 encoder
                     .set_icc_profile(profile()?)
@@ -1864,6 +2549,7 @@ impl Photo {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_export<T: image::Primitive + Send>(
         &self,
         rotation: Rotation,
@@ -1871,6 +2557,7 @@ impl Photo {
         engine: &Engine,
         transform: &OutputTransform,
         progress: &ExportProgress,
+        directory: &Path,
         quantize: impl Fn(f64) -> T + Sync,
     ) -> Result<ImageBuffer<Rgb<T>, Vec<T>>, String>
     where
@@ -1890,6 +2577,7 @@ impl Photo {
                 engine,
                 transform,
                 progress,
+                directory,
                 &quantize,
                 output_samples,
             )?;
@@ -1913,46 +2601,213 @@ impl Photo {
         Ok(output)
     }
 
-    fn render_spatial_export<T: Copy + Send>(
+    #[allow(clippy::too_many_arguments)]
+    fn render_full_frame_diffusion_export<T: Copy + Send>(
         &self,
-        grid: SampleGrid,
+        plan: SpatialTilePlan,
+        [camera_steps, enlarger_steps]: [u64; 2],
         engine: &Engine,
         transform: &OutputTransform,
         progress: &ExportProgress,
         quantize: &(impl Fn(f64) -> T + Sync),
         output: &mut [T],
     ) -> Result<(), String> {
-        const SCRATCH_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
+        const ROWS_PER_CHUNK: u32 = 64;
 
+        let grid = plan.grid;
+        let (width, height) = grid.dimensions();
+        let rect = CropRect::full(width, height);
+        let frame = [0, 0, width, height];
+        let dims = [width, height];
+        let film_spatial = engine.has_active_film_spatial_effects();
+        let row_groups = u64::from(height.div_ceil(ROWS_PER_CHUNK));
+        progress.set_work_total(
+            2 * row_groups
+                + camera_steps
+                + enlarger_steps
+                + 3 * u64::from(film_spatial)
+                + u64::from(enlarger_steps > 0)
+                + u64::from(plan.unsharp.is_some())
+                + 1, // glare
+        );
+        let cancelled = &progress.cancelled;
+        let mut on_step = || progress.add_work(1);
+        let cancelled_error = || CANCELLED.to_owned();
+
+        let mut raw = vec![[0.0; 3]; rect.pixels() as usize];
+        raw.par_chunks_mut(width as usize * ROWS_PER_CHUNK as usize)
+            .enumerate()
+            .try_for_each(|(group, pixels)| {
+                let y0 = group as u32 * ROWS_PER_CHUNK;
+                for (dy, row) in pixels.chunks_exact_mut(width as usize).enumerate() {
+                    check_cancelled(cancelled)?;
+                    for (x, dst) in row.iter_mut().enumerate() {
+                        let rgb = grid.sample(&self.linear, x as u32, y0 + dy as u32);
+                        *dst = if film_spatial {
+                            engine.film_raw_exposure(rgb)
+                        } else {
+                            engine.develop_negative(rgb)
+                        };
+                    }
+                }
+                progress.add_work(1);
+                Ok::<_, ()>(())
+            })
+            .map_err(|()| cancelled_error())?;
+
+        if camera_steps > 0 {
+            engine
+                .apply_full_frame_camera_diffusion(
+                    &mut raw,
+                    dims,
+                    plan.pixel_um,
+                    cancelled,
+                    &mut on_step,
+                )
+                .ok_or_else(cancelled_error)?;
+        }
+        if film_spatial {
+            raw = engine
+                .develop_post_camera_tile_with_progress_cancellable(
+                    raw,
+                    frame,
+                    frame,
+                    plan.pixel_um,
+                    grid.origin(0, 0),
+                    cancelled,
+                    &mut on_step,
+                )
+                .ok_or_else(cancelled_error)?;
+        }
+        let stage = if enlarger_steps > 0 {
+            engine
+                .apply_full_frame_enlarger_diffusion(
+                    &mut raw,
+                    dims,
+                    plan.pixel_um,
+                    cancelled,
+                    &mut on_step,
+                )
+                .ok_or_else(cancelled_error)?;
+            SpatialTileStage::PrintRaw(raw)
+        } else {
+            SpatialTileStage::Negative(Arc::new(raw))
+        };
+        let glare = grid
+            .print_glare(engine, rect, cancelled)
+            .ok_or_else(cancelled_error)?;
+        on_step();
+        let tile = SpatialTile { rect, stage, glare };
+        let mut rows: Vec<_> = output.chunks_exact_mut(width as usize * 3).collect();
+        Self::encode_spatial_export_tile(
+            plan, rect, tile, engine, transform, progress, quantize, &mut rows,
+        )?;
+        progress.check_work_complete()?;
+        progress.rows.store(height, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn prepare_print_exposure_scratch<'a>(
+        &self,
+        directory: &'a Path,
+        plan: SpatialTilePlan,
+        rects: impl Iterator<Item = CropRect>,
+        engine: &Engine,
+        progress: &ExportProgress,
+    ) -> Result<PrintExposureScratch<'a>, String> {
+        let file = tempfile::tempfile_in(directory)
+            .map_err(|error| PrintExposureScratch::io_error(directory, error))?;
+        let mut scratch = PrintExposureScratch {
+            file: Mutex::new(file),
+            directory,
+            dims: plan.grid.dimensions(),
+        };
+        let mut cache = BlockSampleCache::default();
+        for rect in rects {
+            let mut densities = Arc::unwrap_or_clone(
+                self.develop_tile_negative_with_caches(
+                    plan,
+                    rect,
+                    engine,
+                    &progress.cancelled,
+                    false,
+                    &mut cache,
+                    &mut || progress.add_work(1),
+                )
+                .ok_or_else(|| CANCELLED.to_owned())?,
+            );
+            engine
+                .map_print_linear_exposure_in_place(&mut densities, &progress.cancelled)
+                .ok_or_else(|| CANCELLED.to_owned())?;
+            scratch.write_tile(rect, &densities, progress)?;
+            progress.add_work(1);
+        }
+        Ok(scratch)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_spatial_export<T: Copy + Send>(
+        &self,
+        grid: SampleGrid,
+        engine: &Engine,
+        transform: &OutputTransform,
+        progress: &ExportProgress,
+        directory: &Path,
+        quantize: &(impl Fn(f64) -> T + Sync),
+        output: &mut [T],
+    ) -> Result<(), String> {
         let crop = grid.crop;
+        let dims = grid.dimensions();
+        let full_dims = [crop.width, crop.height];
         let plan = SpatialTilePlan::new(grid, self.full_pixel_size_um(engine), engine);
         let total_pad = plan.total_pad();
         let local_pad = plan.local_pad();
         let diffusion_pad = plan.camera_pad.max(plan.enlarger_pad);
         let single_pass_fits = engine.fits_single_pass_spatial_export(
-            [crop.width, crop.height],
+            full_dims,
             plan.pixel_um,
-            SCRATCH_BUDGET_BYTES,
+            TILE_SCRATCH_BUDGET_BYTES,
         );
-        let base = if diffusion_pad > 0 && !single_pass_fits {
-            OLS_TILE_SIDE
-        } else {
-            (total_pad.saturating_mul(2)).clamp(512, 2048)
-        };
-        let tile_side = |size: u32| {
-            if size <= base
-                || local_pad >= size.saturating_sub(base)
-                || (single_pass_fits && diffusion_pad.saturating_mul(3) >= size)
+        if !single_pass_fits && diffusion_pad > 0 {
+            let live_image_bytes = std::mem::size_of_val(self.linear.as_raw().as_slice()) as u64
+                + std::mem::size_of_val(output) as u64;
+            let budget = full_frame_scratch_budget(available_export_memory(), live_image_bytes);
+            if let Some(diffusion_steps) =
+                engine.full_frame_diffusion_export_steps(full_dims, plan.pixel_um, budget)
             {
-                // Render the axis in one pass when materialized halo reaches across it,
-                // or when large-radius diffusion fits in a single Direct 2D FFT within budget.
-                size
-            } else {
-                base
+                return self.render_full_frame_diffusion_export(
+                    plan,
+                    diffusion_steps,
+                    engine,
+                    transform,
+                    progress,
+                    quantize,
+                    output,
+                );
             }
+        }
+        let separate_optical_stages =
+            !single_pass_fits && plan.camera_pad > 0 && plan.enlarger_pad > 0;
+        let [tile_width, tile_height] = if diffusion_pad > 0 && !single_pass_fits {
+            plan.optical_export_tile_dims(engine, separate_optical_stages)
+        } else if !single_pass_fits && local_pad >= 256 && crop.width <= 8192 {
+            // Wide IIR halos (halation/scatter/DIR) without optical diffusion avoid
+            // horizontal halo duplication by rendering full-width horizontal bands.
+            [crop.width, crop.height.min(1024)]
+        } else {
+            let base = (total_pad.saturating_mul(2)).clamp(512, 2048);
+            let tile_side = |size: u32| {
+                if size <= base
+                    || local_pad >= size.saturating_sub(base)
+                    || (single_pass_fits && diffusion_pad.saturating_mul(3) >= size)
+                {
+                    size
+                } else {
+                    base
+                }
+            };
+            [tile_side(crop.width), tile_side(crop.height)]
         };
-        let tile_width = tile_side(crop.width);
-        let tile_height = tile_side(crop.height);
         let row_samples = crop.width as usize * 3;
         let tile_row_samples = tile_width as usize * 3;
 
@@ -1988,67 +2843,159 @@ impl Photo {
             }
         }
 
+        // Compute fine-grained work total so UI progress ticks smoothly within tiles.
+        let neg_steps = |rect: CropRect| -> u64 {
+            if plan.camera_pad > 0 {
+                let post_cam = rect.padded(plan.post_camera_neg_pad, dims);
+                engine.camera_diffusion_progress_steps(
+                    [post_cam.width, post_cam.height],
+                    full_dims,
+                    plan.pixel_um,
+                ) + 3
+            } else {
+                1
+            }
+        };
+        let total_work: u64 = tiles
+            .iter()
+            .map(|(interior, _)| {
+                let scan_rect = interior.padded(plan.scan_pad, dims);
+                let stage_steps = if separate_optical_stages {
+                    neg_steps(*interior)
+                        + 1 // linear print exposure and scratch write
+                        + engine.enlarger_diffusion_progress_steps(
+                            [scan_rect.width, scan_rect.height], full_dims, plan.pixel_um,
+                        )
+                } else if engine.has_active_enlarger_diffusion() {
+                    let enlarger_rect = scan_rect.padded(plan.enlarger_pad, dims);
+                    if enlarger_rect.pixels() <= MAX_MATERIALIZED_ENLARGER_PIXELS {
+                        neg_steps(enlarger_rect) + 1
+                    } else {
+                        engine.enlarger_diffusion_progress_steps(
+                            [scan_rect.width, scan_rect.height],
+                            full_dims,
+                            plan.pixel_um,
+                        )
+                    }
+                } else {
+                    neg_steps(scan_rect)
+                };
+                stage_steps
+                    + 1 // glare
+                    + u64::from(plan.unsharp.is_some())
+                    + u64::from(interior.height.div_ceil(64))
+            })
+            .sum();
+        progress.set_work_total(total_work.max(1));
+
+        let print_scratch = separate_optical_stages
+            .then(|| {
+                self.prepare_print_exposure_scratch(
+                    directory,
+                    plan,
+                    tiles.iter().map(|(rect, _)| *rect),
+                    engine,
+                    progress,
+                )
+            })
+            .transpose()?;
+
         // Developed pixels, DIR silver densities, and filter scratch. Limit
         // concurrent tiles according to their actual materialized + FFT footprint.
-        let tile_bytes = engine.spatial_tile_scratch_bytes(
-            [tile_width, tile_height],
-            [crop.width, crop.height],
-            plan.pixel_um,
-        );
-        let workers = (SCRATCH_BUDGET_BYTES / tile_bytes).max(1) as usize;
-        for batch in tiles.chunks_mut(workers) {
-            batch.par_iter_mut().try_for_each(|(interior, rows)| {
+        let (_, tile_bytes) =
+            plan.export_tile_scratch(engine, [tile_width, tile_height], separate_optical_stages);
+        let workers = (TILE_SCRATCH_BUDGET_BYTES / tile_bytes).max(1) as usize;
+        let run_one_tile = |(interior, rows): &mut (CropRect, Vec<&mut [T]>),
+                            caches: &mut TileSampleCaches|
+         -> Result<(), String> {
+            progress.check_cancelled()?;
+            let scan_rect = interior.padded(plan.scan_pad, dims);
+            let tile = if let Some(scratch) = &print_scratch {
+                scratch.diffuse_tile(plan, scan_rect, engine, progress, &mut caches.print_raw)?
+            } else {
+                self.develop_spatial_tile_with_caches(
+                    plan,
+                    scan_rect,
+                    engine,
+                    &progress.cancelled,
+                    false,
+                    caches,
+                    &mut || progress.add_work(1),
+                )
+                .ok_or_else(|| CANCELLED.to_owned())?
+            };
+            Self::encode_spatial_export_tile(
+                plan, *interior, tile, engine, transform, progress, quantize, rows,
+            )?;
+            let band = interior.y as usize / tile_height as usize;
+            if tiles_left_in_band[band].fetch_sub(1, Ordering::Relaxed) == 1 {
+                progress.rows.fetch_add(interior.height, Ordering::Relaxed);
+            }
+            Ok(())
+        };
+
+        if workers == 1 {
+            // Reuse sample blocks across adjacent tiles when the memory budget
+            // calls for one tile at a time.
+            let mut shared_caches = TileSampleCaches::default();
+            for tile in &mut tiles {
+                run_one_tile(tile, &mut shared_caches)?;
+            }
+        } else {
+            for batch in tiles.chunks_mut(workers) {
+                batch
+                    .par_iter_mut()
+                    .try_for_each(|tile| run_one_tile(tile, &mut TileSampleCaches::default()))?;
+            }
+        }
+        progress.check_work_complete()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_spatial_export_tile<T: Copy + Send>(
+        plan: SpatialTilePlan,
+        interior: CropRect,
+        tile: SpatialTile,
+        engine: &Engine,
+        transform: &OutputTransform,
+        progress: &ExportProgress,
+        quantize: &(impl Fn(f64) -> T + Sync),
+        rows: &mut [&mut [T]],
+    ) -> Result<(), String> {
+        let tile = if let Some(mask) = plan.unsharp {
+            let pixels = tile
+                .sharpen(interior, mask, engine, Some(transform), &progress.cancelled)
+                .ok_or_else(|| CANCELLED.to_owned())?;
+            progress.add_work(1);
+            ExportTile::Sharpened(pixels)
+        } else {
+            ExportTile::Unsharpened(tile)
+        };
+        rows.par_chunks_mut(64)
+            .enumerate()
+            .try_for_each(|(chunk_idx, row_group)| {
                 progress.check_cancelled()?;
-                let tile = self
-                    .develop_spatial_tile(
-                        plan,
-                        interior.padded(plan.scan_pad, grid.dimensions()),
-                        engine,
-                        &progress.cancelled,
-                        false,
-                    )
-                    .ok_or_else(|| CANCELLED.to_owned())?;
-                let tile = if let Some(mask) = plan.unsharp {
-                    let pixels = tile
-                        .sharpen(
-                            *interior,
-                            mask,
-                            engine,
-                            Some(transform),
-                            &progress.cancelled,
-                        )
-                        .ok_or_else(|| CANCELLED.to_owned())?;
-                    ExportTile::Sharpened(pixels)
-                } else {
-                    ExportTile::Unsharpened(tile)
-                };
-                rows.par_iter_mut()
-                    .zip((interior.y..interior.y + interior.height).into_par_iter())
-                    .try_for_each(|(row, y)| {
-                        progress.check_cancelled()?;
-                        for (x, dst) in (interior.x..interior.x + interior.width)
-                            .zip(row.as_chunks_mut::<3>().0.iter_mut())
-                        {
-                            let samples = match &tile {
-                                ExportTile::Sharpened(pixels) => {
-                                    transform.encode_rgb(pixels[interior.pixel_index(x, y)])
-                                }
-                                ExportTile::Unsharpened(tile) => {
-                                    tile.export_pixel(engine, transform, x, y)
-                                }
-                            };
-                            *dst = samples.map(quantize);
-                        }
-                        Ok::<_, String>(())
-                    })?;
-                let band = interior.y as usize / tile_height as usize;
-                if tiles_left_in_band[band].fetch_sub(1, Ordering::Relaxed) == 1 {
-                    progress.rows.fetch_add(interior.height, Ordering::Relaxed);
+                let y0 = interior.y + (chunk_idx * 64) as u32;
+                for (dy, row) in row_group.iter_mut().enumerate() {
+                    let y = y0 + dy as u32;
+                    for (x, dst) in (interior.x..interior.x + interior.width)
+                        .zip(row.as_chunks_mut::<3>().0.iter_mut())
+                    {
+                        let samples = match &tile {
+                            ExportTile::Sharpened(pixels) => {
+                                transform.encode_rgb(pixels[interior.pixel_index(x, y)])
+                            }
+                            ExportTile::Unsharpened(tile) => {
+                                tile.export_pixel(engine, transform, x, y)
+                            }
+                        };
+                        *dst = samples.map(quantize);
+                    }
                 }
+                progress.add_work(1);
                 Ok::<_, String>(())
             })?;
-        }
-        progress.check_cancelled()
+        Ok(())
     }
 }
 

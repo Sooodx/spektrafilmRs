@@ -2308,14 +2308,13 @@ impl Darkroom {
         let export = match &self.export {
             ExportState::Idle => None,
             ExportState::Running { progress, height } => {
-                let rows = progress.rows();
+                let amount = progress.progress_per_mille(*height);
                 let text = if progress.is_cancelled() {
                     "正在取消导出…".into()
-                } else if rows == *height {
+                } else if amount == 1000 {
                     "正在写入成片…".into()
                 } else {
-                    let percent = 100 * u64::from(rows) / u64::from(*height);
-                    format!("正在生成全尺寸成片 · {percent}%")
+                    format!("正在生成全尺寸成片 · {}.{}%", amount / 10, amount % 10)
                 };
                 Some((text, ACCENT))
             }

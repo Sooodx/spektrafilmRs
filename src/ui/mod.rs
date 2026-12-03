@@ -1771,6 +1771,7 @@ impl Darkroom {
                 this.dialog_open = false;
                 let path = match result {
                     Ok(Some(path)) => {
+                        this.canvas.cancel_running();
                         this.export = ExportState::Running {
                             progress: progress.clone(),
                             height: crop.map_or_else(
@@ -1833,13 +1834,16 @@ impl Darkroom {
                     )
                 })
                 .await;
-            let _ = view.update(cx, |this, cx| {
-                this.export = match result {
-                    Ok(path) => ExportState::Complete(path),
-                    Err(_) if progress.is_cancelled() => ExportState::Cancelled,
-                    Err(error) => ExportState::Failed(format!("导出失败：{error}")),
-                };
-                cx.notify();
+            let _ = cx.update(|window, cx| {
+                view.update(cx, |this, cx| {
+                    this.export = match result {
+                        Ok(path) => ExportState::Complete(path),
+                        Err(_) if progress.is_cancelled() => ExportState::Cancelled,
+                        Err(error) => ExportState::Failed(format!("导出失败：{error}")),
+                    };
+                    this.start_detail(window, cx);
+                    cx.notify();
+                })
             });
         })
         .detach();
