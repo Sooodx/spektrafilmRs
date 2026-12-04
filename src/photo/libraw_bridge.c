@@ -45,6 +45,19 @@ struct decoded_raw {
     bool camera_wb_fallback;
 };
 
+struct decoded_raw_thumb {
+    libraw_processed_image_t *image;
+    const uint8_t *data;
+    uint32_t data_size;
+    bool is_jpeg;
+    uint32_t width;
+    uint32_t height;
+    uint16_t colors;
+    uint16_t bits;
+    int flip;
+    bool no_thumbnail;
+};
+
 static void copy_text(char *out, size_t capacity, const char *source, size_t source_size)
 {
     size_t length = source_size < capacity ? source_size : capacity - 1;
@@ -120,8 +133,23 @@ static bool has_camera_wb(const float mul[4])
     return true;
 }
 
+static const char *validate_format(libraw_data_t *raw, enum raw_format format)
+{
+    // LibRaw can normalize a Leica model to Panasonic, so also check the file's make.
+    if ((format == RAW_DNG) != (raw->idata.dng_version != 0) ||
+        (format == RAW_RW2 && (raw->idata.maker_index != LIBRAW_CAMERAMAKER_Panasonic ||
+                              strcmp(raw->idata.make, "Panasonic") != 0 ||
+                              raw->idata.model[0] == '\0'))) {
+        return format == RAW_RW2 ? "RAW 内容与 Panasonic RW2 扩展名不符"
+                                 : "RAW 内容与文件扩展名不符";
+    }
+    if (!is_bayer(raw))
+        return "仅支持 RGB Bayer RAW（DNG、Canon CR2 或 Panasonic RW2）";
+    return NULL;
+}
+
 static const char *decode_opened_raw(libraw_data_t *raw, int open_status, enum raw_format format,
-                                     bool camera_wb, struct decoded_raw *out)
+                                     bool camera_wb, bool half_size, struct decoded_raw *out)
 {
     const char *error = NULL;
     libraw_processed_image_t *image = NULL;
@@ -129,20 +157,14 @@ static const char *decode_opened_raw(libraw_data_t *raw, int open_status, enum r
     if (status != LIBRAW_SUCCESS)
         goto libraw_error;
 
-    // LibRaw can normalize a Leica model to Panasonic, so also check the file's make.
-    if ((format == RAW_DNG) != (raw->idata.dng_version != 0) ||
-        (format == RAW_RW2 && (raw->idata.maker_index != LIBRAW_CAMERAMAKER_Panasonic ||
-                              strcmp(raw->idata.make, "Panasonic") != 0 ||
-                              raw->idata.model[0] == '\0'))) {
-        error = format == RAW_RW2 ? "RAW 内容与 Panasonic RW2 扩展名不符"
-                                  : "RAW 内容与文件扩展名不符";
+    error = validate_format(raw, format);
+    if (error != NULL)
         goto done;
-    }
-    if (!is_bayer(raw)) {
-        error = "仅支持 RGB Bayer RAW（DNG、Canon CR2 或 Panasonic RW2）";
-        goto done;
-    }
 
+    if (half_size) {
+        raw->params.half_size = 1;
+        raw->params.user_qual = 0;
+    }
     status = libraw_unpack(raw);
     if (status != LIBRAW_SUCCESS)
         goto libraw_error;
@@ -196,27 +218,106 @@ done:
     return error;
 }
 
+static const char *extract_opened_raw_thumb(libraw_data_t *raw, int status,
+                                            enum raw_format format, struct decoded_raw_thumb *out)
+{
+    const char *error = NULL;
+    libraw_processed_image_t *image = NULL;
+    memset(out, 0, sizeof(*out));
+    if (status != LIBRAW_SUCCESS)
+        goto libraw_error;
+
+    error = validate_format(raw, format);
+    if (error != NULL)
+        goto done;
+
+    status = libraw_unpack_thumb(raw);
+    if (status != LIBRAW_SUCCESS)
+        goto libraw_error;
+
+    image = libraw_dcraw_make_mem_thumb(raw, &status);
+    if (image == NULL) {
+        if (status == LIBRAW_SUCCESS) {
+            error = "LibRaw 未能生成缩略图";
+            goto done;
+        }
+        goto libraw_error;
+    }
+
+    bool is_jpeg = image->type == LIBRAW_IMAGE_JPEG;
+    uint64_t size = image->data_size;
+    uint64_t rgb_bytes = (uint64_t)image->width * image->height * 3 * (image->bits / 8);
+    if (size == 0 || size > PTRDIFF_MAX ||
+        (!is_jpeg && (image->type != LIBRAW_IMAGE_BITMAP || image->colors != 3 ||
+                      (image->bits != 8 && image->bits != 16) || size != rgb_bytes))) {
+        error = "LibRaw 返回了无效的缩略图";
+        goto done;
+    }
+
+    out->image = image;
+    out->data = image->data;
+    out->data_size = image->data_size;
+    out->is_jpeg = is_jpeg;
+    out->width = image->width;
+    out->height = image->height;
+    out->colors = image->colors;
+    out->bits = image->bits;
+    out->flip = raw->sizes.flip;
+    image = NULL;
+    goto done;
+
+libraw_error:
+    if (status == LIBRAW_NO_THUMBNAIL)
+        out->no_thumbnail = true;
+    else
+        error = libraw_strerror(status);
+done:
+    libraw_dcraw_clear_mem(image);
+    libraw_close(raw);
+    return error;
+}
+
 #ifdef _WIN32
 _Static_assert(sizeof(wchar_t) == sizeof(uint16_t), "Windows wchar_t must be 16-bit");
 
 const char *spektrafilm_decode_raw_w(const uint16_t *path, enum raw_format format, bool camera_wb,
-                                     struct decoded_raw *out)
+                                     bool half_size, struct decoded_raw *out)
 {
     libraw_data_t *raw = libraw_init(LIBRAW_OPTIONS_NO_DATAERR_CALLBACK);
     if (raw == NULL)
         return "无法初始化 LibRaw";
     int status = libraw_open_wfile(raw, (const wchar_t *)path);
-    return decode_opened_raw(raw, status, format, camera_wb, out);
+    return decode_opened_raw(raw, status, format, camera_wb, half_size, out);
+}
+
+const char *spektrafilm_extract_raw_thumb_w(const uint16_t *path, enum raw_format format,
+                                            struct decoded_raw_thumb *out)
+{
+    libraw_data_t *raw = libraw_init(LIBRAW_OPTIONS_NO_DATAERR_CALLBACK);
+    if (raw == NULL)
+        return "无法初始化 LibRaw";
+    int status = libraw_open_wfile(raw, (const wchar_t *)path);
+    return extract_opened_raw_thumb(raw, status, format, out);
 }
 #else
 const char *spektrafilm_decode_raw(const char *path, enum raw_format format, bool camera_wb,
-                                   struct decoded_raw *out)
+                                   bool half_size, struct decoded_raw *out)
 {
     libraw_data_t *raw = libraw_init(LIBRAW_OPTIONS_NO_DATAERR_CALLBACK);
     if (raw == NULL)
         return "无法初始化 LibRaw";
     int status = libraw_open_file(raw, path);
-    return decode_opened_raw(raw, status, format, camera_wb, out);
+    return decode_opened_raw(raw, status, format, camera_wb, half_size, out);
+}
+
+const char *spektrafilm_extract_raw_thumb(const char *path, enum raw_format format,
+                                          struct decoded_raw_thumb *out)
+{
+    libraw_data_t *raw = libraw_init(LIBRAW_OPTIONS_NO_DATAERR_CALLBACK);
+    if (raw == NULL)
+        return "无法初始化 LibRaw";
+    int status = libraw_open_file(raw, path);
+    return extract_opened_raw_thumb(raw, status, format, out);
 }
 #endif
 

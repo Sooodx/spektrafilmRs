@@ -5,8 +5,9 @@ use crate::engine::{
     encode_srgb,
 };
 use image::{
-    DynamicImage, ImageBuffer, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Rgb,
-    Rgb32FImage, RgbaImage, codecs::jpeg::JpegEncoder, metadata::Orientation,
+    DynamicImage, GenericImageView, ImageBuffer, ImageDecoder, ImageEncoder, ImageFormat,
+    ImageReader, Pixel, Rgb, Rgb32FImage, Rgba, RgbaImage, codecs::jpeg::JpegEncoder,
+    metadata::Orientation,
 };
 use moxcms::{ColorProfile, DataColorSpace, Layout, ProfileText, ToneReprCurve, TransformOptions};
 use rayon::prelude::*;
@@ -21,7 +22,13 @@ use std::{
     },
 };
 use tempfile::NamedTempFile;
-use tiff::encoder::colortype::{RGB16, RGB32Float};
+use tiff::{
+    encoder::{
+        TiffEncoder,
+        colortype::{RGB16, RGB32Float},
+    },
+    tags::Tag,
+};
 
 mod display;
 mod exif;
@@ -32,6 +39,7 @@ mod meter;
 mod openexr;
 pub use meter::{MeteringMethod, measure_auto_exposure_ev};
 mod raw;
+pub(crate) mod thumb;
 pub(crate) use raw::{RawMetadata, RawWhiteBalance, is_raw_path};
 #[cfg(test)]
 mod raw_tests;
@@ -978,13 +986,32 @@ impl<W: Write + Seek> Seek for CancellableWriter<'_, W> {
     }
 }
 
+pub(crate) enum ExportError {
+    DestinationExists(String),
+    Other(String),
+}
+
+impl From<String> for ExportError {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<ExportError> for String {
+    fn from(error: ExportError) -> Self {
+        match error {
+            ExportError::DestinationExists(message) | ExportError::Other(message) => message,
+        }
+    }
+}
+
 fn persist_export(
     path: &Path,
     replace_existing: bool,
     progress: &ExportProgress,
     before_commit: impl FnOnce() -> Result<(), String>,
     encode: impl FnOnce(&mut File, &Path) -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<(), ExportError> {
     progress.check_cancelled()?;
     let directory = path
         .parent()
@@ -999,8 +1026,111 @@ fn persist_export(
     } else {
         output.persist_noclobber(path)
     }
-    .map_err(|e| e.to_string())?;
+    .map_err(|error| {
+        let message = error.to_string();
+        if !replace_existing && error.error.kind() == io::ErrorKind::AlreadyExists {
+            ExportError::DestinationExists(message)
+        } else {
+            ExportError::Other(message)
+        }
+    })?;
     Ok(())
+}
+
+/// Quantize as the JPEG encoder reads its blocks to avoid a second page-size buffer.
+struct JpegRgb16<'a> {
+    rgb: &'a ImageBuffer<Rgb<u16>, Vec<u16>>,
+    progress: &'a ExportProgress,
+}
+
+impl GenericImageView for JpegRgb16<'_> {
+    type Pixel = Rgb<u8>;
+
+    fn dimensions(&self) -> (u32, u32) {
+        self.rgb.dimensions()
+    }
+
+    fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel {
+        if x == 0 {
+            self.progress.rows.fetch_max(y, Ordering::Relaxed);
+        }
+        Rgb(self.rgb[(x, y)]
+            .0
+            .map(|sample| ((u32::from(sample) + 128) / 257) as u8))
+    }
+}
+
+pub(crate) fn export_encoded_rgb16(
+    path: &Path,
+    rgb: &ImageBuffer<Rgb<u16>, Vec<u16>>,
+    format: ExportFormat,
+    color_space: OutputColorSpace,
+    replace_existing: bool,
+    progress: &ExportProgress,
+    before_commit: impl FnOnce() -> Result<(), String>,
+) -> Result<(), ExportError> {
+    if !matches!(format, ExportFormat::Jpeg | ExportFormat::Tiff16) {
+        return Err("已编码的 16 位图像仅支持 JPEG 或 TIFF 16 位导出"
+            .to_owned()
+            .into());
+    }
+    if !format.accepts(path) {
+        return Err(format.extension_error().to_owned().into());
+    }
+    let (width, height) = rgb.dimensions();
+    if width == 0 || height == 0 {
+        return Err("图像宽高必须大于 0".to_owned().into());
+    }
+    if format == ExportFormat::Jpeg && width.max(height) > u32::from(u16::MAX) {
+        return Err("JPEG 的宽和高不能超过 65535 像素".to_owned().into());
+    }
+    persist_export(
+        path,
+        replace_existing,
+        progress,
+        before_commit,
+        |file, _| {
+            let profile = output_profile(color_space, false)
+                .encode()
+                .map_err(|error| error.to_string())?;
+            CancellableWriter::encode(file, progress, |writer| {
+                if format == ExportFormat::Jpeg {
+                    let mut encoder = JpegEncoder::new_with_quality(writer, 95);
+                    encoder
+                        .set_icc_profile(profile)
+                        .map_err(|error| error.to_string())?;
+                    encoder
+                        .encode_image(&JpegRgb16 { rgb, progress })
+                        .map_err(|error| error.to_string())?;
+                } else {
+                    let row_samples = width as usize * 3;
+                    let write_tiff = || -> tiff::TiffResult<()> {
+                        let mut encoder = TiffEncoder::new(writer)?;
+                        let mut image = encoder.new_image::<RGB16>(width, height)?;
+                        image
+                            .encoder()
+                            .write_tag(Tag::IccProfile, profile.as_slice())?;
+                        if profile.len() > 4 && !profile.len().is_multiple_of(2) {
+                            image.encoder().write_data(0u8)?;
+                        }
+                        let mut offset = 0;
+                        while image.next_strip_sample_count() != 0 {
+                            let end = offset + image.next_strip_sample_count() as usize;
+                            image.write_strip(&rgb.as_raw()[offset..end])?;
+                            offset = end;
+                            progress
+                                .rows
+                                .store((offset / row_samples) as u32, Ordering::Relaxed);
+                        }
+                        image.finish()
+                    };
+                    write_tiff().map_err(|error| error.to_string())?;
+                }
+                progress.rows.store(height, Ordering::Relaxed);
+                Ok(())
+            })
+        },
+    )
 }
 
 fn decode_srgb(v: f32) -> f32 {
@@ -1026,7 +1156,7 @@ fn linearize_profile(profile: &mut ColorProfile) {
     profile.cicp = None;
 }
 
-fn output_profile(color_space: OutputColorSpace, linear: bool) -> ColorProfile {
+pub(crate) fn output_profile(color_space: OutputColorSpace, linear: bool) -> ColorProfile {
     let mut profile = match color_space {
         OutputColorSpace::Srgb => ColorProfile::new_srgb(),
         OutputColorSpace::DisplayP3 => {
@@ -1428,16 +1558,7 @@ impl Photo {
     ) -> Result<Self, String> {
         if is_raw_path(path) {
             let (linear, metadata, exif) = raw::decode(path, white_balance)?;
-            return Ok(Self {
-                linear,
-                thumbnail: Mutex::new(None),
-                preview_negatives: Mutex::default(),
-                detail_negatives: Mutex::default(),
-                raw_metadata: Some(metadata),
-                exif,
-                input_color: InputColor::RawAces,
-                bits_per_channel: 16,
-            });
+            return Ok(Self::from_raw(linear, metadata, exif));
         }
         let reader = ImageReader::open(path)
             .map_err(|e| e.to_string())?
@@ -1509,6 +1630,29 @@ impl Photo {
         Ok(photo)
     }
 
+    /// Opens a linear source for a rendered thumbnail. RAW images at this size use
+    /// half-resolution pixels, including for any subsequent rotation or crop.
+    pub fn open_for_thumbnail_render(
+        path: &Path,
+        encoding: InputEncoding,
+        raw_wb: RawWhiteBalance,
+        target_max_side: u32,
+    ) -> Result<Self, String> {
+        if target_max_side <= 1200 && is_raw_path(path) {
+            let (linear, metadata, exif) = raw::decode_raw_half(path, raw_wb)?;
+            Ok(Self::from_raw(linear, metadata, exif))
+        } else {
+            Self::open_with_raw(path, encoding, raw_wb)
+        }
+    }
+
+    fn from_raw(linear: Rgb32FImage, metadata: RawMetadata, exif: PhotoExif) -> Self {
+        let mut photo = Self::from_raster(linear, InputColor::RawAces, 16);
+        photo.raw_metadata = Some(metadata);
+        photo.exif = exif;
+        photo
+    }
+
     fn from_raster(linear: Rgb32FImage, input_color: InputColor, bits_per_channel: u8) -> Self {
         Self {
             linear,
@@ -1526,9 +1670,13 @@ impl Photo {
         self.raw_metadata.as_ref()
     }
 
-    #[allow(dead_code)] // Used by the photo inspector.
     pub fn exif_summary(&self) -> Option<String> {
         self.exif.summary()
+    }
+
+    /// Exposure details for a compact caption.
+    pub fn exif_capture_summary(&self) -> Option<String> {
+        self.exif.capture_summary()
     }
 
     pub fn width(&self) -> u32 {
@@ -1568,7 +1716,18 @@ impl Photo {
         crop: Option<CropRect>,
         method: MeteringMethod,
     ) -> Result<f64, String> {
+        self.measure_auto_exposure_cancellable(rotation, crop, method, &AtomicBool::new(false))
+    }
+
+    pub(crate) fn measure_auto_exposure_cancellable(
+        &self,
+        rotation: Rotation,
+        crop: Option<CropRect>,
+        method: MeteringMethod,
+        cancelled: &AtomicBool,
+    ) -> Result<f64, String> {
         const MAX_SIDE: u32 = 256;
+        check_cancelled(cancelled).map_err(|()| CANCELLED.to_owned())?;
         let rect = self
             .resolve_crop(rotation, crop)?
             .unwrap_or_else(|| self.rotated_full_rect(rotation));
@@ -1582,7 +1741,7 @@ impl Photo {
             (rect.width, rect.height, samples)
         } else {
             let image = self
-                .downsample_uncached(MAX_SIDE, rotation, rect, &AtomicBool::new(false))
+                .downsample_uncached(MAX_SIDE, rotation, rect, cancelled)
                 .ok_or_else(|| "无法读取测光像素".to_string())?;
             (
                 image.width(),
@@ -1590,6 +1749,7 @@ impl Photo {
                 image.pixels().map(|pixel| pixel.0.map(f64::from)).collect(),
             )
         };
+        check_cancelled(cancelled).map_err(|()| CANCELLED.to_owned())?;
         Ok(measure_auto_exposure_ev(
             &samples,
             width as usize,
@@ -1631,31 +1791,7 @@ impl Photo {
         rect: CropRect,
         cancelled: &AtomicBool,
     ) -> Option<Rgb32FImage> {
-        let (width, height) = rect.thumbnail_dimensions(max_side);
-        let boundary =
-            |i, size, target| (u64::from(i) * u64::from(size) / u64::from(target)) as u32;
-        let mut pixels = Rgb32FImage::new(width, height);
-        let samples: &mut [f32] = pixels.as_mut();
-        samples
-            .par_chunks_exact_mut(width as usize * 3)
-            .enumerate()
-            .try_for_each(|(y, row)| {
-                check_cancelled(cancelled)?;
-                let y = y as u32;
-                let top = rect.y + boundary(y, rect.height, height);
-                let bottom = rect.y + boundary(y + 1, rect.height, height);
-                for (x, pixel) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                    let x = x as u32;
-                    let left = rect.x + boundary(x, rect.width, width);
-                    let right = rect.x + boundary(x + 1, rect.width, width);
-                    let sample = average_linear(&self.linear, rotation, left, top, right, bottom);
-                    *pixel = sample.map(|value| value as f32);
-                }
-                Ok::<_, ()>(())
-            })
-            .ok()?;
-        check_cancelled(cancelled).ok()?;
-        Some(pixels)
+        downsample_linear(&self.linear, max_side, rotation, rect, cancelled)
     }
 
     fn full_pixel_size_um(&self, engine: &Engine) -> f64 {
@@ -1792,55 +1928,96 @@ impl Photo {
         engine: Option<&Engine>,
         cancelled: &AtomicBool,
     ) -> Option<RgbaImage> {
+        self.render_preview(
+            max_side,
+            rotation,
+            crop,
+            engine.map(|engine| (engine, None)),
+            cancelled,
+            display_pixel,
+        )
+    }
+
+    pub(crate) fn render_cell_cancellable(
+        &self,
+        max_side: u32,
+        rotation: Rotation,
+        crop: Option<CropRect>,
+        engine: &Engine,
+        color_space: OutputColorSpace,
+        cancelled: &AtomicBool,
+    ) -> Option<ImageBuffer<Rgb<u16>, Vec<u16>>> {
+        let transform = engine.output_transform(color_space, true);
+        self.render_preview(
+            max_side,
+            rotation,
+            crop,
+            Some((engine, Some(&transform))),
+            cancelled,
+            |rgb| Rgb(rgb.map(|v| (65535.0 * v.clamp(0.0, 1.0)).round() as u16)),
+        )
+    }
+
+    fn render_preview<P: Pixel<Subpixel: Send>>(
+        &self,
+        max_side: u32,
+        rotation: Rotation,
+        crop: Option<CropRect>,
+        output: Option<(&Engine, Option<&OutputTransform>)>,
+        cancelled: &AtomicBool,
+        quantize: impl Fn([f64; 3]) -> P + Sync,
+    ) -> Option<ImageBuffer<P, Vec<P::Subpixel>>> {
         if cancelled.load(Ordering::Relaxed) {
             return None;
         }
         let crop = self.resolve_crop(rotation, crop).ok()?;
         let rect = crop.unwrap_or_else(|| self.rotated_full_rect(rotation));
         let max_side = max_side.max(1);
-        let spatial = engine.is_some_and(Engine::has_spatial_effects);
+        let spatial = output.is_some_and(|(engine, _)| engine.has_spatial_effects());
         let longest_side = rect.width.max(rect.height);
-        let unsharp = engine.and_then(Engine::unsharp_mask).is_some();
+        let unsharp = output.is_some_and(|(engine, _)| engine.unsharp_mask().is_some());
+        let develop = |rgb| match output {
+            Some((engine, Some(transform))) => {
+                engine.print_negative_with_output(engine.develop_negative(rgb), None, transform)
+            }
+            Some((engine, None)) => engine.pixel(rgb),
+            None => rgb.map(encode_srgb),
+        };
         if !spatial && !unsharp && longest_side <= max_side {
-            return render_linear_display(rect.width, rect.height, engine, cancelled, |x, y| {
-                linear_pixel(&self.linear, rotation, rect.x + x, rect.y + y).map(f64::from)
+            return render_pixels(rect.width, rect.height, cancelled, |x, y| {
+                let rgb = linear_pixel(&self.linear, rotation, rect.x + x, rect.y + y);
+                quantize(develop(rgb.map(f64::from)))
             });
         }
 
         let (width, height) = rect.thumbnail_dimensions(max_side.min(longest_side));
-        if let Some(engine) = engine {
+        if let Some((engine, transform)) = output {
             let preview_pixel_um = self.full_pixel_size_um(engine)
                 * (f64::from(longest_side) / f64::from(width.max(height)));
-            if u64::from(width) * u64::from(height) <= MAX_CACHED_PREVIEW_PIXELS {
-                let densities =
-                    self.preview_densities(max_side, rotation, crop, rect, engine, cancelled)?;
+            let densities = if u64::from(width) * u64::from(height) <= MAX_CACHED_PREVIEW_PIXELS {
+                Some(self.preview_densities(max_side, rotation, crop, rect, engine, cancelled)?)
+            } else if spatial || unsharp {
+                Some(Arc::new(self.spatial_preview_densities(
+                    max_side, rotation, crop, rect, engine, cancelled,
+                )?))
+            } else {
+                None
+            };
+            if let Some(densities) = densities {
                 return render_preview_densities(
-                    engine,
+                    (engine, transform),
                     rect,
-                    width,
-                    height,
+                    (width, height),
                     preview_pixel_um,
                     densities,
                     cancelled,
-                );
-            }
-            if spatial || unsharp {
-                let densities = self
-                    .spatial_preview_densities(max_side, rotation, crop, rect, engine, cancelled)?;
-                return render_preview_densities(
-                    engine,
-                    rect,
-                    width,
-                    height,
-                    preview_pixel_um,
-                    Arc::new(densities),
-                    cancelled,
+                    quantize,
                 );
             }
         }
         let thumbnail = self.downsample(max_side, rotation, crop, rect, cancelled)?;
-        render_linear_display(width, height, engine, cancelled, |x, y| {
-            thumbnail[(x, y)].0.map(f64::from)
+        render_pixels(width, height, cancelled, |x, y| {
+            quantize(develop(thumbnail[(x, y)].0.map(f64::from)))
         })
     }
 
@@ -2418,6 +2595,7 @@ impl Photo {
             progress,
             || Ok(()),
         )
+        .map_err(String::from)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2432,15 +2610,17 @@ impl Photo {
         replace_existing: bool,
         progress: &ExportProgress,
         before_commit: impl FnOnce() -> Result<(), String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), ExportError> {
         if !format.accepts(path) {
-            return Err(format.extension_error().into());
+            return Err(ExportError::Other(format.extension_error().into()));
         }
         let rect = self
             .resolve_crop(rotation, crop)?
             .unwrap_or_else(|| self.rotated_full_rect(rotation));
         if format == ExportFormat::Jpeg && rect.width.max(rect.height) > u32::from(u16::MAX) {
-            return Err("JPEG 的宽和高不能超过 65535 像素".into());
+            return Err(ExportError::Other(
+                "JPEG 的宽和高不能超过 65535 像素".into(),
+            ));
         }
         persist_export(
             path,
@@ -3007,15 +3187,15 @@ fn validate_float_export(rgb: &Rgb32FImage) -> Result<(), String> {
     }
 }
 
-fn render_preview_densities(
-    engine: &Engine,
+fn render_preview_densities<P: Pixel<Subpixel: Send>>(
+    (engine, transform): (&Engine, Option<&OutputTransform>),
     crop: CropRect,
-    width: u32,
-    height: u32,
+    (width, height): (u32, u32),
     pixel_um: f64,
     densities: Arc<Vec<[f64; 3]>>,
     cancelled: &AtomicBool,
-) -> Option<RgbaImage> {
+    quantize: impl Fn([f64; 3]) -> P + Sync,
+) -> Option<ImageBuffer<P, Vec<P::Subpixel>>> {
     if cancelled.load(Ordering::Relaxed) {
         return None;
     }
@@ -3030,8 +3210,8 @@ fn render_preview_densities(
         0..height,
         cancelled,
     )?;
-    let enlarger_raw = if engine.has_active_enlarger_diffusion() {
-        Some(engine.expose_and_diffuse_print_cancellable(
+    let stage = if engine.has_active_enlarger_diffusion() {
+        SpatialTileStage::PrintRaw(engine.expose_and_diffuse_print_cancellable(
             &densities,
             [0, 0, width, height],
             [0, 0, width, height],
@@ -3040,39 +3220,64 @@ fn render_preview_densities(
             cancelled,
         )?)
     } else {
-        None
+        SpatialTileStage::Negative(densities)
     };
+    let rect = CropRect::full(width, height);
+    let tile = SpatialTile { rect, stage, glare };
     if let Some((sigma, amount)) = engine.unsharp_mask() {
         let scale = f64::from(width.max(height)) / f64::from(crop.width.max(crop.height));
-        let rect = CropRect::full(width, height);
-        let stage = match enlarger_raw {
-            Some(print_raw) => SpatialTileStage::PrintRaw(print_raw),
-            None => SpatialTileStage::Negative(densities),
-        };
-        let tile = SpatialTile { rect, stage, glare };
-        let pixels = tile.sharpen(rect, (sigma * scale, amount), engine, None, cancelled)?;
-        return render_display(width, height, cancelled, |x, y| {
-            encode_scan(pixels[rect.pixel_index(x, y)])
+        let pixels = tile.sharpen(rect, (sigma * scale, amount), engine, transform, cancelled)?;
+        return render_pixels(width, height, cancelled, |x, y| {
+            let pixel = pixels[rect.pixel_index(x, y)];
+            quantize(match transform {
+                Some(transform) => transform.encode_rgb(pixel),
+                None => encode_scan(pixel),
+            })
         });
     }
-    if let Some(print_raw) = enlarger_raw {
-        return render_display(width, height, cancelled, |x, y| {
-            encode_scan(engine.linear_output_from_print_raw(
-                print_raw[y as usize * width as usize + x as usize],
-                glare.as_ref().map(|field| field.amount(x, y)),
-            ))
-        });
-    }
-    render_display(width, height, cancelled, |x, y| {
-        engine.print_negative_with_glare(
-            densities[y as usize * width as usize + x as usize],
-            glare.as_ref().map(|field| field.amount(x, y)),
-        )
+    render_pixels(width, height, cancelled, |x, y| {
+        quantize(match transform {
+            Some(transform) => tile.export_pixel(engine, transform, x, y),
+            None => tile.render(engine, x, y),
+        })
     })
 }
 
 fn linear_pixel(input: &Rgb32FImage, rotation: Rotation, x: u32, y: u32) -> [f32; 3] {
     input[rotation.source_pixel(x, y, input.width(), input.height())].0
+}
+
+fn downsample_linear(
+    linear: &Rgb32FImage,
+    max_side: u32,
+    rotation: Rotation,
+    rect: CropRect,
+    cancelled: &AtomicBool,
+) -> Option<Rgb32FImage> {
+    let (width, height) = rect.thumbnail_dimensions(max_side);
+    let boundary = |i, size, target| (u64::from(i) * u64::from(size) / u64::from(target)) as u32;
+    let mut pixels = Rgb32FImage::new(width, height);
+    let samples: &mut [f32] = pixels.as_mut();
+    samples
+        .par_chunks_exact_mut(width as usize * 3)
+        .enumerate()
+        .try_for_each(|(y, row)| {
+            check_cancelled(cancelled)?;
+            let y = y as u32;
+            let top = rect.y + boundary(y, rect.height, height);
+            let bottom = rect.y + boundary(y + 1, rect.height, height);
+            for (x, pixel) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                let x = x as u32;
+                let left = rect.x + boundary(x, rect.width, width);
+                let right = rect.x + boundary(x + 1, rect.width, width);
+                let sample = average_linear(linear, rotation, left, top, right, bottom);
+                *pixel = sample.map(|value| value as f32);
+            }
+            Ok::<_, ()>(())
+        })
+        .ok()?;
+    check_cancelled(cancelled).ok()?;
+    Some(pixels)
 }
 
 fn average_linear(
@@ -3118,10 +3323,14 @@ fn render_display(
     cancelled: &AtomicBool,
     encoded_pixel: impl Fn(u32, u32) -> [f64; 3] + Sync,
 ) -> Option<RgbaImage> {
-    render_rgba(width, height, cancelled, |x, y| {
-        let [r, g, b] = encoded_pixel(x, y).map(|value| (255. * value.clamp(0., 1.)).round() as u8);
-        [r, g, b, 255]
+    render_pixels(width, height, cancelled, |x, y| {
+        display_pixel(encoded_pixel(x, y))
     })
+}
+
+fn display_pixel(rgb: [f64; 3]) -> Rgba<u8> {
+    let [r, g, b] = rgb.map(|v| (255.0 * v.clamp(0.0, 1.0)).round() as u8);
+    Rgba([r, g, b, 255])
 }
 
 fn render_rgba(
@@ -3130,16 +3339,26 @@ fn render_rgba(
     cancelled: &AtomicBool,
     pixel_at: impl Fn(u32, u32) -> [u8; 4] + Sync,
 ) -> Option<RgbaImage> {
+    render_pixels(width, height, cancelled, |x, y| Rgba(pixel_at(x, y)))
+}
+
+fn render_pixels<P: Pixel<Subpixel: Send>>(
+    width: u32,
+    height: u32,
+    cancelled: &AtomicBool,
+    pixel_at: impl Fn(u32, u32) -> P + Sync,
+) -> Option<ImageBuffer<P, Vec<P::Subpixel>>> {
     check_cancelled(cancelled).ok()?;
-    let mut output = RgbaImage::new(width, height);
-    let samples: &mut [u8] = output.as_mut();
+    let mut output = ImageBuffer::new(width, height);
+    let samples: &mut [P::Subpixel] = output.as_mut();
+    let channels = usize::from(P::CHANNEL_COUNT);
     samples
-        .par_chunks_exact_mut(width as usize * 4)
+        .par_chunks_exact_mut(width as usize * channels)
         .enumerate()
         .try_for_each(|(y, row)| {
             check_cancelled(cancelled)?;
-            for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                *pixel = pixel_at(x as u32, y as u32);
+            for (x, pixel) in row.chunks_exact_mut(channels).enumerate() {
+                pixel.copy_from_slice(pixel_at(x as u32, y as u32).channels());
             }
             Ok::<_, ()>(())
         })

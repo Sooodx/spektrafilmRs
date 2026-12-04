@@ -10,7 +10,7 @@ pub(super) use scanner::{scanner_bw_applicable, scanner_controls_disabled_transi
 pub(super) use spatial::{next_effect_seed, spatial_controls_disabled_transition};
 
 use super::{
-    Darkroom, EditSaveState, ExportFormat, ExportState, PresetState, ViewMode,
+    Darkroom, EditSaveState, ExportFormat, PresetState, ViewMode,
     canvas::detail_progress_label,
     crop::{CropAspect, CropEditor},
     file_name,
@@ -46,26 +46,27 @@ const FILM_LIST_MAX_HEIGHT: f32 = 216.;
 const PAPER_LIST_SCROLL_THRESHOLD: usize = 6;
 const PAPER_LIST_MAX_HEIGHT: f32 = 196.;
 
-const SHELL: u32 = 0x1c1d1a;
-const PANEL: u32 = 0x242620;
-const CANVAS: u32 = 0x131411;
-const LINE: u32 = 0x3b3e34;
-const SUBTLE_LINE: u32 = 0x2f322a;
-const CONTROL: u32 = 0x2d3027;
+pub(super) const SHELL: u32 = 0x1c1d1a;
+pub(super) const PANEL: u32 = 0x242620;
+pub(super) const CANVAS: u32 = 0x131411;
+pub(super) const LINE: u32 = 0x3b3e34;
+pub(super) const SUBTLE_LINE: u32 = 0x2f322a;
+pub(super) const CONTROL: u32 = 0x2d3027;
 const SURFACE_SUBTLE: u32 = 0x292c24;
 const HOVER: u32 = 0x3a3e32;
-const TEXT: u32 = 0xf0f0e7;
-const SECONDARY: u32 = 0xb4b7a8;
-const MUTED: u32 = 0x929688;
+pub(super) const TEXT: u32 = 0xf0f0e7;
+pub(super) const SECONDARY: u32 = 0xb4b7a8;
+pub(super) const MUTED: u32 = 0x929688;
 const DISABLED_ICON: u32 = 0x575b4f;
 pub(super) const ACCENT: u32 = 0xdbeda4;
 const ACCENT_HOVER: u32 = 0xe6f5be;
-const SELECTED: u32 = 0x38412a;
+pub(super) const SELECTED: u32 = 0x38412a;
 const SELECTED_LINE: u32 = 0x64754a;
-const ERROR: u32 = 0xffac99;
+pub(super) const ERROR: u32 = 0xffac99;
 
 impl Render for Darkroom {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.prefetch_roll_thumbnails(window, cx);
         div()
             .id("darkroom")
             .track_focus(&self.focus)
@@ -79,14 +80,14 @@ impl Render for Darkroom {
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(Self::key_up))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                if this.export_dialog_open {
+                if this.has_open_dialog() {
                     cx.stop_propagation();
                     return;
                 }
                 if let [path] = paths.paths() {
                     this.load(path.clone(), window, cx);
                 } else if !paths.paths().is_empty() {
-                    this.load_error = Some("一次只能打开一个文件".into());
+                    this.load_error = Some("一次只能打开一个文件或目录".into());
                     cx.notify();
                 }
             }))
@@ -99,10 +100,9 @@ impl Render for Darkroom {
                     .child(self.workspace(cx))
                     .child(self.inspector(window, cx)),
             )
+            .children(self.filmstrip(window, cx))
             .child(self.status_bar(cx))
-            .when(self.export_dialog_open, |root| {
-                root.children(self.export_dialog(cx))
-            })
+            .children(self.render_modal(window, cx))
     }
 }
 
@@ -110,16 +110,37 @@ impl Darkroom {
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let modifiers = &event.keystroke.modifiers;
-        if self.export_dialog_open {
+        if !self.active_modal.is_none() {
             match key {
-                "escape" => self.close_export_dialog(cx),
-                "enter" if !event.is_held && !modifiers.modified() => {
+                "escape" => self.close_modal(cx),
+                "enter"
+                    if matches!(self.active_modal, super::modals::ActiveModal::SingleExport)
+                        && !event.is_held
+                        && !modifiers.modified() =>
+                {
                     self.choose_export(window, cx);
                 }
                 _ => {}
             }
             cx.stop_propagation();
             return;
+        }
+        if self.dialog_open {
+            cx.stop_propagation();
+            return;
+        }
+        if self.crop_editor.is_none() && self.roll.is_some() && !modifiers.modified() {
+            match key {
+                "left" => self.step_roll(false, window, cx),
+                "right" => self.step_roll(true, window, cx),
+                "s" | "S" if !event.is_held => self.toggle_active_star(window, cx),
+                "g" | "G" if !event.is_held => self.toggle_filmstrip(window, cx),
+                _ => {}
+            }
+            if matches!(key, "left" | "right" | "s" | "S" | "g" | "G") {
+                cx.stop_propagation();
+                return;
+            }
         }
         if self.crop_editor.is_some() && !modifiers.modified() {
             match key {
@@ -174,7 +195,10 @@ impl Darkroom {
                 (key, false) if !event.is_held && key.eq_ignore_ascii_case("y") => {
                     self.redo(window, cx);
                 }
-                ("o", false) if !event.is_held => self.choose_photo(window, cx),
+                ("o" | "O", false) if !event.is_held => self.choose_photo(window, cx),
+                ("o" | "O", true) if !event.is_held && self.crop_editor.is_none() => {
+                    self.choose_directory(window, cx);
+                }
                 ("s", false) if !event.is_held => self.open_export_dialog(window, cx),
                 ("0", false) if !event.is_held && can_zoom => self.fit_canvas(window, cx),
                 ("1", false) if !event.is_held && can_zoom => self.native_canvas(window, cx),
@@ -187,7 +211,7 @@ impl Darkroom {
     }
 
     fn key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.export_dialog_open {
+        if self.has_open_dialog() {
             cx.stop_propagation();
             return;
         }
@@ -203,7 +227,7 @@ impl Darkroom {
             .justify_between()
             .flex_none()
             .h(px(52.))
-            .px_5()
+            .px_3()
             .bg(rgb(PANEL))
             .border_b_1()
             .border_color(rgb(LINE))
@@ -211,12 +235,12 @@ impl Darkroom {
                 div()
                     .flex()
                     .items_center()
-                    .gap_4()
+                    .gap_1p5()
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2p5()
+                            .gap_1p5()
                             .child(img(app_logo()).size(px(24.)))
                             .child(
                                 div()
@@ -226,57 +250,102 @@ impl Darkroom {
                             ),
                     )
                     .child(div().w(px(1.)).h_4().bg(rgb(LINE)))
-                    .child(button(
-                        "open-photo",
-                        "打开…",
-                        ButtonStyle::Normal,
-                        !self.has_open_dialog(),
-                        cx.listener(|this, _, window, cx| this.choose_photo(window, cx)),
-                    ))
+                    .child(
+                        button(
+                            "open-photo",
+                            "打开…",
+                            ButtonStyle::Normal,
+                            !self.has_open_dialog(),
+                            cx.listener(|this, _, window, cx| this.choose_photo(window, cx)),
+                        )
+                        .px_2(),
+                    )
+                    .child(
+                        button(
+                            "open-directory",
+                            "打开目录…",
+                            ButtonStyle::Normal,
+                            !self.has_open_dialog() && self.crop_editor.is_none(),
+                            cx.listener(|this, _, window, cx| this.choose_directory(window, cx)),
+                        )
+                        .px_2(),
+                    )
                     .child(div().w(px(1.)).h_4().bg(rgb(LINE)))
                     .child(
                         div()
                             .flex()
                             .gap_1()
-                            .child(button(
-                                "undo-edit",
-                                "撤销",
-                                ButtonStyle::Normal,
-                                self.can_undo(),
-                                cx.listener(|this, _, window, cx| this.undo(window, cx)),
-                            ))
-                            .child(button(
-                                "redo-edit",
-                                "重做",
-                                ButtonStyle::Normal,
-                                self.can_redo(),
-                                cx.listener(|this, _, window, cx| this.redo(window, cx)),
-                            )),
+                            .child(
+                                button(
+                                    "undo-edit",
+                                    "撤销",
+                                    ButtonStyle::Normal,
+                                    self.can_undo(),
+                                    cx.listener(|this, _, window, cx| this.undo(window, cx)),
+                                )
+                                .px_2(),
+                            )
+                            .child(
+                                button(
+                                    "redo-edit",
+                                    "重做",
+                                    ButtonStyle::Normal,
+                                    self.can_redo(),
+                                    cx.listener(|this, _, window, cx| this.redo(window, cx)),
+                                )
+                                .px_2(),
+                            ),
                     ),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .child(button(
-                        "save-edit",
-                        "保存编辑记录…",
-                        ButtonStyle::Normal,
-                        self.can_save_edit(),
-                        cx.listener(|this, _, window, cx| this.choose_save_edit(window, cx)),
-                    ))
-                    .child(button(
-                        "export-photo",
-                        if matches!(self.export, ExportState::Running { .. }) {
-                            "正在导出…"
-                        } else {
-                            "导出成片…"
-                        },
-                        ButtonStyle::Primary,
-                        self.can_export(),
-                        cx.listener(|this, _, window, cx| this.open_export_dialog(window, cx)),
-                    )),
+                    .gap_1()
+                    .child(
+                        button(
+                            "toolbar-contact-sheet",
+                            "接触印相…",
+                            ButtonStyle::Normal,
+                            self.can_contact_sheet(),
+                            cx.listener(|this, _, window, cx| this.open_contact_sheet(window, cx)),
+                        )
+                        .px_2(),
+                    )
+                    .child(
+                        button(
+                            "toolbar-batch-export",
+                            "批量导出…",
+                            ButtonStyle::Normal,
+                            self.can_batch_export(),
+                            cx.listener(|this, _, window, cx| this.open_batch_export(window, cx)),
+                        )
+                        .px_2(),
+                    )
+                    .child(
+                        button(
+                            "save-edit",
+                            "保存编辑记录…",
+                            ButtonStyle::Normal,
+                            self.can_save_edit(),
+                            cx.listener(|this, _, window, cx| this.choose_save_edit(window, cx)),
+                        )
+                        .px_2(),
+                    )
+                    .child(
+                        button(
+                            "export-photo",
+                            if self.export.is_running() {
+                                "正在导出…"
+                            } else {
+                                "导出成片…"
+                            },
+                            ButtonStyle::Primary,
+                            self.can_export(),
+                            cx.listener(|this, _, window, cx| this.open_export_dialog(window, cx)),
+                        )
+                        .px_2(),
+                    ),
             )
     }
 
@@ -389,9 +458,17 @@ impl Darkroom {
                     .gap_1()
                     .child(
                         div()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
+                            .flex()
+                            .min_w_0()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(title),
+                            )
+                            .children(self.roll_workspace_controls(cx)),
                     )
                     .child(
                         div()
@@ -633,6 +710,11 @@ impl Darkroom {
                     .track_scroll(scroll)
                     .child(body),
             )
+            .when(self.roll_frame_unsettled(), |panel| {
+                panel
+                    .relative()
+                    .child(div().absolute().inset_0().occlude().bg(rgba(0x1c1d1a50)))
+            })
     }
 
     fn crop_inspector(&self, editor: &CropEditor, cx: &Context<Self>) -> Div {
@@ -2046,7 +2128,7 @@ impl Darkroom {
         div().flex().flex_col().gap_1().child(row).children(picker)
     }
 
-    fn export_dialog(&self, cx: &Context<Self>) -> Option<Div> {
+    pub(super) fn export_dialog(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
         let rect = self.active_rect()?;
         let dimensions = crop_composition_summary(rect, self.rotation);
         let sub_label =
@@ -2151,7 +2233,7 @@ impl Darkroom {
                         "取消",
                         ButtonStyle::Normal,
                         true,
-                        cx.listener(|this, _, _, cx| this.close_export_dialog(cx)),
+                        cx.listener(|this, _, _, cx| this.close_modal(cx)),
                     ))
                     .child(button(
                         "confirm-export-dialog",
@@ -2162,25 +2244,7 @@ impl Darkroom {
                     )),
             );
 
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_4()
-                .child(
-                    div()
-                        .id("export-dialog-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .bg(rgba(0x000000a0))
-                        .occlude()
-                        .on_click(cx.listener(|this, _, _, cx| this.close_export_dialog(cx))),
-                )
-                .child(card),
-        )
+        Some(card)
     }
 
     fn display_profile_controls(&self, cx: &Context<Self>) -> Div {
@@ -2255,9 +2319,13 @@ impl Darkroom {
     fn status_bar(&self, cx: &Context<Self>) -> Div {
         let (status, color) = if let Some(error) = &self.load_error {
             (error.clone(), ERROR)
+        } else if self.roll_scanning {
+            ("正在扫描拍摄目录…".into(), ACCENT)
         } else if let Some(request) = self.loads.pending() {
             let status = match &request.input {
-                LoadInput::File(_) => format!("正在读取 {}", file_name(&request.path)),
+                LoadInput::File(_) | LoadInput::RollFrame { .. } => {
+                    format!("正在读取 {}", file_name(&request.path))
+                }
                 LoadInput::WhiteBalance(balance) => {
                     format!("正在更新 RAW 白平衡 · {}", white_balance_label(*balance))
                 }
@@ -2305,25 +2373,7 @@ impl Darkroom {
             }
             PresetState::Failed(error) => Some((error.clone(), ERROR)),
         };
-        let export = match &self.export {
-            ExportState::Idle => None,
-            ExportState::Running { progress, height } => {
-                let amount = progress.progress_per_mille(*height);
-                let text = if progress.is_cancelled() {
-                    "正在取消导出…".into()
-                } else if amount == 1000 {
-                    "正在写入成片…".into()
-                } else {
-                    format!("正在生成全尺寸成片 · {}.{}%", amount / 10, amount % 10)
-                };
-                Some((text, ACCENT))
-            }
-            ExportState::Complete(path) => Some((format!("已导出 · {}", path.display()), ACCENT)),
-            ExportState::Cancelled => Some(("已取消导出".into(), SECONDARY)),
-            ExportState::Failed(error) => Some((error.clone(), ERROR)),
-        };
-        let can_cancel =
-            matches!(&self.export, ExportState::Running { progress, .. } if progress.can_cancel());
+        let export = self.export.status();
 
         div()
             .flex()
@@ -2377,13 +2427,14 @@ impl Darkroom {
                             .text_color(rgb(color))
                             .child(status),
                     )
-                    .when(self.photo.is_some(), |row| {
-                        row.child(
-                            div()
-                                .flex_none()
-                                .text_color(rgb(MUTED))
-                                .child("按住空格查看原图"),
-                        )
+                    .when(self.photo.is_some() || self.roll.is_some(), |row| {
+                        row.child(div().flex_none().text_color(rgb(MUTED)).child(
+                            if self.roll.is_some() {
+                                "←→ 切图 · S 标星 · G 底片条 · 空格对比"
+                            } else {
+                                "按住空格查看原图"
+                            },
+                        ))
                     }),
             )
             .children(edit_save.into_iter().chain(preset).map(|(text, color)| {
@@ -2392,7 +2443,18 @@ impl Darkroom {
                     .text_color(rgb(color))
                     .child(text)
             }))
-            .children(export.map(|(text, color)| {
+            .children(
+                self.roll
+                    .as_ref()
+                    .and_then(|roll| roll.warning.as_ref())
+                    .map(|warning| {
+                        div()
+                            .text_color(rgb(ERROR))
+                            .truncate()
+                            .child(warning.clone())
+                    }),
+            )
+            .children(export.map(|export| {
                 div()
                     .flex()
                     .items_center()
@@ -2402,11 +2464,11 @@ impl Darkroom {
                         div()
                             .min_w_0()
                             .flex_1()
-                            .when(color != ERROR, |d| d.truncate())
-                            .text_color(rgb(color))
-                            .child(text),
+                            .when(export.color != ERROR, |d| d.truncate())
+                            .text_color(rgb(export.color))
+                            .child(export.text),
                     )
-                    .when(can_cancel, |row| {
+                    .when(export.can_cancel, |row| {
                         row.child(button(
                             "cancel-export",
                             "取消导出",
@@ -2415,18 +2477,27 @@ impl Darkroom {
                             cx.listener(|this, _, _, cx| this.cancel_export(cx)),
                         ))
                     })
+                    .when(export.has_details, |row| {
+                        row.child(button(
+                            "view-export-report",
+                            "查看明细",
+                            ButtonStyle::Normal,
+                            !self.has_open_dialog() && self.crop_editor.is_none(),
+                            cx.listener(|this, _, window, cx| this.open_job_report(window, cx)),
+                        ))
+                    })
             }))
     }
 }
 
 #[derive(Clone, Copy)]
-enum ButtonStyle {
+pub(super) enum ButtonStyle {
     Normal,
     Primary,
     Selected,
 }
 
-fn button(
+pub(super) fn button(
     id: impl Into<ElementId>,
     label: impl IntoElement,
     style: ButtonStyle,
@@ -2532,7 +2603,7 @@ pub(super) fn stepper_button(
         })
 }
 
-fn segmented_group() -> Div {
+pub(super) fn segmented_group() -> Div {
     div()
         .flex()
         .items_center()
@@ -2544,7 +2615,7 @@ fn segmented_group() -> Div {
         .border_color(rgb(SUBTLE_LINE))
 }
 
-fn segment_button(
+pub(super) fn segment_button(
     id: impl Into<ElementId>,
     label: impl IntoElement,
     selected: bool,
@@ -2733,7 +2804,7 @@ fn option_row(
         })
 }
 
-fn toggle_row(
+pub(super) fn toggle_row(
     id: impl Into<ElementId>,
     label: &'static str,
     selected: bool,
@@ -2795,7 +2866,7 @@ fn toggle_row(
         .child(switch)
 }
 
-fn inspector_note(text: impl IntoElement) -> Div {
+pub(super) fn inspector_note(text: impl IntoElement) -> Div {
     div().text_xs().text_color(rgb(MUTED)).child(text)
 }
 
@@ -2864,12 +2935,12 @@ const UI_METERING_METHODS: [MeteringMethod; 3] = [
     MeteringMethod::Average,
 ];
 
-const EXPORT_FORMAT_ROWS: [[ExportFormat; 2]; 2] = [
+pub(super) const EXPORT_FORMAT_ROWS: [[ExportFormat; 2]; 2] = [
     [ExportFormat::Tiff16, ExportFormat::Tiff32F],
     [ExportFormat::Exr, ExportFormat::Jpeg],
 ];
 
-const OUTPUT_COLOR_SPACE_ROWS: [&[OutputColorSpace]; 2] = [
+pub(super) const OUTPUT_COLOR_SPACE_ROWS: [&[OutputColorSpace]; 2] = [
     &[
         OutputColorSpace::Srgb,
         OutputColorSpace::DisplayP3,
@@ -2878,7 +2949,7 @@ const OUTPUT_COLOR_SPACE_ROWS: [&[OutputColorSpace]; 2] = [
     &[OutputColorSpace::Rec2020, OutputColorSpace::ProPhotoRgb],
 ];
 
-fn export_spec_summary(format: ExportFormat, color_space: OutputColorSpace) -> String {
+pub(super) fn export_spec_summary(format: ExportFormat, color_space: OutputColorSpace) -> String {
     match format {
         ExportFormat::Tiff16 => {
             format!("16 位整数 · 编码曲线 · 内嵌 {} ICC", color_space.label())

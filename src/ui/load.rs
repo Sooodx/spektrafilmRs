@@ -19,6 +19,11 @@ pub(super) enum LoadInput {
     WhiteBalance(RawWhiteBalance),
     InputEncoding(InputEncoding),
     EditRecord,
+    RollFrame {
+        encoding: InputEncoding,
+        has_sidecar: bool,
+        saved: Option<Box<EditParameters>>,
+    },
     RelocatedSource(Box<EditParameters>),
 }
 
@@ -49,13 +54,7 @@ impl LoadRequest {
         let path = std::path::absolute(&self.path).unwrap_or(self.path);
         let (photo, path, input, parameters) = match self.input {
             LoadInput::File(encoding) => {
-                let photo = Photo::open(&path, encoding)
-                    .map_err(|error| format!("无法读取「{}」：{error}", file_name(&path)))?;
-                let input = if photo.raw_metadata().is_some() {
-                    EditInput::Raw(RawWhiteBalance::default())
-                } else {
-                    EditInput::Raster(encoding)
-                };
+                let (photo, input) = open_file(&path, encoding)?;
                 (photo, path, input, None)
             }
             LoadInput::WhiteBalance(balance) => {
@@ -93,6 +92,29 @@ impl LoadRequest {
                     };
                 (photo, record.source, parameters.input, Some(parameters))
             }
+            LoadInput::RollFrame {
+                encoding,
+                has_sidecar,
+                saved,
+            } => {
+                let restored = if let Some(saved) = saved {
+                    Some(open_record_source(&path, *saved).map_err(|error| {
+                        format!("无法恢复「{}」的暗房调整：{error}", file_name(&path))
+                    })?)
+                } else {
+                    has_sidecar
+                        .then(|| matching_sidecar(&path))
+                        .flatten()
+                        .and_then(|parameters| open_record_source(&path, parameters).ok())
+                };
+                let (photo, input, parameters) = if let Some((photo, parameters)) = restored {
+                    (photo, parameters.input, Some(parameters))
+                } else {
+                    let (photo, input) = open_file(&path, encoding)?;
+                    (photo, input, None)
+                };
+                (photo, path, input, parameters)
+            }
             LoadInput::RelocatedSource(parameters) => {
                 let (photo, parameters) =
                     open_record_source(&path, *parameters).map_err(|error| {
@@ -129,6 +151,22 @@ pub(super) enum LoadOutcome {
     MissingSource(EditRecord),
 }
 
+fn open_file(path: &Path, encoding: InputEncoding) -> Result<(Photo, EditInput), String> {
+    let photo = Photo::open(path, encoding)
+        .map_err(|error| format!("无法读取「{}」：{error}", file_name(path)))?;
+    let input = if photo.raw_metadata().is_some() {
+        EditInput::Raw(RawWhiteBalance::default())
+    } else {
+        EditInput::Raster(encoding)
+    };
+    Ok((photo, input))
+}
+
+pub(super) fn matching_sidecar(path: &Path) -> Option<EditParameters> {
+    let record = EditRecord::read(&path.with_extension("spektrafilm.json")).ok()?;
+    super::filmstrip::paths_match(path, &record.source).then_some(record.parameters)
+}
+
 #[derive(Default)]
 pub(super) struct LoadQueue {
     revision: u64,
@@ -141,6 +179,7 @@ impl LoadQueue {
         self.pending.as_ref()
     }
 
+    #[cfg(test)]
     pub(super) fn revision(&self) -> u64 {
         self.revision
     }
@@ -156,6 +195,28 @@ impl LoadQueue {
             LoadInput::File(encoding)
         };
         self.replace(path, input, now);
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.revision += 1;
+        self.open_revision = self.revision;
+        self.pending = None;
+    }
+
+    pub(super) fn open_roll_frame(
+        &mut self,
+        path: PathBuf,
+        encoding: InputEncoding,
+        has_sidecar: bool,
+        saved: Option<EditParameters>,
+        ready_at: Instant,
+    ) {
+        let input = LoadInput::RollFrame {
+            encoding,
+            has_sidecar,
+            saved: saved.map(Box::new),
+        };
+        self.replace(path, input, ready_at);
     }
 
     pub(super) fn relocate(&mut self, path: PathBuf, parameters: EditParameters, now: Instant) {
@@ -266,6 +327,102 @@ mod tests {
             crop: None,
             effect_seed: 0,
         }
+    }
+
+    #[test]
+    fn debounced_roll_switches_discard_old_targets_and_keep_latest_parameters() {
+        let mut loads = LoadQueue::default();
+        let now = Instant::now();
+        let debounce = Duration::from_millis(120);
+        let after_second_click = now + Duration::from_millis(40);
+        loads.open_roll_frame(
+            "first.png".into(),
+            InputEncoding::Srgb,
+            false,
+            None,
+            now + debounce,
+        );
+        let previous = loads.revision();
+        let saved = raster_parameters();
+        loads.open_roll_frame(
+            "second.png".into(),
+            InputEncoding::LinearSrgb,
+            true,
+            Some(saved),
+            after_second_click + debounce,
+        );
+        assert!(loads.finish(previous).is_none());
+        let request = loads.pending().unwrap();
+        assert_eq!(request.path, Path::new("second.png"));
+        assert_eq!(request.ready_at, after_second_click + debounce);
+        assert!(
+            matches!(request.input, LoadInput::RollFrame { saved: Some(ref parameters), .. } if **parameters == saved)
+        );
+
+        let obsolete = loads.revision();
+        loads.cancel();
+        assert!(loads.finish(obsolete).is_none());
+        assert!(loads.revision() > obsolete);
+    }
+
+    #[test]
+    fn roll_load_ignores_wrong_or_unreadable_sidecars_and_prefers_in_session_edits() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("photo.png");
+        let different_path = directory.path().join("different.png");
+        let sidecar = path.with_extension("spektrafilm.json");
+        image::RgbImage::new(5, 4).save(&path).unwrap();
+        image::RgbImage::new(10, 8).save(&different_path).unwrap();
+        let parameters = raster_parameters();
+        let load = |saved: Option<EditParameters>| {
+            LoadRequest {
+                revision: 1,
+                path: path.clone(),
+                input: LoadInput::RollFrame {
+                    encoding: InputEncoding::Srgb,
+                    has_sidecar: true,
+                    saved: saved.map(Box::new),
+                },
+                ready_at: Instant::now(),
+            }
+            .decode()
+            .unwrap()
+        };
+
+        EditRecord {
+            source: different_path,
+            parameters,
+        }
+        .write(&sidecar, false)
+        .unwrap();
+        for unreadable in [false, true] {
+            if unreadable {
+                std::fs::write(&sidecar, b"invalid JSON").unwrap();
+            }
+            let LoadOutcome::Photo(loaded, None) = load(None) else {
+                panic!("unusable sidecars should fall back to the original");
+            };
+            assert_eq!(loaded.path, path);
+            assert_eq!(loaded.photo.width(), 5);
+            assert_eq!(loaded.input, EditInput::Raster(InputEncoding::Srgb));
+        }
+
+        EditRecord {
+            source: path.clone(),
+            parameters,
+        }
+        .write(&sidecar, true)
+        .unwrap();
+        assert!(
+            matches!(load(None), LoadOutcome::Photo(_, Some(applied)) if applied == parameters)
+        );
+        let saved = EditParameters {
+            effect_seed: 42,
+            ..parameters
+        };
+        assert!(
+            matches!(load(Some(saved)), LoadOutcome::Photo(_, Some(applied)) if applied == saved)
+        );
     }
 
     #[test]

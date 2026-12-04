@@ -495,3 +495,38 @@ fn jpeg_rejects_metadata_larger_than_an_app1_segment() {
             .contains("JPEG APP1")
     );
 }
+
+#[test]
+fn compact_exif_summary_formats_available_exposure_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("exposure.jpg");
+    let pixels = photo_pixels();
+    for (mut exif, expected) in [
+        (fixture(), Some("35mm · f/2.8 · 1/250s · ISO 400")),
+        (
+            PhotoExif {
+                exposure_time: Some((5, 2)),
+                iso: Some(80),
+                ..PhotoExif::default()
+            },
+            Some("2.5s · ISO 80"),
+        ),
+        (
+            PhotoExif {
+                make: Some("Canon".into()),
+                ..PhotoExif::default()
+            },
+            None,
+        ),
+    ] {
+        if exif.focal_length.is_some() {
+            exif.focal_length = Some((35, 1));
+        }
+        let metadata = ExportExif::new(&exif, pixels.width(), pixels.height(), true)
+            .jpeg_metadata()
+            .unwrap();
+        write_jpeg(&path, &pixels, metadata);
+        let photo = Photo::open(&path, InputEncoding::Srgb).unwrap();
+        assert_eq!(photo.exif_capture_summary().as_deref(), expected);
+    }
+}
