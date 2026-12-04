@@ -4931,6 +4931,7 @@ name = "spektrafilm-desktop"
 version = "0.1.2"
 dependencies = [
  "cc",
+ "cosmic-text",
  "exr",
  "gpui",
  "image",

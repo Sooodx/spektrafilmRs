@@ -1,9 +1,12 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+mod batch;
 mod cli;
+mod contact_sheet;
 mod edit;
 mod engine;
 mod photo;
+mod roll;
 mod ui;
 
 use gpui::{

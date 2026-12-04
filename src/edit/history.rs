@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 
 const MAX_HISTORY: usize = 128;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct EditHistory {
     current: Option<EditParameters>,
     undo: VecDeque<EditParameters>,

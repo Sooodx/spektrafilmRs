@@ -1,8 +1,14 @@
 mod canvas;
 mod crop;
+mod filmstrip;
 mod layout;
 mod load;
+mod modals;
 
+use crate::{
+    batch::{BatchProgress, BatchReport},
+    contact_sheet::{ContactSheetProgress, ContactSheetReport},
+};
 use crate::{
     edit::{
         EditHistory, EditInput, EditParameters, EditPreset, EditRecord, PRESET_SUFFIX,
@@ -19,6 +25,7 @@ use crate::{
 };
 use canvas::CanvasState;
 use crop::CropEditor;
+use filmstrip::{PendingMetadata, RollSession};
 use gpui::{Context, FocusHandle, PathPromptOptions, Point, RenderImage, ScrollHandle, Window};
 use image::{Frame, RgbaImage};
 use layout::{
@@ -28,15 +35,17 @@ use layout::{
     sync_paper_category,
 };
 use load::{LoadInput, LoadOutcome, LoadQueue, LoadRequest, LoadedPhoto};
+use modals::{ActiveModal, BatchExportDialogState, ContactSheetDialogState};
 use std::{
     cell::Cell,
+    collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 const PREVIEW_MAX_SIDE: u32 = 800;
@@ -72,7 +81,16 @@ pub(crate) struct Darkroom {
     metered_ev: Option<f64>,
     export_format: ExportFormat,
     export_color_space: OutputColorSpace,
-    export_dialog_open: bool,
+    active_modal: ActiveModal,
+    modal_revision: u64,
+    contact_dialog: ContactSheetDialogState,
+    batch_dialog: BatchExportDialogState,
+    export_revision: u64,
+    roll: Option<RollSession>,
+    roll_revision: u64,
+    roll_scanning: bool,
+    thumb_workers: usize,
+    metadata_saves: HashMap<PathBuf, Arc<PendingMetadata>>,
     display_profile: Option<Arc<DisplayProfile>>,
     display_profile_loading: bool,
     display_profile_error: Option<String>,
@@ -110,13 +128,30 @@ enum ViewMode {
 
 enum ExportState {
     Idle,
-    Running {
+    Single {
         progress: Arc<ExportProgress>,
         height: u32,
     },
-    Complete(PathBuf),
-    Cancelled,
+    ContactSheet {
+        progress: Arc<ContactSheetProgress>,
+    },
+    Batch {
+        progress: Arc<BatchProgress>,
+    },
+    CompleteSingle(PathBuf),
+    CompleteContactSheet(ContactSheetReport),
+    CompleteBatch(BatchReport),
+    Cancelled(String),
     Failed(String),
+}
+
+impl ExportState {
+    fn is_running(&self) -> bool {
+        matches!(
+            self,
+            Self::Single { .. } | Self::ContactSheet { .. } | Self::Batch { .. }
+        )
+    }
 }
 
 enum EditSaveState {
@@ -146,6 +181,14 @@ impl Darkroom {
                 if this.stop_canvas_drag() {
                     cx.notify();
                 }
+            }
+        })
+        .detach();
+
+        cx.on_release(|this, _| {
+            // The last click may still be in the metadata debounce when the window closes.
+            for pending in this.metadata_saves.values() {
+                let _ = pending.save();
             }
         })
         .detach();
@@ -180,7 +223,16 @@ impl Darkroom {
             metered_ev: None,
             export_format: ExportFormat::Tiff16,
             export_color_space: OutputColorSpace::Srgb,
-            export_dialog_open: false,
+            active_modal: ActiveModal::None,
+            modal_revision: 0,
+            contact_dialog: ContactSheetDialogState::default(),
+            batch_dialog: BatchExportDialogState::default(),
+            export_revision: 0,
+            roll: None,
+            roll_revision: 0,
+            roll_scanning: false,
+            thumb_workers: 0,
+            metadata_saves: HashMap::new(),
             display_profile: None,
             display_profile_loading: false,
             display_profile_error: None,
@@ -208,7 +260,7 @@ impl Darkroom {
     }
 
     fn has_open_dialog(&self) -> bool {
-        self.dialog_open || self.export_dialog_open
+        self.dialog_open || !self.active_modal.is_none()
     }
 
     fn choose_photo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -251,7 +303,8 @@ impl Darkroom {
         self.load_error = None;
         cx.notify();
 
-        let revision = self.loads.revision();
+        let roll_revision = self.roll_revision;
+        let open_revision = self.loads.open_revision();
         let selection = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -273,7 +326,10 @@ impl Darkroom {
             let _ = cx.update(|window, cx| {
                 view.update(cx, |this, cx| {
                     this.dialog_open = false;
-                    if revision == this.loads.revision() {
+                    if this.roll_revision == roll_revision
+                        && (matches!(action, OpenSelection::File)
+                            || this.loads.open_revision() == open_revision)
+                    {
                         match (action, result) {
                             (OpenSelection::File, Ok(Some(path))) => this.load(path, window, cx),
                             (OpenSelection::Relocate(parameters), Ok(Some(path))) => {
@@ -327,6 +383,10 @@ impl Darkroom {
     }
 
     fn load(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if path.is_dir() {
+            self.open_roll(path, window, cx);
+            return;
+        }
         if is_preset_path(&path) {
             if self.can_apply_preset() {
                 self.apply_preset_path(path, window, cx);
@@ -349,8 +409,14 @@ impl Darkroom {
             }
             return;
         }
+        let encoding = self.selected_encoding();
+        if let Some(index) = self.roll_frame_index(&path) {
+            self.select_roll_frame(index, window, cx);
+            return;
+        }
+        self.close_roll(window, cx);
         self.missing_edit = None;
-        self.queue_open(path, self.selected_encoding(), window, cx);
+        self.queue_open(path, encoding, window, cx);
     }
 
     fn queue_open(
@@ -442,7 +508,10 @@ impl Darkroom {
     }
 
     fn can_navigate_history(&self) -> bool {
-        self.photo.is_some() && !self.has_open_dialog() && self.loads.accepts_photo_edit()
+        self.photo.is_some()
+            && !self.has_open_dialog()
+            && !self.roll_frame_unsettled()
+            && self.loads.accepts_photo_edit()
     }
 
     fn can_undo(&self) -> bool {
@@ -640,7 +709,10 @@ impl Darkroom {
     }
 
     fn can_edit_crop(&self) -> bool {
-        self.photo.is_some() && !self.has_open_dialog() && self.loads.accepts_photo_edit()
+        self.photo.is_some()
+            && !self.has_open_dialog()
+            && !self.roll_frame_unsettled()
+            && self.loads.accepts_photo_edit()
     }
 
     fn enter_crop_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -922,6 +994,7 @@ impl Darkroom {
                             this.start_preview(window, cx);
                         }
                     }
+                    this.complete_deferred_switch(window, cx);
                     this.update_canvas(window, cx);
                 })
             });
@@ -937,10 +1010,12 @@ impl Darkroom {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let opened = matches!(
-            request,
-            LoadInput::File(_) | LoadInput::EditRecord | LoadInput::RelocatedSource(_)
-        );
+        let opened = !request.is_photo_edit();
+        let roll_frame = matches!(request, LoadInput::RollFrame { .. });
+        let restored = parameters.is_some();
+        if roll_frame && !restored {
+            self.set_settings(Settings::default(), window);
+        }
         if opened {
             self.photo_session += 1;
             self.commit_edit_gesture(cx);
@@ -970,7 +1045,10 @@ impl Darkroom {
                 self.encoding = encoding;
             }
             self.missing_edit = None;
-        } else if let LoadInput::File(encoding) | LoadInput::InputEncoding(encoding) = request {
+        } else if let LoadInput::File(encoding)
+        | LoadInput::InputEncoding(encoding)
+        | LoadInput::RollFrame { encoding, .. } = request
+        {
             self.encoding = encoding;
         }
         self.remember_custom_white_balance(photo.input);
@@ -990,6 +1068,9 @@ impl Darkroom {
         self.canvas.invalidate(true, window);
         if let Some(old) = self.photo.replace(photo) {
             let _ = window.drop_image(old.original);
+        }
+        if roll_frame {
+            self.restore_roll_frame_history(restored);
         }
         self.refresh_metered_ev();
         self.refresh_cropped_original(window, cx);
@@ -1371,6 +1452,8 @@ impl Darkroom {
         let effect_seed = self.effect_seed;
         let auto_exposure_ev = self.effective_auto_exposure_ev();
         let display_profile = self.display_profile.clone();
+        let thumb_target = self.preview_thumb_target(&loaded.path);
+        let make_thumb = thumb_target.is_some();
         let cached = self
             .canvas
             .cached_engine(settings, effect_seed, auto_exposure_ev);
@@ -1385,7 +1468,11 @@ impl Darkroom {
             };
             let image = photo
                 .preview_cancellable(PREVIEW_MAX_SIDE, rotation, crop, Some(&engine), &cancelled)
-                .map(|image| render_image(image, display_profile.as_deref()));
+                .map(|image| {
+                    let thumb = make_thumb
+                        .then(|| filmstrip::preview_thumbnail(&image, display_profile.as_deref()));
+                    (render_image(image, display_profile.as_deref()), thumb)
+                });
             Ok::<_, String>((engine, image))
         });
         cx.spawn_in(window, async move |view, cx| {
@@ -1404,10 +1491,13 @@ impl Darkroom {
                                     auto_exposure_ev,
                                     engine,
                                 );
-                                if let Some(image) = image
-                                    && let Some(old) = this.processed.replace(image)
-                                {
-                                    let _ = window.drop_image(old);
+                                if let Some((image, thumb)) = image {
+                                    if let Some(old) = this.processed.replace(image) {
+                                        let _ = window.drop_image(old);
+                                    }
+                                    if let (Some(target), Some(thumb)) = (thumb_target, thumb) {
+                                        this.store_preview_thumb(target, thumb, window);
+                                    }
                                 }
                             }
                             Err(error) => {
@@ -1443,8 +1533,9 @@ impl Darkroom {
         self.crop_editor.is_none()
             && !self.has_open_dialog()
             && self.loads.pending().is_none()
+            && !self.roll_frame_unsettled()
             && self.photo.is_some()
-            && !matches!(self.export, ExportState::Running { .. })
+            && !self.export.is_running()
     }
 
     fn can_save_edit(&self) -> bool {
@@ -1452,6 +1543,7 @@ impl Darkroom {
             && !self.has_open_dialog()
             && !self.load_running
             && self.loads.pending().is_none()
+            && !self.roll_frame_unsettled()
             && self.photo.is_some()
             && !matches!(self.edit_save, EditSaveState::Running)
     }
@@ -1479,6 +1571,7 @@ impl Darkroom {
         let suggestion = format!("{stem}{EDIT_RECORD_SUFFIX}");
         let directory = dialog_directory(&record.source);
         let selection = cx.prompt_for_new_path(directory, Some(&suggestion));
+        let roll_revision = self.roll_revision;
         self.dialog_open = true;
         cx.notify();
 
@@ -1508,13 +1601,19 @@ impl Darkroom {
                 return;
             };
 
+            let record_source = record.source.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move { save_edit_record(&record, path) })
                 .await;
             let _ = view.update(cx, |this, cx| {
                 this.edit_save = match result {
-                    Ok(path) => EditSaveState::Complete(path),
+                    Ok(path) => {
+                        if this.roll_revision == roll_revision {
+                            this.mark_roll_sidecar(&record_source, &path);
+                        }
+                        EditSaveState::Complete(path)
+                    }
                     Err(error) => EditSaveState::Failed(format!("保存编辑记录失败：{error}")),
                 };
                 cx.notify();
@@ -1527,6 +1626,7 @@ impl Darkroom {
         !self.has_open_dialog()
             && !self.load_running
             && self.loads.pending().is_none()
+            && !self.roll_frame_unsettled()
             && self.photo.is_some()
             && !matches!(self.preset, PresetState::Saving | PresetState::Loading)
     }
@@ -1536,6 +1636,7 @@ impl Darkroom {
             && !self.has_open_dialog()
             && self.photo.is_some()
             && self.loads.accepts_photo_edit()
+            && !self.roll_frame_unsettled()
             && !matches!(self.preset, PresetState::Saving | PresetState::Loading)
     }
 
@@ -1717,33 +1818,16 @@ impl Darkroom {
     }
 
     fn open_export_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_export() {
-            return;
-        }
-        self.commit_edit_gesture(cx);
-        self.set_compare_held(false, cx);
-        self.canvas.stop_drag();
-        self.export_dialog_open = true;
-        window.focus(&self.focus);
-        cx.notify();
-    }
-
-    fn close_export_dialog(&mut self, cx: &mut Context<Self>) {
-        if self.export_dialog_open {
-            self.export_dialog_open = false;
-            cx.notify();
+        if self.can_export() {
+            self.open_modal(ActiveModal::SingleExport, window, cx);
         }
     }
 
     fn choose_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.export_dialog_open {
+        if self.dialog_open || !matches!(self.active_modal, ActiveModal::SingleExport) {
             return;
         }
-        self.close_export_dialog(cx);
-        let Some(loaded) = self.photo.as_ref().filter(|_| self.can_export()) else {
-            return;
-        };
-
+        let Some(loaded) = &self.photo else { return };
         let source = loaded.path.clone();
         let photo = loaded.photo.clone();
         let settings = self.settings;
@@ -1755,105 +1839,71 @@ impl Darkroom {
         let crop = self.crop;
         let stem = source.file_stem().unwrap_or_default().to_string_lossy();
         let suggestion = format!("{stem}-暗房.{}", format.extension());
-        let directory = dialog_directory(&source);
-        let selection = cx.prompt_for_new_path(directory, Some(&suggestion));
+        let selection = cx.prompt_for_new_path(dialog_directory(&source), Some(&suggestion));
+        self.close_modal(cx);
         self.dialog_open = true;
+        let photo_session = self.photo_session;
+        let modal_revision = self.modal_revision;
         cx.notify();
 
         cx.spawn_in(window, async move |view, cx| {
-            let progress = Arc::new(ExportProgress::default());
             let result = match selection.await {
                 Ok(Ok(path)) => Ok(path),
                 Ok(Err(error)) => Err(format!("无法打开保存对话框：{error}")),
                 Err(_) => Err("保存对话框意外关闭".into()),
             };
-            let started = view.update(cx, |this, cx| {
-                this.dialog_open = false;
-                let path = match result {
-                    Ok(Some(path)) => {
-                        this.canvas.cancel_running();
-                        this.export = ExportState::Running {
-                            progress: progress.clone(),
-                            height: crop.map_or_else(
-                                || photo.rotated_dimensions(rotation).1,
-                                |rect| rect.height,
-                            ),
-                        };
-                        Some(path)
-                    }
-                    Ok(None) => None,
-                    Err(error) => {
-                        this.export = ExportState::Failed(error);
-                        None
-                    }
-                };
-                cx.notify();
-                path
-            });
-            let Ok(Some(path)) = started else {
-                return;
-            };
-
-            let displayed_progress = progress.clone();
-            let running_view = view.clone();
-            let executor = cx.background_executor().clone();
-            let _refresh = cx.spawn(async move |cx| {
-                loop {
-                    executor.timer(Duration::from_millis(100)).await;
-                    let running = running_view.update(cx, |this, cx| {
-                        if matches!(&this.export, ExportState::Running { progress, .. }
-                            if Arc::ptr_eq(progress, &displayed_progress))
-                        {
-                            cx.notify();
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                    if !matches!(running, Ok(true)) {
-                        break;
-                    }
-                }
-            });
-            let export_progress = progress.clone();
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    export_photo(
-                        &photo,
-                        settings,
-                        effect_seed,
-                        auto_exposure_ev,
-                        &source,
-                        path,
-                        format,
-                        color_space,
-                        rotation,
-                        crop,
-                        &export_progress,
-                    )
-                })
-                .await;
             let _ = cx.update(|window, cx| {
                 view.update(cx, |this, cx| {
-                    this.export = match result {
-                        Ok(path) => ExportState::Complete(path),
-                        Err(_) if progress.is_cancelled() => ExportState::Cancelled,
-                        Err(error) => ExportState::Failed(format!("导出失败：{error}")),
-                    };
-                    this.start_detail(window, cx);
+                    this.dialog_open = false;
                     cx.notify();
+                    if this.photo_session != photo_session
+                        || this.modal_revision != modal_revision
+                        || !this.can_export()
+                    {
+                        return;
+                    }
+                    let path = match result {
+                        Ok(Some(path)) => path,
+                        Ok(None) => return,
+                        Err(error) => {
+                            this.export = ExportState::Failed(error);
+                            return;
+                        }
+                    };
+                    let progress = Arc::new(ExportProgress::default());
+                    let height = crop
+                        .map_or_else(|| photo.rotated_dimensions(rotation).1, |rect| rect.height);
+                    this.run_export_job(
+                        ExportState::Single {
+                            progress: progress.clone(),
+                            height,
+                        },
+                        move || match export_photo(
+                            &photo,
+                            settings,
+                            effect_seed,
+                            auto_exposure_ev,
+                            &source,
+                            path,
+                            format,
+                            color_space,
+                            rotation,
+                            crop,
+                            &progress,
+                        ) {
+                            Ok(path) => ExportState::CompleteSingle(path),
+                            Err(_) if progress.is_cancelled() => {
+                                ExportState::Cancelled("已取消导出".into())
+                            }
+                            Err(error) => ExportState::Failed(format!("导出失败：{error}")),
+                        },
+                        window,
+                        cx,
+                    );
                 })
             });
         })
         .detach();
-    }
-
-    fn cancel_export(&self, cx: &mut Context<Self>) {
-        if let ExportState::Running { progress, .. } = &self.export {
-            progress.cancel();
-            cx.notify();
-        }
     }
 
     fn choose_display_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {

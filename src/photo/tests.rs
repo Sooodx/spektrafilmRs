@@ -3007,7 +3007,11 @@ fn cancelling_during_encoding_discards_each_export() {
             },
         );
         assert_eq!(progress.rows(), photo.height(), "{format:?}");
-        assert_eq!(result.err().as_deref(), Some(CANCELLED), "{format:?}");
+        assert_eq!(
+            result.err().map(String::from).as_deref(),
+            Some(CANCELLED),
+            "{format:?}"
+        );
         assert!(!path.exists(), "{format:?}");
         assert_eq!(
             std::fs::read_dir(dir.path()).unwrap().count(),

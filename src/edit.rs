@@ -143,7 +143,23 @@ impl EditRecord {
 
 pub(crate) fn open_record_source(
     path: &Path,
+    parameters: EditParameters,
+) -> Result<(Photo, EditParameters), String> {
+    open_record_source_at_size(path, parameters, None)
+}
+
+pub(crate) fn open_record_thumbnail_source(
+    path: &Path,
+    parameters: EditParameters,
+    max_side: u32,
+) -> Result<(Photo, EditParameters), String> {
+    open_record_source_at_size(path, parameters, Some(max_side))
+}
+
+fn open_record_source_at_size(
+    path: &Path,
     mut parameters: EditParameters,
+    max_side: Option<u32>,
 ) -> Result<(Photo, EditParameters), String> {
     if !path
         .metadata()
@@ -152,17 +168,23 @@ pub(crate) fn open_record_source(
     {
         return Err("编辑记录的原片必须是普通文件".into());
     }
-    let photo = match parameters.input {
+    let (encoding, balance) = match parameters.input {
         EditInput::Raster(encoding)
             if !is_raw_path(path) && !is_edit_record_path(path) && !is_preset_path(path) =>
         {
-            Photo::open(path, encoding)
+            (encoding, RawWhiteBalance::default())
         }
-        EditInput::Raw(balance) if is_raw_path(path) => {
-            Photo::open_with_raw(path, InputEncoding::default(), balance)
+        EditInput::Raw(balance) if is_raw_path(path) => (InputEncoding::default(), balance),
+        EditInput::Raster(_) => {
+            return Err("此编辑记录需要普通照片（PNG、JPEG、TIFF 或 EXR）".into());
         }
-        EditInput::Raster(_) => Err("此编辑记录需要普通照片（PNG、JPEG、TIFF 或 EXR）".into()),
-        EditInput::Raw(_) => Err("此编辑记录需要 RAW 原片（DNG、CR2 或 RW2）".into()),
+        EditInput::Raw(_) => {
+            return Err("此编辑记录需要 RAW 原片（DNG、CR2 或 RW2）".into());
+        }
+    };
+    let photo = match max_side.filter(|_| parameters.crop.is_none()) {
+        Some(max_side) => Photo::open_for_thumbnail_render(path, encoding, balance, max_side),
+        None => Photo::open_with_raw(path, encoding, balance),
     }?;
     if let Some(crop) = parameters.crop {
         let (width, height) = photo.rotated_dimensions(parameters.rotation);

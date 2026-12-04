@@ -4,7 +4,7 @@ use super::exif::{PhotoExif, trim_text};
 use image::Rgb32FImage;
 use rayon::prelude::*;
 use std::{
-    ffi::{CStr, c_char, c_void},
+    ffi::{CStr, c_char, c_int, c_void},
     fs::File,
     io::Read,
     mem::MaybeUninit,
@@ -165,20 +165,59 @@ fn exposure_rational(value: f32) -> Option<(u32, u32)> {
     Some((numerator / a, denominator / a))
 }
 
+#[repr(C)]
+struct DecodedRawThumb {
+    image: *mut c_void,
+    data: *const u8,
+    data_size: u32,
+    is_jpeg: bool,
+    width: u32,
+    height: u32,
+    colors: u16,
+    bits: u16,
+    flip: c_int,
+    no_thumbnail: bool,
+}
+
+pub(super) enum RawThumbnail {
+    Jpeg {
+        bytes: Vec<u8>,
+        flip: i32,
+    },
+    BitmapRgb8 {
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+        flip: i32,
+    },
+    BitmapRgb16 {
+        width: u32,
+        height: u32,
+        pixels: Vec<u16>,
+        flip: i32,
+    },
+    Missing,
+}
+
+#[cfg(windows)]
+type RawPathChar = u16;
+#[cfg(not(windows))]
+type RawPathChar = c_char;
+
 unsafe extern "C" {
-    #[cfg(not(windows))]
+    #[cfg_attr(windows, link_name = "spektrafilm_decode_raw_w")]
     fn spektrafilm_decode_raw(
-        path: *const c_char,
+        path: *const RawPathChar,
         format: RawFormat,
         camera_wb: bool,
+        half_size: bool,
         output: *mut DecodedRaw,
     ) -> *const c_char;
-    #[cfg(windows)]
-    fn spektrafilm_decode_raw_w(
-        path: *const u16,
+    #[cfg_attr(windows, link_name = "spektrafilm_extract_raw_thumb_w")]
+    fn spektrafilm_extract_raw_thumb(
+        path: *const RawPathChar,
         format: RawFormat,
-        camera_wb: bool,
-        output: *mut DecodedRaw,
+        output: *mut DecodedRawThumb,
     ) -> *const c_char;
     fn spektrafilm_free_raw_image(image: *mut c_void);
 }
@@ -190,26 +229,43 @@ impl Drop for DecodedRaw {
     }
 }
 
-fn decode_bridge(path: &Path, format: RawFormat, camera_wb: bool) -> Result<DecodedRaw, String> {
-    let mut decoded = MaybeUninit::<DecodedRaw>::uninit();
-    // The bridge fills all fields on success and returns a static C string on failure.
+impl Drop for DecodedRawThumb {
+    fn drop(&mut self) {
+        // The bridge transfers ownership on success, or returns null for a missing thumbnail.
+        unsafe { spektrafilm_free_raw_image(self.image) };
+    }
+}
+
+fn with_raw_path<T>(path: &Path, call: impl FnOnce(*const RawPathChar) -> T) -> Result<T, String> {
     #[cfg(windows)]
-    let error = {
+    {
         use std::os::windows::ffi::OsStrExt;
         let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
         if wide.contains(&0) {
             return Err("RAW 文件路径包含空字节".into());
         }
         wide.push(0);
-        unsafe { spektrafilm_decode_raw_w(wide.as_ptr(), format, camera_wb, decoded.as_mut_ptr()) }
-    };
+        Ok(call(wide.as_ptr()))
+    }
     #[cfg(not(windows))]
-    let error = {
-        use std::ffi::CString;
-        let path = CString::new(path.as_os_str().as_encoded_bytes())
+    {
+        let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
             .map_err(|_| "RAW 文件路径包含空字节")?;
-        unsafe { spektrafilm_decode_raw(path.as_ptr(), format, camera_wb, decoded.as_mut_ptr()) }
-    };
+        Ok(call(path.as_ptr()))
+    }
+}
+
+fn decode_bridge(
+    path: &Path,
+    format: RawFormat,
+    camera_wb: bool,
+    half_size: bool,
+) -> Result<DecodedRaw, String> {
+    let mut decoded = MaybeUninit::<DecodedRaw>::uninit();
+    // The bridge fills all fields on success and returns a static C string on failure.
+    let error = with_raw_path(path, |path| unsafe {
+        spektrafilm_decode_raw(path, format, camera_wb, half_size, decoded.as_mut_ptr())
+    })?;
     if !error.is_null() {
         let message = unsafe { CStr::from_ptr(error) }.to_string_lossy();
         return Err(format!("无法解码 RAW · {message}"));
@@ -217,16 +273,92 @@ fn decode_bridge(path: &Path, format: RawFormat, camera_wb: bool) -> Result<Deco
     Ok(unsafe { decoded.assume_init() })
 }
 
+fn validated_format(path: &Path) -> Result<RawFormat, String> {
+    let format =
+        RawFormat::from_path(path).ok_or("仅支持 DNG、Canon CR2 和 Panasonic RW2 RAW 文件")?;
+    format.validate_header(path)?;
+    Ok(format)
+}
+
+pub(super) fn extract_raw_thumbnail(path: &Path) -> Result<RawThumbnail, String> {
+    let format = validated_format(path)?;
+    let mut decoded = MaybeUninit::<DecodedRawThumb>::uninit();
+    // As with full RAW decode, the output is initialized only on success.
+    let error = with_raw_path(path, |path| unsafe {
+        spektrafilm_extract_raw_thumb(path, format, decoded.as_mut_ptr())
+    })?;
+    if !error.is_null() {
+        let message = unsafe { CStr::from_ptr(error) }.to_string_lossy();
+        return Err(format!("无法读取 RAW 缩略图 · {message}"));
+    }
+    let decoded = unsafe { decoded.assume_init() };
+    if decoded.no_thumbnail {
+        return Ok(RawThumbnail::Missing);
+    }
+    // C verifies the byte length and the bitmap layout before transferring ownership.
+    let bytes = unsafe { slice::from_raw_parts(decoded.data, decoded.data_size as usize) };
+    let DecodedRawThumb {
+        width,
+        height,
+        flip,
+        ..
+    } = decoded;
+    if decoded.is_jpeg {
+        return Ok(RawThumbnail::Jpeg {
+            bytes: bytes.to_vec(),
+            flip,
+        });
+    }
+    match (decoded.colors, decoded.bits) {
+        (3, 8) => Ok(RawThumbnail::BitmapRgb8 {
+            width,
+            height,
+            pixels: bytes.to_vec(),
+            flip,
+        }),
+        (3, 16) => Ok(RawThumbnail::BitmapRgb16 {
+            width,
+            height,
+            pixels: bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_ne_bytes)
+                .collect(),
+            flip,
+        }),
+        _ => Err("LibRaw 返回了无效的缩略图".into()),
+    }
+}
+
 pub(super) fn decode(
     path: &Path,
     white_balance: RawWhiteBalance,
 ) -> Result<(Rgb32FImage, RawMetadata, PhotoExif), String> {
-    let matrix = color::working_transform(white_balance)?;
-    let format =
-        RawFormat::from_path(path).ok_or("仅支持 DNG、Canon CR2 和 Panasonic RW2 RAW 文件")?;
-    format.validate_header(path)?;
+    decode_with_size(path, white_balance, false)
+}
 
-    let decoded = decode_bridge(path, format, white_balance == RawWhiteBalance::Camera)?;
+pub(super) fn decode_raw_half(
+    path: &Path,
+    white_balance: RawWhiteBalance,
+) -> Result<(Rgb32FImage, RawMetadata, PhotoExif), String> {
+    decode_with_size(path, white_balance, true)
+}
+
+fn decode_with_size(
+    path: &Path,
+    white_balance: RawWhiteBalance,
+    half_size: bool,
+) -> Result<(Rgb32FImage, RawMetadata, PhotoExif), String> {
+    let matrix = color::working_transform(white_balance)?;
+    let format = validated_format(path)?;
+    let decoded = decode_bridge(
+        path,
+        format,
+        white_balance == RawWhiteBalance::Camera,
+        half_size,
+    )?;
 
     let exif = decoded.exif();
     let metadata = RawMetadata {

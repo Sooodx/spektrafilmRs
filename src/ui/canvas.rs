@@ -664,7 +664,7 @@ impl Darkroom {
     pub(super) fn start_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.canvas.running.is_some()
             || self.loads.pending().is_some()
-            || matches!(self.export, super::ExportState::Running { .. })
+            || self.export.is_running()
         {
             return;
         }

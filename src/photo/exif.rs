@@ -104,6 +104,17 @@ impl PhotoExif {
         {
             parts.push(lens.clone());
         }
+        self.append_capture_details(&mut parts);
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
+    pub(super) fn capture_summary(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        self.append_capture_details(&mut parts);
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
+    fn append_capture_details(&self, parts: &mut Vec<String>) {
         if let Some(focal_length) = positive_ratio(self.focal_length) {
             parts.push(format!("{}mm", decimal(focal_length, 1)));
         } else if let Some(focal_length) = self.focal_length_35mm.filter(|&mm| mm > 0) {
@@ -123,7 +134,6 @@ impl PhotoExif {
         if let Some(iso) = self.iso {
             parts.push(format!("ISO {iso}"));
         }
-        (!parts.is_empty()).then(|| parts.join(" · "))
     }
 }
 
