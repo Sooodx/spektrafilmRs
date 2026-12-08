@@ -720,7 +720,7 @@ impl Darkroom {
         let display_profile = self.display_profile.clone();
         let rect = crop.unwrap_or_else(|| photo.rotated_full_rect(rotation));
         let tiles = if engine.as_ref().is_some_and(|engine| {
-            photo.preview_region_padding(rotation, rect, next_tile.stride, engine) >= TILE_SIDE / 2
+            photo.prefers_preview_batch(rotation, rect, next_tile.stride, engine, TILE_SIDE)
         }) {
             self.canvas
                 .visible
@@ -745,13 +745,23 @@ impl Darkroom {
             cancelled: cancelled.clone(),
         });
         let job = cx.background_executor().spawn(async move {
-            let images = photo.preview_regions_batch(
-                rotation,
-                crop,
-                &regions,
-                engine.as_deref(),
-                &cancelled,
-            )?;
+            let images = if let [region] = regions.as_slice() {
+                vec![photo.preview_region(
+                    rotation,
+                    crop,
+                    *region,
+                    engine.as_deref(),
+                    &cancelled,
+                )?]
+            } else {
+                photo.preview_regions_batch(
+                    rotation,
+                    crop,
+                    &regions,
+                    engine.as_deref(),
+                    &cancelled,
+                )?
+            };
             images
                 .into_iter()
                 .map(|image| {

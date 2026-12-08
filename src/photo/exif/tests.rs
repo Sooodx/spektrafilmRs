@@ -203,37 +203,28 @@ fn rotated_jpeg_exports_upright_with_all_metadata() {
                     expected_icc
                 );
 
-                let output = engine.output_transform(space, !format.is_linear());
-                let progress = ExportProgress::default();
+                use crate::{engine::render::ExportTarget, photo::tests::render_target};
                 match (format, tiff.read_image().unwrap()) {
                     (ExportFormat::Tiff16, DecodingResult::U16(pixels)) => {
-                        let expected = photo
-                            .render_export(
-                                rotation,
-                                crop,
-                                &engine,
-                                &output,
-                                &progress,
-                                &std::env::temp_dir(),
-                                |value| (65535. * value.clamp(0., 1.)).round() as u16,
-                            )
-                            .unwrap();
+                        let expected = render_target(
+                            &photo,
+                            rotation,
+                            crop,
+                            &engine,
+                            ExportTarget::rgb16(space),
+                        );
                         assert_eq!(&pixels, expected.as_raw());
                         let decoded = DynamicImage::from_decoder(image_tiff).unwrap().into_rgb16();
                         assert_eq!(decoded, expected);
                     }
                     (ExportFormat::Tiff32F, DecodingResult::F32(pixels)) => {
-                        let expected = photo
-                            .render_export(
-                                rotation,
-                                crop,
-                                &engine,
-                                &output,
-                                &progress,
-                                &std::env::temp_dir(),
-                                |value| value as f32,
-                            )
-                            .unwrap();
+                        let expected = render_target(
+                            &photo,
+                            rotation,
+                            crop,
+                            &engine,
+                            ExportTarget::linear_rgb32f(space),
+                        );
                         assert_eq!(&pixels, expected.as_raw());
                         let decoded = DynamicImage::from_decoder(image_tiff)
                             .unwrap()

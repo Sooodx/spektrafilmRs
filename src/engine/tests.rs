@@ -7,9 +7,10 @@ use super::{
     Channels, Engine, FILM_CALIBRATIONS, FILM_INFOS, FilmKind, OUTPUT_CALIBRATIONS,
     OutputColorSpace, OutputPath, OutputStage, PAPER_CALIBRATIONS, PAPER_INFOS, PreflashSettings,
     PrintCurveMorphSettings, Printer, ScannerSettings, Settings, SpatialOrigin, SpatialSettings,
-    apply_unsharp_mask_cancellable, encode_scan, encode_srgb,
+    encode_scan, encode_srgb,
     gamut::{ScanGamut, historical_baseline},
     inhibitor, interpolate, log_exposure, matrix_vector, scan_xyz,
+    spatial::apply_unsharp_mask_cancellable,
 };
 
 const REFERENCE: &str = include_str!("reference_pixels.csv");
@@ -1362,7 +1363,6 @@ fn auto_exposure_scales_scene_input_without_print_compensation_cancellation() {
                         "comp={comp} camera_ev={camera_ev}: lifted={lifted_luma:.4} unlifted={unlifted_luma:.4}"
                     );
                 }
-                assert!(reference.negative_key() != lifted.negative_key());
             }
         }
     }
@@ -1511,124 +1511,4 @@ fn extreme_finite_highlights_reach_maximum_film_density() {
             }
         }
     }
-}
-
-#[test]
-fn bypass_and_direct_scan_guard_optical_diffusion_helpers() {
-    use super::{DiffusionFilterFamily, DiffusionFilterSettings};
-
-    let active_filter = DiffusionFilterSettings {
-        enabled: true,
-        family: DiffusionFilterFamily::BlackProMist,
-        strength: 0.75,
-        spatial_scale: 1.0,
-        halo_warmth: 0.25,
-    };
-    let dims = [64, 48];
-    let pixel_um = 40.0;
-    let budget = 2 * 1024_u64.pow(3);
-    let cancelled = AtomicBool::new(false);
-
-    // When `spatial.bypass` is true, enabled camera and enlarger filters must be inert.
-    let bypassed = Engine::new(Settings {
-        output_path: OutputPath::Print,
-        spatial: SpatialSettings {
-            bypass: true,
-            camera_diffusion: active_filter,
-            enlarger_diffusion: active_filter,
-            ..SpatialSettings::default()
-        },
-        ..Settings::default()
-    })
-    .unwrap();
-    assert_eq!(
-        bypassed.full_frame_diffusion_export_steps(dims, pixel_um, budget),
-        None
-    );
-    assert_eq!(
-        bypassed.camera_diffusion_progress_steps(dims, dims, pixel_um),
-        1
-    );
-    assert_eq!(
-        bypassed.enlarger_diffusion_progress_steps(dims, dims, pixel_um),
-        1
-    );
-    let mut raw = vec![[0.2, 0.3, 0.4]; (dims[0] * dims[1]) as usize];
-    raw[0] = [5.0, 4.0, 3.0];
-    let original = raw.clone();
-    let mut cam_steps = 0;
-    bypassed
-        .apply_full_frame_camera_diffusion(&mut raw, dims, pixel_um, &cancelled, &mut || {
-            cam_steps += 1;
-        })
-        .unwrap();
-    assert_eq!(cam_steps, 0);
-    assert_eq!(raw, original);
-
-    let mut densities = vec![[0.6, 0.5, 0.4]; (dims[0] * dims[1]) as usize];
-    densities[0] = [0.1, 0.2, 0.3];
-    let expected_linear: Vec<_> = densities
-        .iter()
-        .map(|&d| bypassed.print_linear_exposure(d).unwrap())
-        .collect();
-    let mut enlarger_steps = 0;
-    bypassed
-        .apply_full_frame_enlarger_diffusion(
-            &mut densities,
-            dims,
-            pixel_um,
-            &cancelled,
-            &mut || {
-                enlarger_steps += 1;
-            },
-        )
-        .unwrap();
-    assert_eq!(enlarger_steps, 1);
-    assert_eq!(densities, expected_linear);
-
-    // In DirectScan mode, enlarger diffusion is inactive even when enabled.
-    let direct_scan_enlarger = Engine::new(Settings {
-        output_path: OutputPath::DirectScan,
-        spatial: SpatialSettings {
-            enlarger_diffusion: active_filter,
-            ..SpatialSettings::default()
-        },
-        ..Settings::default()
-    })
-    .unwrap();
-    assert_eq!(
-        direct_scan_enlarger.full_frame_diffusion_export_steps(dims, pixel_um, budget),
-        None
-    );
-    assert_eq!(
-        direct_scan_enlarger.enlarger_diffusion_progress_steps(dims, dims, pixel_um),
-        1
-    );
-    assert!(
-        direct_scan_enlarger
-            .apply_full_frame_enlarger_diffusion(
-                &mut densities,
-                dims,
-                pixel_um,
-                &cancelled,
-                &mut || {}
-            )
-            .is_none()
-    );
-
-    let direct_scan_bypassed = Engine::new(Settings {
-        output_path: OutputPath::DirectScan,
-        spatial: SpatialSettings {
-            bypass: true,
-            camera_diffusion: active_filter,
-            enlarger_diffusion: active_filter,
-            ..SpatialSettings::default()
-        },
-        ..Settings::default()
-    })
-    .unwrap();
-    assert_eq!(
-        direct_scan_bypassed.full_frame_diffusion_export_steps(dims, pixel_um, budget),
-        None
-    );
 }

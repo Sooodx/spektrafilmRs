@@ -15,7 +15,7 @@ use std::{
 use super::{Channels, DiffusionFilterFamily, DiffusionFilterSettings, check_cancelled};
 
 pub(super) const STRIP_ROWS: usize = 128;
-pub(crate) const DIRECT_FFT_BUDGET_BYTES: u64 = 160 * 1024 * 1024;
+const DIRECT_FFT_BUDGET_BYTES: u64 = 160 * 1024 * 1024;
 
 const LOG2_STRENGTH_BREAKS: [f64; 5] = [-3.0, -2.0, -1.0, 0.0, 1.0];
 const STRENGTH_FRACTIONS: [f64; 5] = [0.10, 0.20, 0.35, 0.55, 0.75];
@@ -1436,10 +1436,10 @@ fn direct_fft_working_bytes(
     col_major + psf_bytes + thread_scratch + FftPlan2d::scratch_bytes(nx, ny) + source_indices
 }
 
-pub(crate) const SAMPLE_BLOCK_SIDE: u32 = ols::DEFAULT_OLS_BLOCK as u32;
-pub(crate) const MAX_CACHED_SAMPLE_BLOCKS: usize = 9;
-pub(crate) const OLS_TILE_SIDE: u32 = (ols::MAX_ACC_W * ols::DEFAULT_OLS_BLOCK) as u32;
-pub(crate) const OLS_TILE_HEIGHT: u32 = (ols::MAX_ACC_H * ols::DEFAULT_OLS_BLOCK) as u32;
+pub(super) const SAMPLE_BLOCK_SIDE: u32 = ols::DEFAULT_OLS_BLOCK as u32;
+pub(super) const MAX_CACHED_SAMPLE_BLOCKS: usize = 9;
+pub(super) const OLS_TILE_SIDE: u32 = (ols::MAX_ACC_W * ols::DEFAULT_OLS_BLOCK) as u32;
+pub(super) const OLS_TILE_HEIGHT: u32 = (ols::MAX_ACC_H * ols::DEFAULT_OLS_BLOCK) as u32;
 
 pub(super) fn fits_direct_fft(
     dims: [u32; 2],
@@ -1554,30 +1554,58 @@ pub(super) fn sample_cache_bytes(full_dims: [u32; 2], blocks: u64) -> u64 {
         * size_of::<Channels>() as u64
 }
 
-/// Number of `on_step` progress ticks emitted by `convolve_windowed_with_progress_cancellable`.
-pub(super) fn windowed_progress_steps(
-    [width, height]: [u32; 2],
+#[derive(Clone, Copy)]
+pub(super) struct WindowConvolution {
+    out_rect: [u32; 4],
     settings: DiffusionFilterSettings,
     pixel_um: f64,
     full_dims: [u32; 2],
-) -> u64 {
-    let radius = radius_px(settings, pixel_um, full_dims) as usize;
-    if radius == 0 || width == 0 || height == 0 {
-        return 1;
+    use_ols: bool,
+}
+
+impl WindowConvolution {
+    pub(super) fn new(
+        out_rect: [u32; 4],
+        settings: DiffusionFilterSettings,
+        pixel_um: f64,
+        full_dims: [u32; 2],
+    ) -> Self {
+        let dims = [out_rect[2], out_rect[3]];
+        let use_ols = !fits_direct_fft(dims, settings, pixel_um, full_dims);
+        Self {
+            out_rect,
+            settings,
+            pixel_um,
+            full_dims,
+            use_ols,
+        }
     }
-    let buf_w = width as usize + 2 * radius;
-    let buf_h = height as usize + 2 * radius;
-    let shared_channels = effective_warmth(settings) == 0.0;
-    if direct_fft_working_bytes(buf_w, buf_h, radius, shared_channels) <= DIRECT_FFT_BUDGET_BYTES {
-        1 + direct_fft_progress_steps(buf_h, height as usize)
-    } else {
-        1 + ols::progress_steps(
-            width,
-            height,
-            radius,
-            ols::DEFAULT_OLS_BLOCK,
-            shared_channels,
-        )
+
+    #[cfg(test)]
+    pub(super) fn use_ols_for_test(&mut self) {
+        self.use_ols = true;
+    }
+
+    pub(super) fn steps(self) -> u64 {
+        let [_, _, width, height] = self.out_rect;
+        if width == 0 || height == 0 {
+            return 0;
+        }
+        let radius = radius_px(self.settings, self.pixel_um, self.full_dims) as usize;
+        if radius == 0 {
+            return 1;
+        }
+        if self.use_ols {
+            1 + ols::progress_steps(
+                width,
+                height,
+                radius,
+                ols::DEFAULT_OLS_BLOCK,
+                effective_warmth(self.settings) == 0.0,
+            )
+        } else {
+            1 + direct_fft_progress_steps(height as usize + 2 * radius, height as usize)
+        }
     }
 }
 
@@ -1585,7 +1613,7 @@ pub(super) fn windowed_progress_steps(
 /// convolution of Python `3bb2c2d`'s radial exponential PSF, automatically switching to
 /// exact 2D partitioned Overlap-Save when direct FFT would exceed `DIRECT_FFT_BUDGET_BYTES`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn apply_cancellable(
+pub(super) fn apply_cancellable(
     pixels: &mut [Channels],
     width: usize,
     height: usize,
@@ -1762,11 +1790,7 @@ fn convolve_windowed_cancellable<S: Sync>(
     prepare_window: impl FnMut([u32; 4], &AtomicBool) -> Option<S>,
     sample: impl Fn(&S, u32, u32) -> Channels + Sync,
 ) -> Option<Vec<Channels>> {
-    convolve_windowed_with_progress_cancellable(
-        out_rect,
-        settings,
-        pixel_um,
-        full_dims,
+    WindowConvolution::new(out_rect, settings, pixel_um, full_dims).run(
         cancelled,
         prepare_window,
         sample,
@@ -1774,27 +1798,89 @@ fn convolve_windowed_cancellable<S: Sync>(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn convolve_windowed_with_progress_cancellable<S: Sync>(
-    out_rect: [u32; 4],
-    settings: DiffusionFilterSettings,
-    pixel_um: f64,
-    full_dims: [u32; 2],
-    cancelled: &AtomicBool,
-    mut prepare_window: impl FnMut([u32; 4], &AtomicBool) -> Option<S>,
-    sample: impl Fn(&S, u32, u32) -> Channels + Sync,
-    on_step: &mut dyn FnMut(),
-) -> Option<Vec<Channels>> {
-    check_cancelled(cancelled).ok()?;
-    let [ox, oy, ow, oh] = out_rect;
-    let len = (ow as usize).checked_mul(oh as usize)?;
-    if len == 0 {
-        return Some(Vec::new());
-    }
-    let Some(kernel) = DiffusionKernel::new(settings, pixel_um, full_dims) else {
-        let state = prepare_window(out_rect, cancelled)?;
+impl WindowConvolution {
+    pub(super) fn run<S: Sync>(
+        self,
+        cancelled: &AtomicBool,
+        mut prepare_window: impl FnMut([u32; 4], &AtomicBool) -> Option<S>,
+        sample: impl Fn(&S, u32, u32) -> Channels + Sync,
+        on_step: &mut dyn FnMut(),
+    ) -> Option<Vec<Channels>> {
+        check_cancelled(cancelled).ok()?;
+        let Self {
+            out_rect,
+            settings,
+            pixel_um,
+            full_dims,
+            use_ols,
+        } = self;
+        let [ox, oy, ow, oh] = out_rect;
+        let len = (ow as usize).checked_mul(oh as usize)?;
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        let Some(kernel) = DiffusionKernel::new(settings, pixel_um, full_dims) else {
+            let state = prepare_window(out_rect, cancelled)?;
+            let mut out = vec![[0.0; 3]; len];
+            out.par_chunks_exact_mut(ow as usize)
+                .enumerate()
+                .try_for_each(|(dy, row)| {
+                    check_cancelled(cancelled)?;
+                    let gy = oy + dy as u32;
+                    for (dx, dst) in row.iter_mut().enumerate() {
+                        *dst = sample(&state, ox + dx as u32, gy);
+                    }
+                    Ok::<_, ()>(())
+                })
+                .ok()?;
+            on_step();
+            return Some(out);
+        };
+
+        let r = kernel.radius;
+        let ow_u = ow as usize;
+        let oh_u = oh as usize;
+        let buf_w = ow_u + 2 * r;
+        let buf_h = oh_u + 2 * r;
+
         let mut out = vec![[0.0; 3]; len];
-        out.par_chunks_exact_mut(ow as usize)
+        if use_ols {
+            let inv_norm = kernel.normalization::<3>(cancelled)?;
+            on_step();
+            ols::convolve_windowed_ols(
+                &mut out,
+                out_rect,
+                &kernel,
+                inv_norm,
+                full_dims,
+                ols::DEFAULT_OLS_BLOCK,
+                cancelled,
+                &mut prepare_window,
+                &sample,
+                on_step,
+            )?;
+            return Some(out);
+        }
+
+        let [fw, fh] = full_dims;
+        let source_x: Vec<u32> = (0..buf_w)
+            .map(|u| reflect_index(ox as isize + u as isize - r as isize, fw as usize) as u32)
+            .collect();
+        let source_y: Vec<u32> = (0..buf_h)
+            .map(|v| reflect_index(oy as isize + v as isize - r as isize, fh as usize) as u32)
+            .collect();
+        let min_x = *source_x.iter().min().unwrap();
+        let max_x = *source_x.iter().max().unwrap();
+        let min_y = *source_y.iter().min().unwrap();
+        let max_y = *source_y.iter().max().unwrap();
+        let state = prepare_window(
+            [min_x, min_y, max_x - min_x + 1, max_y - min_y + 1],
+            cancelled,
+        )?;
+
+        // Initialize `out` with the unblurred interior pixels so `real_rows_inverse_blend`
+        // blends `(1 - p_s) * orig + p_s * blurred` directly in place.
+        out.par_chunks_exact_mut(ow_u)
             .enumerate()
             .try_for_each(|(dy, row)| {
                 check_cancelled(cancelled)?;
@@ -1805,133 +1891,78 @@ pub(crate) fn convolve_windowed_with_progress_cancellable<S: Sync>(
                 Ok::<_, ()>(())
             })
             .ok()?;
+
         on_step();
-        return Some(out);
-    };
-
-    let r = kernel.radius;
-    let ow_u = ow as usize;
-    let oh_u = oh as usize;
-    let buf_w = ow_u + 2 * r;
-    let buf_h = oh_u + 2 * r;
-
-    let mut out = vec![[0.0; 3]; len];
-    if direct_fft_working_bytes(buf_w, buf_h, r, kernel.shared_channels) > DIRECT_FFT_BUDGET_BYTES {
-        let inv_norm = kernel.normalization::<3>(cancelled)?;
+        let plan = FftPlan2d::new(buf_w, buf_h);
+        let key = PsfCacheKey::new(settings, pixel_um, full_dims, &plan);
+        let mut psf = PsfSource::new(&kernel, &plan, key, cancelled)?;
         on_step();
-        ols::convolve_windowed_ols(
-            &mut out,
-            out_rect,
-            &kernel,
-            inv_norm,
-            full_dims,
-            ols::DEFAULT_OLS_BLOCK,
-            cancelled,
-            &mut prepare_window,
-            &sample,
-            on_step,
-        )?;
-        return Some(out);
-    }
+        let half_w = plan.half_w;
+        let strip_cap = STRIP_ROWS.min(buf_h);
+        let mut row_strip = vec![Complex::default(); strip_cap * half_w];
+        let mut col_major = vec![Complex::default(); half_w * plan.ny];
+        let keep = 1.0 - kernel.p_s;
+        let p_s = kernel.p_s;
 
-    let [fw, fh] = full_dims;
-    let source_x: Vec<u32> = (0..buf_w)
-        .map(|u| reflect_index(ox as isize + u as isize - r as isize, fw as usize) as u32)
-        .collect();
-    let source_y: Vec<u32> = (0..buf_h)
-        .map(|v| reflect_index(oy as isize + v as isize - r as isize, fh as usize) as u32)
-        .collect();
-    let min_x = *source_x.iter().min().unwrap();
-    let max_x = *source_x.iter().max().unwrap();
-    let min_y = *source_y.iter().min().unwrap();
-    let max_y = *source_y.iter().max().unwrap();
-    let state = prepare_window(
-        [min_x, min_y, max_x - min_x + 1, max_y - min_y + 1],
-        cancelled,
-    )?;
-
-    // Initialize `out` with the unblurred interior pixels so `real_rows_inverse_blend`
-    // blends `(1 - p_s) * orig + p_s * blurred` directly in place.
-    out.par_chunks_exact_mut(ow_u)
-        .enumerate()
-        .try_for_each(|(dy, row)| {
-            check_cancelled(cancelled)?;
-            let gy = oy + dy as u32;
-            for (dx, dst) in row.iter_mut().enumerate() {
-                *dst = sample(&state, ox + dx as u32, gy);
+        for c in 0..3 {
+            check_cancelled(cancelled).ok()?;
+            for y0 in (0..buf_h).step_by(strip_cap) {
+                let strip_h = (buf_h - y0).min(strip_cap);
+                let strip = &mut row_strip[..strip_h * half_w];
+                plan.real_rows_forward(strip, cancelled, |dy, has_next, row| {
+                    let sy0 = source_y[y0 + dy];
+                    let sy1 = source_y[(y0 + dy + usize::from(has_next)).min(buf_h - 1)];
+                    if has_next {
+                        for (slot, &sx) in row.iter_mut().zip(&source_x) {
+                            *slot = Complex::new(
+                                sample(&state, sx, sy0)[c],
+                                sample(&state, sx, sy1)[c],
+                            );
+                        }
+                    } else {
+                        for (slot, &sx) in row.iter_mut().zip(&source_x) {
+                            *slot = Complex::new(sample(&state, sx, sy0)[c], 0.0);
+                        }
+                    }
+                    row[buf_w..].fill(Complex::default());
+                })?;
+                transpose_strip_to_cols(
+                    strip,
+                    half_w,
+                    &mut col_major,
+                    plan.ny,
+                    y0,
+                    strip_h,
+                    buf_h,
+                    cancelled,
+                )?;
+                on_step();
             }
-            Ok::<_, ()>(())
-        })
-        .ok()?;
 
-    on_step();
-    let plan = FftPlan2d::new(buf_w, buf_h);
-    let key = PsfCacheKey::new(settings, pixel_um, full_dims, &plan);
-    let mut psf = PsfSource::new(&kernel, &plan, key, cancelled)?;
-    on_step();
-    let half_w = plan.half_w;
-    let strip_cap = STRIP_ROWS.min(buf_h);
-    let mut row_strip = vec![Complex::default(); strip_cap * half_w];
-    let mut col_major = vec![Complex::default(); half_w * plan.ny];
-    let keep = 1.0 - kernel.p_s;
-    let p_s = kernel.p_s;
+            psf.convolve(c, &kernel, &plan, &mut col_major, cancelled)?;
+            on_step();
 
-    for c in 0..3 {
+            for y0 in (0..oh_u).step_by(strip_cap) {
+                let strip_h = (oh_u - y0).min(strip_cap);
+                transpose_cols_to_strip(
+                    &col_major,
+                    plan.ny,
+                    &mut row_strip,
+                    half_w,
+                    r + y0,
+                    strip_h,
+                    cancelled,
+                )?;
+                let spec = &row_strip[..strip_h * half_w];
+                let dst_rows = &mut out[y0 * ow_u..(y0 + strip_h) * ow_u];
+                plan.real_rows_inverse_blend(spec, dst_rows, ow_u, r, c, keep, p_s, cancelled)?;
+                on_step();
+            }
+        }
+
         check_cancelled(cancelled).ok()?;
-        for y0 in (0..buf_h).step_by(strip_cap) {
-            let strip_h = (buf_h - y0).min(strip_cap);
-            let strip = &mut row_strip[..strip_h * half_w];
-            plan.real_rows_forward(strip, cancelled, |dy, has_next, row| {
-                let sy0 = source_y[y0 + dy];
-                let sy1 = source_y[(y0 + dy + usize::from(has_next)).min(buf_h - 1)];
-                if has_next {
-                    for (slot, &sx) in row.iter_mut().zip(&source_x) {
-                        *slot =
-                            Complex::new(sample(&state, sx, sy0)[c], sample(&state, sx, sy1)[c]);
-                    }
-                } else {
-                    for (slot, &sx) in row.iter_mut().zip(&source_x) {
-                        *slot = Complex::new(sample(&state, sx, sy0)[c], 0.0);
-                    }
-                }
-                row[buf_w..].fill(Complex::default());
-            })?;
-            transpose_strip_to_cols(
-                strip,
-                half_w,
-                &mut col_major,
-                plan.ny,
-                y0,
-                strip_h,
-                buf_h,
-                cancelled,
-            )?;
-            on_step();
-        }
-
-        psf.convolve(c, &kernel, &plan, &mut col_major, cancelled)?;
-        on_step();
-
-        for y0 in (0..oh_u).step_by(strip_cap) {
-            let strip_h = (oh_u - y0).min(strip_cap);
-            transpose_cols_to_strip(
-                &col_major,
-                plan.ny,
-                &mut row_strip,
-                half_w,
-                r + y0,
-                strip_h,
-                cancelled,
-            )?;
-            let spec = &row_strip[..strip_h * half_w];
-            let dst_rows = &mut out[y0 * ow_u..(y0 + strip_h) * ow_u];
-            plan.real_rows_inverse_blend(spec, dst_rows, ow_u, r, c, keep, p_s, cancelled)?;
-            on_step();
-        }
+        Some(out)
     }
-
-    check_cancelled(cancelled).ok()?;
-    Some(out)
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@
 use rayon::prelude::*;
 use std::{ops::Range, sync::atomic::AtomicBool};
 
-use crate::photo::CropRect;
+use super::CropRect;
 
 use super::{
     Channels, FilmCalibration, SpatialOrigin, SpatialSettings, check_cancelled,
@@ -136,7 +136,7 @@ pub(super) fn diffuse_dir_correction_cancellable(
     Some(core)
 }
 
-pub(crate) struct GlareField {
+pub(super) struct GlareField {
     x: u32,
     y: u32,
     width: usize,
@@ -207,7 +207,7 @@ impl GlareField {
         })
     }
 
-    pub(crate) fn amount(&self, x: u32, y: u32) -> f64 {
+    pub(super) fn amount(&self, x: u32, y: u32) -> f64 {
         self.amounts[(y - self.y) as usize * self.width + (x - self.x) as usize]
     }
 }
@@ -375,7 +375,7 @@ pub(super) fn gaussian_worker_scratch_bytes(width: u32, height: u32) -> u64 {
     yvv_strips.max(fir_worker_scratch_bytes(width, height))
 }
 
-pub(crate) fn apply_unsharp_mask_cancellable(
+pub(super) fn apply_unsharp_mask_cancellable(
     pixels: &mut [Channels],
     width: usize,
     height: usize,
