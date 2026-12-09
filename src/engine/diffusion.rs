@@ -990,15 +990,26 @@ impl ByteQuota {
 
     fn reserve(self: &Arc<Self>, bytes: u64) -> Option<ByteReservation> {
         use std::sync::atomic::Ordering::Relaxed;
-        self.used
-            .fetch_update(Relaxed, Relaxed, |used| {
-                used.checked_add(bytes).filter(|&total| total <= self.limit)
-            })
-            .ok()?;
-        Some(ByteReservation {
-            quota: Arc::clone(self),
-            bytes,
-        })
+        // Explicit CAS loop avoids `AtomicU64::fetch_update` (deprecated in Rust 1.99)
+        // while staying compatible with older toolchains that predate `try_update`.
+        let mut used = self.used.load(Relaxed);
+        loop {
+            let total = used
+                .checked_add(bytes)
+                .filter(|&total| total <= self.limit)?;
+            match self
+                .used
+                .compare_exchange_weak(used, total, Relaxed, Relaxed)
+            {
+                Ok(_) => {
+                    return Some(ByteReservation {
+                        quota: Arc::clone(self),
+                        bytes,
+                    });
+                }
+                Err(actual) => used = actual,
+            }
+        }
     }
 }
 
