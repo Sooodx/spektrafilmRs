@@ -1,6 +1,6 @@
 use super::*;
 use super::{
-    cache::cached,
+    cache::try_cached,
     plan::{NegativePlan, ScanSource, rect_args},
     progress::{Progress, Work},
 };
@@ -214,18 +214,15 @@ impl<G: PixelGrid> DiffusionSource for OnDemandPrintSource<'_, G> {
             width: rw,
             height: rh,
         };
-        let densities = self
-            .input
-            .develop_tile_negative_with_caches(
-                self.plan,
-                self.plan.negative(strip_rect, self.engine),
-                self.engine,
-                cancelled,
-                None,
-                self.diffusion_cache,
-                None,
-            )
-            .ok_or(DiffusionError::Cancelled)?;
+        let densities = self.input.develop_tile_negative_with_caches(
+            self.plan,
+            self.plan.negative(strip_rect, self.engine),
+            self.engine,
+            cancelled,
+            None,
+            self.diffusion_cache,
+            None,
+        )?;
         let mut strip_raw = Arc::unwrap_or_clone(densities);
         self.engine
             .map_print_linear_exposure_in_place(&mut strip_raw, cancelled)
@@ -279,7 +276,7 @@ impl<G: PixelGrid> Input<G> {
         cancelled: &AtomicBool,
         preview_cache: Option<&PreviewCache>,
         progress: Option<&Progress<'_>>,
-    ) -> Option<Arc<Vec<Channels>>> {
+    ) -> Result<Arc<Vec<Channels>>, DiffusionError> {
         self.develop_tile_negative_with_caches(
             plan,
             job,
@@ -301,7 +298,7 @@ impl<G: PixelGrid> Input<G> {
         detail_cache: Option<&PreviewCache>,
         diffusion_cache: Option<&DiffusionCache>,
         progress: Option<&Progress<'_>>,
-    ) -> Option<Arc<Vec<Channels>>> {
+    ) -> Result<Arc<Vec<Channels>>, DiffusionError> {
         let grid = plan.grid;
         let [width, height] = plan.dims();
         let develop = || {
@@ -323,14 +320,10 @@ impl<G: PixelGrid> Input<G> {
                         ),
                         coarse_input: CoarseInput::NativeLinear(&sample_native),
                     });
-                let raw = Work::Camera(progress.map_or(0, |_| window.steps())).run(
-                    progress,
-                    |on_step| {
-                        window
-                            .execute_windowed(&source, far_field, None, cancelled, on_step)
-                            .ok()
-                    },
-                )?;
+                let raw = Work::Camera(progress.map_or(0, |_| window.steps()))
+                    .run(progress, |on_step| {
+                        window.execute_windowed(&source, far_field, None, cancelled, on_step)
+                    })?;
                 post_camera(
                     engine,
                     raw,
@@ -340,24 +333,29 @@ impl<G: PixelGrid> Input<G> {
                     cancelled,
                     progress,
                 )
+                .ok_or_else(|| DiffusionError::missing_result(cancelled))
             } else {
-                let pixels = self.sample_grid(grid, job.padded, cancelled)?;
-                Work::Film.once(
-                    progress,
-                    engine.develop_negative_tile_cancellable(
-                        pixels,
-                        rect_args(job.padded),
-                        rect_args(job.interior),
-                        [width, height],
-                        plan.pixel_um,
-                        grid.origin(),
-                        cancelled,
-                    ),
-                )
+                let pixels = self
+                    .sample_grid(grid, job.padded, cancelled)
+                    .ok_or(DiffusionError::Cancelled)?;
+                Work::Film
+                    .once(
+                        progress,
+                        engine.develop_negative_tile_cancellable(
+                            pixels,
+                            rect_args(job.padded),
+                            rect_args(job.interior),
+                            [width, height],
+                            plan.pixel_um,
+                            grid.origin(),
+                            cancelled,
+                        ),
+                    )
+                    .ok_or_else(|| DiffusionError::missing_result(cancelled))
             }
         };
         match detail_cache.filter(|_| job.interior.pixels() <= MAX_CACHED_DETAIL_PIXELS) {
-            Some(cache) => cached(
+            Some(cache) => try_cached(
                 Some(&cache.detail),
                 DetailNegativeKey {
                     grid,
@@ -373,7 +371,7 @@ impl<G: PixelGrid> Input<G> {
                 cancelled,
                 develop,
             ),
-            None => Some(Arc::new(develop()?)),
+            None => develop().map(Arc::new),
         }
     }
 
@@ -388,7 +386,7 @@ impl<G: PixelGrid> Input<G> {
         cache: Option<&PreviewCache>,
         caches: &mut TileSampleCaches,
         progress: Option<&Progress<'_>>,
-    ) -> Option<SpatialTile> {
+    ) -> Result<SpatialTile, DiffusionError> {
         let grid = plan.grid;
         let [width, height] = plan.dims();
         let stage = match source {
@@ -399,18 +397,22 @@ impl<G: PixelGrid> Input<G> {
                 caches.print_raw.clear();
                 let densities =
                     self.develop_tile_negative(plan, negative, engine, cancelled, cache, progress)?;
-                SpatialTileStage::PrintRaw(Work::MaterializedEnlarger.once(
-                    progress,
-                    engine.expose_and_diffuse_print_owned_cancellable(
-                        densities,
-                        rect_args(negative.interior),
-                        rect_args(interior),
-                        [width, height],
-                        plan.pixel_um,
-                        plan.diffusion_budget,
-                        cancelled,
-                    ),
-                )?)
+                SpatialTileStage::PrintRaw(
+                    Work::MaterializedEnlarger
+                        .once(
+                            progress,
+                            engine.expose_and_diffuse_print_owned_cancellable(
+                                densities,
+                                rect_args(negative.interior),
+                                rect_args(interior),
+                                [width, height],
+                                plan.pixel_um,
+                                plan.diffusion_budget,
+                                cancelled,
+                            ),
+                        )
+                        .ok_or_else(|| DiffusionError::missing_result(cancelled))?,
+                )
             }
             ScanSource::Windowed(window) => {
                 let print_source = OnDemandPrintSource {
@@ -477,23 +479,23 @@ impl<G: PixelGrid> Input<G> {
                     Work::Enlarger(progress.map_or(0, |_| window.steps())).run(
                         progress,
                         |on_step| {
-                            window
-                                .execute_windowed(
-                                    &print_source,
-                                    far_field,
-                                    Some(&mut caches.print_raw),
-                                    cancelled,
-                                    on_step,
-                                )
-                                .ok()
+                            window.execute_windowed(
+                                &print_source,
+                                far_field,
+                                Some(&mut caches.print_raw),
+                                cancelled,
+                                on_step,
+                            )
                         },
                     )?,
                 )
             }
-            ScanSource::Scratch(_) => return None,
+            ScanSource::Scratch(_) => return Err(DiffusionError::InvalidPlan),
         };
-        let glare = Work::Glare.once(progress, grid.print_glare(engine, interior, cancelled))?;
-        Some(SpatialTile {
+        let glare = Work::Glare
+            .once(progress, grid.print_glare(engine, interior, cancelled))
+            .ok_or_else(|| DiffusionError::missing_result(cancelled))?;
+        Ok(SpatialTile {
             rect: interior,
             stage,
             glare,
@@ -510,19 +512,23 @@ pub(super) fn post_camera(
     cancelled: &AtomicBool,
     progress: Option<&Progress<'_>>,
 ) -> Option<Vec<Channels>> {
-    Work::PostCamera.run(progress, |tick| {
-        let mut stages = super::super::PostCameraStage::ALL.into_iter();
-        engine.develop_post_camera_tile(
-            raw,
-            rect_args(padded),
-            rect_args(interior),
-            plan.pixel_um,
-            plan.grid.origin(),
-            cancelled,
-            &mut |stage| {
-                debug_assert_eq!(stages.next(), Some(stage));
-                tick();
-            },
-        )
-    })
+    Work::PostCamera
+        .run(progress, |tick| {
+            let mut stages = super::super::PostCameraStage::ALL.into_iter();
+            engine
+                .develop_post_camera_tile(
+                    raw,
+                    rect_args(padded),
+                    rect_args(interior),
+                    plan.pixel_um,
+                    plan.grid.origin(),
+                    cancelled,
+                    &mut |stage| {
+                        debug_assert_eq!(stages.next(), Some(stage));
+                        tick();
+                    },
+                )
+                .ok_or(())
+        })
+        .ok()
 }

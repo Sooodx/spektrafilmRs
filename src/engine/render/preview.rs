@@ -87,7 +87,7 @@ impl<'e, G: PixelGrid> Preview<'e, G> {
         self.validate_region(request)?;
         let rendered = self
             .render_region(request, cache, cancelled)
-            .ok_or(RenderError::Cancelled)?;
+            .map_err(detail_render_error)?;
         check_cancelled(cancelled)?;
         Ok(rendered)
     }
@@ -105,7 +105,7 @@ impl<'e, G: PixelGrid> Preview<'e, G> {
         }
         let rendered = self
             .render_regions(requests, cache, cancelled)
-            .ok_or(RenderError::Cancelled)?;
+            .map_err(detail_render_error)?;
         check_cancelled(cancelled)?;
         Ok(rendered)
     }
@@ -277,11 +277,11 @@ impl<'e, G: PixelGrid> Preview<'e, G> {
         region: PreviewRegion,
         cache: Option<&PreviewCache>,
         cancelled: &AtomicBool,
-    ) -> Option<RgbaImage> {
+    ) -> Result<RgbaImage, DiffusionError> {
         let grid = self.input.sampling(region.stride);
         let dims = grid.dimensions();
         let Some(interior) = region.interior(dims) else {
-            return Some(RgbaImage::new(region.width, region.height));
+            return Ok(RgbaImage::new(region.width, region.height));
         };
         if let Some(engine) = self
             .engine
@@ -305,6 +305,7 @@ impl<'e, G: PixelGrid> Preview<'e, G> {
                 grid.sample(&self.input, x, y)
             },
         )
+        .ok_or_else(|| DiffusionError::missing_result(cancelled))
     }
 
     fn render_regions(
@@ -312,8 +313,8 @@ impl<'e, G: PixelGrid> Preview<'e, G> {
         regions: &[PreviewRegion],
         cache: Option<&PreviewCache>,
         cancelled: &AtomicBool,
-    ) -> Option<Vec<RgbaImage>> {
-        check_cancelled(cancelled).ok()?;
+    ) -> Result<Vec<RgbaImage>, DiffusionError> {
+        check_cancelled(cancelled)?;
         let spatial = self
             .engine
             .filter(|e| e.has_spatial_effects() || e.unsharp_mask().is_some());
@@ -329,7 +330,7 @@ impl<'e, G: PixelGrid> Preview<'e, G> {
         let plan =
             SpatialTilePlan::new_preview(grid, self.input.info.pixel_um, engine, cache.is_some());
         let dims = grid.dimensions();
-        check_cancelled(cancelled).ok()?;
+        check_cancelled(cancelled)?;
         let mut images = vec![None; regions.len()];
         let mut interiors = Vec::with_capacity(regions.len());
         for (i, &region) in regions.iter().enumerate() {
@@ -356,7 +357,6 @@ impl<'e, G: PixelGrid> Preview<'e, G> {
         let mut remaining = interiors.as_slice();
         while let Some(&(_, first)) = remaining.first() {
             let mut union = first;
-            let mut individual_pixels = u128::from(padded_pixels(first));
             let mut count = 1;
             for &(_, rect) in &remaining[1..] {
                 let candidate = union.union(rect);
@@ -364,12 +364,22 @@ impl<'e, G: PixelGrid> Preview<'e, G> {
                     break;
                 }
                 union = candidate;
-                individual_pixels += u128::from(padded_pixels(rect));
                 count += 1;
             }
             let (group, rest) = remaining.split_at(count);
             remaining = rest;
-            if count > 1 && u128::from(padded_pixels(union)) * 4 <= individual_pixels * 3 {
+            render_detail_group(group, padded_pixels, cancelled, |group, union| {
+                if let [(i, rect)] = group {
+                    images[*i] = Some(self.render_spatial_preview(
+                        plan,
+                        *rect,
+                        regions[*i],
+                        engine,
+                        cache,
+                        cancelled,
+                    )?);
+                    return Ok(());
+                }
                 let union_region = PreviewRegion {
                     x: i64::from(union.x),
                     y: i64::from(union.y),
@@ -387,25 +397,21 @@ impl<'e, G: PixelGrid> Preview<'e, G> {
                 )?;
                 for &(i, _) in group {
                     let region = regions[i];
-                    images[i] = Some(render_rgba(
-                        region.width,
-                        region.height,
-                        cancelled,
-                        |x, y| {
+                    images[i] = Some(
+                        render_rgba(region.width, region.height, cancelled, |x, y| {
                             let (x, y) = region.coordinate(x, y, dims);
                             rendered[(x - union.x, y - union.y)].0
-                        },
-                    )?);
+                        })
+                        .ok_or_else(|| DiffusionError::missing_result(cancelled))?,
+                    );
                 }
-            } else {
-                for &(i, rect) in group {
-                    images[i] = Some(self.render_spatial_preview(
-                        plan, rect, regions[i], engine, cache, cancelled,
-                    )?);
-                }
-            }
+                Ok(())
+            })?;
         }
-        images.into_iter().collect()
+        images
+            .into_iter()
+            .map(|image| image.ok_or(DiffusionError::RenderFailed))
+            .collect()
     }
 
     fn render_spatial_preview(
@@ -416,7 +422,7 @@ impl<'e, G: PixelGrid> Preview<'e, G> {
         engine: &Engine,
         cache: Option<&PreviewCache>,
         cancelled: &AtomicBool,
-    ) -> Option<RgbaImage> {
+    ) -> Result<RgbaImage, DiffusionError> {
         let dims = plan.grid.dimensions();
         let scan_rect = interior.padded(plan.scan_pad, dims);
         let tile = self.input.develop_spatial_tile(
@@ -430,17 +436,65 @@ impl<'e, G: PixelGrid> Preview<'e, G> {
             None,
         )?;
         if let Some(mask) = plan.unsharp {
-            let pixels = tile.sharpen(interior, mask, engine, None, cancelled)?;
+            let pixels = tile
+                .sharpen(interior, mask, engine, None, cancelled)
+                .ok_or_else(|| DiffusionError::missing_result(cancelled))?;
             return render_display(region.width, region.height, cancelled, |x, y| {
                 let (x, y) = region.coordinate(x, y, dims);
                 encode_scan(pixels[interior.pixel_index(x, y)])
-            });
+            })
+            .ok_or_else(|| DiffusionError::missing_result(cancelled));
         }
         render_display(region.width, region.height, cancelled, |x, y| {
             let (x, y) = region.coordinate(x, y, dims);
             tile.render(engine, x, y)
         })
+        .ok_or_else(|| DiffusionError::missing_result(cancelled))
     }
+}
+
+fn detail_render_error(error: DiffusionError) -> RenderError {
+    match error {
+        DiffusionError::Cancelled => RenderError::Cancelled,
+        _ => RenderError::PreviewFailed,
+    }
+}
+
+fn render_detail_group(
+    group: &[(usize, CropRect)],
+    padded_pixels: impl Fn(CropRect) -> u64,
+    cancelled: &AtomicBool,
+    mut render: impl FnMut(&[(usize, CropRect)], CropRect) -> Result<(), DiffusionError>,
+) -> Result<(), DiffusionError> {
+    let mut groups = vec![group];
+    while let Some(group) = groups.pop() {
+        check_cancelled(cancelled)?;
+        let Some((&(_, first), rest)) = group.split_first() else {
+            continue;
+        };
+        if rest.is_empty() {
+            render(group, first)?;
+            continue;
+        }
+        let union = rest
+            .iter()
+            .fold(first, |union, &(_, rect)| union.union(rect));
+        let individual_pixels: u128 = group
+            .iter()
+            .map(|&(_, rect)| u128::from(padded_pixels(rect)))
+            .sum();
+        if u128::from(padded_pixels(union)) * 4 <= individual_pixels * 3 {
+            match render(group, union) {
+                Ok(()) => continue,
+                // Shared quota refusals and other failures are not window-size failures.
+                Err(DiffusionError::WindowTooLarge) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let (left, right) = group.split_at(group.len() / 2);
+        groups.extend([right, left]);
+    }
+    Ok(())
 }
 
 fn render_preview_densities<P: Pixel<Subpixel: Send>>(
@@ -530,4 +584,50 @@ fn render_rgba(
     pixel_at: impl Fn(u32, u32) -> [u8; 4] + Sync,
 ) -> Option<RgbaImage> {
     render_pixels(width, height, cancelled, |x, y| Rgba(pixel_at(x, y)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_window_size_rejection_splits_a_merged_detail_group() {
+        let rect = CropRect::full(258, 258);
+        let group = [(0, rect), (1, rect)];
+        let cancelled = AtomicBool::new(false);
+        for error in [
+            DiffusionError::Cancelled,
+            DiffusionError::OutOfBudget,
+            DiffusionError::InvalidPlan,
+        ] {
+            let mut attempts = Vec::new();
+            let mut failure = Some(error);
+            let result = render_detail_group(&group, CropRect::pixels, &cancelled, |group, _| {
+                attempts.push(group.len());
+                failure.take().map_or(Ok(()), Err)
+            });
+            assert!(result.is_err());
+            assert_eq!(attempts, [2]);
+        }
+
+        let mut attempts = Vec::new();
+        render_detail_group(&group, CropRect::pixels, &cancelled, |group, _| {
+            attempts.push((group[0].0, group.len()));
+            if group.len() > 1 {
+                Err(DiffusionError::WindowTooLarge)
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, [(0, 2), (0, 1), (1, 1)]);
+
+        let mut attempts = 0;
+        let result = render_detail_group(&group, CropRect::pixels, &cancelled, |_, _| {
+            attempts += 1;
+            Err(DiffusionError::WindowTooLarge)
+        });
+        assert!(matches!(result, Err(DiffusionError::WindowTooLarge)));
+        assert_eq!(attempts, 2, "a rejected singleton is terminal");
+    }
 }

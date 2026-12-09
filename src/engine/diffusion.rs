@@ -11,7 +11,10 @@ use std::{
     array,
     f64::consts::PI,
     io,
-    sync::{Arc, Condvar, Mutex, atomic::AtomicBool},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -108,9 +111,29 @@ pub(super) struct DiffusionSpec {
 pub(super) enum DiffusionError {
     Cancelled,
     F32Range,
+    /// This window's scratch requirement exceeds its per-plan budget.
+    WindowTooLarge,
+    /// A shared quota reservation failed; a smaller output window may not help.
     OutOfBudget,
     InvalidPlan,
+    RenderFailed,
     SourceIo(io::Error),
+}
+
+impl From<()> for DiffusionError {
+    fn from((): ()) -> Self {
+        Self::Cancelled
+    }
+}
+
+impl DiffusionError {
+    pub(super) fn missing_result(cancelled: &AtomicBool) -> Self {
+        if cancelled.load(Ordering::Relaxed) {
+            Self::Cancelled
+        } else {
+            Self::RenderFailed
+        }
+    }
 }
 
 /// Internal seam for on-demand linear RGB input samples.
@@ -1756,7 +1779,7 @@ impl DiffusionPlan {
             let near_peak =
                 split.near_peak_bytes([self.out_rect[2], self.out_rect[3]], self.full_dims, fill);
             if split.peak_bytes(cold_peak, near_peak) > self.budget.scratch_bytes {
-                return Err(DiffusionError::OutOfBudget);
+                return Err(DiffusionError::WindowTooLarge);
             }
             return multiscale::execute_multiscale_windowed(
                 self.out_rect,
@@ -1790,7 +1813,7 @@ impl DiffusionPlan {
             let working = self.windowed_scratch_bytes(fill, expensive);
             let out = u64::from(w) * u64::from(h) * size_of::<Channels>() as u64;
             if working.saturating_add(out) > self.budget.scratch_bytes {
-                return Err(DiffusionError::OutOfBudget);
+                return Err(DiffusionError::WindowTooLarge);
             }
         }
         let mut local_cache;

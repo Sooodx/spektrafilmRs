@@ -120,7 +120,7 @@ enum OpenSelection {
     Relocate(Box<EditParameters>),
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
 enum ViewMode {
     Original,
     Processed,

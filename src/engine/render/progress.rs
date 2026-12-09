@@ -124,11 +124,11 @@ impl Work {
         Some(value)
     }
 
-    pub(super) fn run<T>(
+    pub(super) fn run<T, E>(
         self,
         progress: Option<&Progress<'_>>,
-        run: impl FnOnce(&mut dyn FnMut()) -> Option<T>,
-    ) -> Option<T> {
+        run: impl FnOnce(&mut dyn FnMut()) -> Result<T, E>,
+    ) -> Result<T, E> {
         if let Some(progress) = progress {
             let mut emitted = 0;
             let value = run(&mut || {
@@ -136,7 +136,7 @@ impl Work {
                 self.tick(progress, 0);
             })?;
             debug_assert_eq!(emitted, self.steps());
-            Some(value)
+            Ok(value)
         } else {
             run(&mut || {})
         }

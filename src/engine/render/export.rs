@@ -165,9 +165,10 @@ impl<Q: PixelMap> FrameOutput<'_, Q> {
                 DiffusionBudget::full_frame(PrecisionPolicy::ExactF64),
             );
             work.run(Some(progress), |tick| {
-                cam_plan.execute_in_place(&mut raw, cancelled, tick)
-            })
-            .ok_or(RenderError::Cancelled)?;
+                cam_plan
+                    .execute_in_place(&mut raw, cancelled, tick)
+                    .ok_or(RenderError::Cancelled)
+            })?;
         }
         if full.post_camera {
             raw = post_camera(engine, raw, rect, rect, plan, cancelled, Some(progress))
@@ -189,9 +190,10 @@ impl<Q: PixelMap> FrameOutput<'_, Q> {
                 DiffusionBudget::full_frame(PrecisionPolicy::ExactF64),
             );
             work.run(Some(progress), |tick| {
-                enl_plan.execute_in_place(&mut raw, cancelled, tick)
-            })
-            .ok_or(RenderError::Cancelled)?;
+                enl_plan
+                    .execute_in_place(&mut raw, cancelled, tick)
+                    .ok_or(RenderError::Cancelled)
+            })?;
             SpatialTileStage::PrintRaw(raw)
         } else {
             SpatialTileStage::Negative(Arc::new(raw))
@@ -274,7 +276,7 @@ impl<Q: PixelMap> FrameOutput<'_, Q> {
                         caches,
                         Some(progress),
                     )
-                    .ok_or(RenderError::Cancelled)?
+                    .map_err(|_| RenderError::Cancelled)?
             };
             self.encode(job.finish, tile, rows, tiles_per_band == 1)?;
             let rect = job.finish.interior;

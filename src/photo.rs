@@ -1261,6 +1261,7 @@ fn photo_render_error(error: RenderError) -> String {
         RenderError::Cancelled => CANCELLED.to_owned(),
         RenderError::InvalidInput(message) => message.to_owned(),
         RenderError::MissingEngine => "未设置渲染引擎".into(),
+        RenderError::PreviewFailed => "细节预览渲染失败".into(),
         RenderError::OutputTooLarge => "导出图像尺寸过大".into(),
         RenderError::ScratchIo { directory, source } => format!(
             "无法在「{}」读写扩散临时文件，请检查目录权限和磁盘空间：{source}",

@@ -51,6 +51,7 @@ pub(crate) enum RenderError {
     Cancelled,
     InvalidInput(&'static str),
     MissingEngine,
+    PreviewFailed,
     OutputTooLarge,
     ScratchIo {
         directory: PathBuf,

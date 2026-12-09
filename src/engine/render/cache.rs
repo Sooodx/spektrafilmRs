@@ -123,13 +123,22 @@ pub(super) fn cached<K: Copy + Eq, V>(
     cancelled: &AtomicBool,
     compute: impl FnOnce() -> Option<V>,
 ) -> Option<Arc<V>> {
-    check_cancelled(cancelled).ok()?;
+    try_cached(slot, key, cancelled, || compute().ok_or(())).ok()
+}
+
+pub(super) fn try_cached<K: Copy + Eq, V, E: From<()>>(
+    slot: Option<&Mutex<CacheSlot<K, V>>>,
+    key: K,
+    cancelled: &AtomicBool,
+    compute: impl FnOnce() -> Result<V, E>,
+) -> Result<Arc<V>, E> {
+    check_cancelled(cancelled)?;
     if let Some(slot) = slot {
         let mut state = slot.lock().unwrap();
-        check_cancelled(cancelled).ok()?;
+        check_cancelled(cancelled)?;
         state.requested = Some(key);
         if let Some((_, value)) = state.ready.as_ref().filter(|(ready, _)| *ready == key) {
-            return Some(value.clone());
+            return Ok(value.clone());
         }
     }
     let value = Arc::new(compute()?);
@@ -139,5 +148,5 @@ pub(super) fn cached<K: Copy + Eq, V>(
             state.ready = Some((key, value.clone()));
         }
     }
-    Some(value)
+    Ok(value)
 }

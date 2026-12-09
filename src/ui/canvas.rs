@@ -13,8 +13,9 @@ use gpui::{
     MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, ScrollDelta,
     ScrollWheelEvent, Window, canvas, fill, outline, point, px, rgb, rgba, size,
 };
+use image::RgbaImage;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -22,6 +23,8 @@ use std::{
 };
 
 const TILE_SIDE: u32 = 256;
+// Publish a portion of the viewport at a time, even when diffusion benefits from batching.
+const MAX_DETAIL_BATCH_TILES: usize = 12;
 const MAX_ZOOM: f64 = 8.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -318,6 +321,7 @@ pub(super) struct CanvasState {
     original: HashMap<Tile, Arc<RenderImage>>,
     processed: HashMap<Tile, Arc<RenderImage>>,
     running: Option<DetailJob>,
+    detail_failed: HashSet<ViewMode>,
     engine: Option<(Settings, u64, u64, Arc<Engine>)>,
 }
 
@@ -366,10 +370,12 @@ impl CanvasState {
         {
             job.cancelled.store(true, Ordering::Relaxed);
         }
+        self.detail_failed.remove(&ViewMode::Processed);
         for (_, image) in self.processed.drain() {
             let _ = window.drop_image(image);
         }
         if all {
+            self.detail_failed.remove(&ViewMode::Original);
             for (_, image) in self.original.drain() {
                 let _ = window.drop_image(image);
             }
@@ -377,7 +383,11 @@ impl CanvasState {
     }
 
     fn reconcile(&mut self, geometry: Option<Geometry>, window: &mut Window) {
-        self.visible = geometry.map_or_else(Vec::new, Geometry::tiles);
+        let visible = geometry.map_or_else(Vec::new, Geometry::tiles);
+        if self.visible != visible {
+            self.detail_failed.clear();
+            self.visible = visible;
+        }
         if let Some(job) = &self.running
             && !job.has_visible_tile(&self.visible)
         {
@@ -402,8 +412,54 @@ impl CanvasState {
         }
     }
 
-    pub(super) fn detail_progress(&self, mode: ViewMode) -> Option<(usize, usize)> {
-        tile_progress(&self.visible, self.images(mode))
+    fn missing_tiles(&self, mode: ViewMode) -> impl Iterator<Item = Tile> + '_ {
+        let failed = self.detail_failed.contains(&mode);
+        self.visible
+            .iter()
+            .copied()
+            .filter(move |tile| !failed && !self.images(mode).contains_key(tile))
+    }
+
+    fn finish_detail(
+        &mut self,
+        result: Option<Vec<RgbaImage>>,
+        input_revision: Option<u64>,
+        preview_revision: u64,
+        display_profile_revision: u64,
+    ) -> bool {
+        let active = self.running.take().expect("active detail job");
+        if !input_revision.is_some_and(|revision| {
+            active.is_current(
+                &self.visible,
+                revision,
+                preview_revision,
+                display_profile_revision,
+            )
+        }) {
+            return false;
+        }
+        if let Some(result) = result {
+            let images = match active.mode {
+                ViewMode::Original => &mut self.original,
+                ViewMode::Processed => &mut self.processed,
+            };
+            for (tile, image) in active.tiles.into_iter().zip(result) {
+                if self.visible.contains(&tile) {
+                    images.insert(tile, render_prepared_image(image));
+                }
+            }
+        } else if active.tiles.iter().all(|tile| self.visible.contains(tile)) {
+            // Retrying the same failed job cannot advance detail progress.
+            self.detail_failed.insert(active.mode);
+        }
+        true
+    }
+
+    fn detail_label(&self, mode: ViewMode) -> Option<String> {
+        if self.detail_failed.contains(&mode) {
+            return Some("细节预览不可用 · 显示已有预览".into());
+        }
+        tile_progress(&self.visible, self.images(mode)).map(detail_progress_label)
     }
 
     pub(super) fn stop_drag(&mut self) -> bool {
@@ -428,7 +484,7 @@ fn tile_progress<T>(visible: &[Tile], cached: &HashMap<Tile, T>) -> Option<(usiz
     (ready < total).then_some((ready, total))
 }
 
-pub(super) fn detail_progress_label((done, total): (usize, usize)) -> String {
+fn detail_progress_label((done, total): (usize, usize)) -> String {
     format!("正在渲染 1∶1 细节 · {done}/{total}")
 }
 
@@ -462,8 +518,8 @@ impl Darkroom {
         format!("{mode}{:.1}%", scale * 100.0)
     }
 
-    pub(super) fn canvas_detail_progress(&self, mode: ViewMode) -> Option<(usize, usize)> {
-        self.canvas.detail_progress(mode)
+    pub(super) fn canvas_detail_label(&self, mode: ViewMode) -> Option<String> {
+        self.canvas.detail_label(mode)
     }
 
     pub(super) fn fit_canvas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -677,10 +733,8 @@ impl Darkroom {
                 return None;
             }
             self.canvas
-                .visible
-                .iter()
-                .copied()
-                .find(|tile| !self.canvas.images(mode).contains_key(tile))
+                .missing_tiles(mode)
+                .next()
                 .map(|tile| (mode, tile))
         }) else {
             return;
@@ -723,10 +777,8 @@ impl Darkroom {
             photo.prefers_preview_batch(rotation, rect, next_tile.stride, engine, TILE_SIDE)
         }) {
             self.canvas
-                .visible
-                .iter()
-                .copied()
-                .filter(|tile| !self.canvas.processed.contains_key(tile))
+                .missing_tiles(mode)
+                .take(MAX_DETAIL_BATCH_TILES)
                 .collect()
         } else {
             vec![next_tile]
@@ -774,26 +826,12 @@ impl Darkroom {
             let result = job.await;
             let _ = cx.update(|window, cx| {
                 view.update(cx, |this, cx| {
-                    let active = this.canvas.running.take().expect("active detail job");
-                    if this.photo.as_ref().is_some_and(|loaded| {
-                        active.is_current(
-                            &this.canvas.visible,
-                            loaded.revision,
-                            this.preview_revision,
-                            this.display_profile_revision,
-                        )
-                    }) {
-                        if let Some(result) = result {
-                            let images = match active.mode {
-                                ViewMode::Original => &mut this.canvas.original,
-                                ViewMode::Processed => &mut this.canvas.processed,
-                            };
-                            for (tile, image) in active.tiles.into_iter().zip(result) {
-                                if this.canvas.visible.contains(&tile) {
-                                    images.insert(tile, render_prepared_image(image));
-                                }
-                            }
-                        }
+                    if this.canvas.finish_detail(
+                        result,
+                        this.photo.as_ref().map(|loaded| loaded.revision),
+                        this.preview_revision,
+                        this.display_profile_revision,
+                    ) {
                         cx.notify();
                     }
                     this.start_detail(window, cx);
@@ -1083,6 +1121,41 @@ mod tests {
         assert!(!job.is_current(&[tile], 3, 5, 3));
         job.cancelled.store(true, Ordering::Relaxed);
         assert!(!job.is_current(&[tile], 3, 4, 2));
+    }
+
+    #[test]
+    fn failed_detail_mode_does_not_reschedule_or_show_pending_progress() {
+        let tile = Tile {
+            x: 0,
+            y: 0,
+            stride: 1,
+        };
+        let detail_job = |cancelled| DetailJob {
+            tiles: vec![tile],
+            mode: ViewMode::Processed,
+            input_revision: 3,
+            preview_revision: 4,
+            display_profile_revision: 2,
+            cancelled: Arc::new(AtomicBool::new(cancelled)),
+        };
+        let mut canvas = CanvasState {
+            visible: vec![tile],
+            ..CanvasState::default()
+        };
+        canvas.running = Some(detail_job(true));
+        assert!(!canvas.finish_detail(None, Some(3), 4, 2));
+        canvas.running = Some(detail_job(false));
+        assert!(!canvas.finish_detail(None, Some(3), 5, 2));
+        assert!(canvas.missing_tiles(ViewMode::Processed).next().is_some());
+        canvas.running = Some(detail_job(false));
+        assert!(canvas.finish_detail(None, Some(3), 4, 2));
+        assert!(canvas.running.is_none());
+        assert!(canvas.missing_tiles(ViewMode::Processed).next().is_none());
+        assert!(canvas.missing_tiles(ViewMode::Original).next().is_some());
+        assert_eq!(
+            canvas.detail_label(ViewMode::Processed).as_deref(),
+            Some("细节预览不可用 · 显示已有预览"),
+        );
     }
 
     #[test]

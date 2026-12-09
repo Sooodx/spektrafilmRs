@@ -2260,6 +2260,67 @@ fn batched_detail_matches_individual_tiles_with_all_spatial_stages_and_gutters()
 }
 
 #[test]
+fn camera_diffusion_renders_sixty_visible_native_tiles() {
+    use crate::engine::{DiffusionFilterFamily, DiffusionFilterSettings};
+
+    let photo = Photo::from_raster(
+        Rgb32FImage::from_pixel(6000, 4000, Rgb([0.18; 3])),
+        InputColor::Assumed(InputEncoding::LinearSrgb),
+        32,
+    );
+    let settings = Settings {
+        spatial: SpatialSettings {
+            camera_diffusion: DiffusionFilterSettings {
+                enabled: true,
+                family: DiffusionFilterFamily::BlackProMist,
+                strength: 0.75,
+                spatial_scale: 1.0,
+                halo_warmth: 0.0,
+            },
+            ..SpatialSettings::default()
+        },
+        ..Settings::default()
+    };
+    let engine = Engine::new_with_seed(settings, 42).unwrap();
+    let regions = (3..9)
+        .flat_map(|y| {
+            (5..15).map(move |x| PreviewRegion {
+                x: x * 256 - 1,
+                y: y * 256 - 1,
+                width: 258,
+                height: 258,
+                stride: 1,
+            })
+        })
+        .collect::<Vec<_>>();
+    assert!(photo.prefers_preview_batch(
+        Rotation::None,
+        photo.rotated_full_rect(Rotation::None),
+        1,
+        &engine,
+        256
+    ));
+    // OLS scratch depends on the Rayon thread count; retain the over-budget case on CI.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(12)
+        .build()
+        .unwrap();
+    let images = pool
+        .install(|| {
+            photo.preview_regions_batch(
+                Rotation::None,
+                None,
+                &regions,
+                Some(&engine),
+                &AtomicBool::new(false),
+            )
+        })
+        .expect("1:1 detail must make progress beyond 0/60");
+    assert_eq!(images.len(), 60);
+    assert!(images.iter().all(|image| image.dimensions() == (258, 258)));
+}
+
+#[test]
 #[ignore = "release-mode rendering benchmark"]
 fn optical_diffusion_preview_timings() {
     use crate::engine::{DiffusionFilterFamily, DiffusionFilterSettings};

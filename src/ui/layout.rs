@@ -11,7 +11,6 @@ pub(super) use spatial::{next_effect_seed, spatial_controls_disabled_transition}
 
 use super::{
     Darkroom, EditSaveState, ExportFormat, PresetState, ViewMode,
-    canvas::detail_progress_label,
     crop::{CropAspect, CropEditor},
     file_name,
     load::LoadInput,
@@ -547,9 +546,8 @@ impl Darkroom {
                 self.loads
                     .pending()
                     .is_none()
-                    .then(|| self.canvas_detail_progress(visible_mode))
+                    .then(|| self.canvas_detail_label(visible_mode))
                     .flatten()
-                    .map(detail_progress_label)
             });
             if let Some(label) = preview_label {
                 canvas = canvas.child(

@@ -138,7 +138,7 @@ impl PrintExposureScratch<'_> {
             let mut densities = Arc::unwrap_or_clone(
                 input
                     .develop_tile_negative(plan, negative, engine, cancelled, None, Some(progress))
-                    .ok_or(RenderError::Cancelled)?,
+                    .map_err(|_| RenderError::Cancelled)?,
             );
             engine
                 .map_print_linear_exposure_in_place(&mut densities, cancelled)
@@ -161,23 +161,14 @@ impl PrintExposureScratch<'_> {
             unreachable!("expected a scratch job")
         };
         let cancelled = progress.cancelled;
-        let mut result: Result<Vec<Channels>, DiffusionError> = Err(DiffusionError::Cancelled);
-        let print_raw = Work::Enlarger(window.steps()).run(Some(progress), |on_step| {
-            result = window.execute_windowed(self, None, Some(cache), cancelled, on_step);
-            match &mut result {
-                Ok(pixels) => Some(std::mem::take(pixels)),
-                Err(_) => None,
-            }
-        });
-        let print_raw = match print_raw {
-            Some(pixels) => pixels,
-            None => {
-                return Err(match result {
-                    Err(DiffusionError::SourceIo(e)) => Self::io_error(self.directory, e),
-                    _ => RenderError::Cancelled,
-                });
-            }
-        };
+        let print_raw = Work::Enlarger(window.steps())
+            .run(Some(progress), |on_step| {
+                window.execute_windowed(self, None, Some(cache), cancelled, on_step)
+            })
+            .map_err(|error| match error {
+                DiffusionError::SourceIo(error) => Self::io_error(self.directory, error),
+                _ => RenderError::Cancelled,
+            })?;
         let rect = job.scan_rect;
         let glare = Work::Glare
             .once(
