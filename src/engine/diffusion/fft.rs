@@ -182,6 +182,27 @@ pub(super) fn f32_channel_scales(
     Ok(max_abs.map(f32_safe_scale))
 }
 
+/// Shared by the strip driver and its progress estimator.
+pub(super) fn strip_capacity(buf_h: usize, out_h: usize, strip_rows: usize) -> usize {
+    strip_rows.min(buf_h.max(out_h)).max(1)
+}
+
+pub(super) struct StripGeometry {
+    pub buf_w: usize,
+    pub buf_h: usize,
+    pub out_w: usize,
+    pub out_h: usize,
+    pub pad_left: usize,
+    pub pad_top: usize,
+    pub strip_rows: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum StripWriteback {
+    Blend { keep: f64, scale: [f64; 3] },
+    Store { scale: [f64; 3] },
+}
+
 #[derive(Clone)]
 pub(super) struct FftPlan2d<T: FftScalar> {
     pub nx: usize,
@@ -444,16 +465,80 @@ impl<T: FftScalar> FftPlan2d<T> {
             .ok()
     }
 
+    /// Process one channel at a time, reading `out` during the forward pass before
+    /// any writeback to that channel. The caller fills each full FFT row, including padding.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn real_rows_inverse_blend(
+    pub(super) fn convolve_strips(
+        &self,
+        geom: StripGeometry,
+        out: &mut [Channels],
+        writeback: StripWriteback,
+        cancelled: &AtomicBool,
+        fill_row: impl Fn(usize, usize, &[Channels], &mut [T]) + Sync,
+        mut convolve_channel: impl FnMut(usize, &mut [Complex<T>]) -> Option<()>,
+        on_step: &mut dyn FnMut(),
+    ) -> Option<()> {
+        debug_assert!(geom.buf_w <= self.nx && geom.buf_h <= self.ny);
+        debug_assert!(geom.pad_left + geom.out_w <= geom.buf_w);
+        debug_assert!(geom.pad_top + geom.out_h <= geom.buf_h);
+        debug_assert_eq!(out.len(), geom.out_w * geom.out_h);
+        let strip_cap = strip_capacity(geom.buf_h, geom.out_h, geom.strip_rows);
+        let half_w = self.half_w;
+        let mut row_strip = vec![Complex::default(); strip_cap * half_w];
+        let mut col_major = vec![Complex::default(); half_w * self.ny];
+
+        for c in 0..3 {
+            check_cancelled(cancelled).ok()?;
+            for y0 in (0..geom.buf_h).step_by(strip_cap) {
+                let strip_h = (geom.buf_h - y0).min(strip_cap);
+                let strip = &mut row_strip[..strip_h * half_w];
+                self.real_rows_forward(strip, cancelled, |dy, row| {
+                    fill_row(c, y0 + dy, &*out, row);
+                })?;
+                transpose_strip_to_cols(
+                    strip,
+                    half_w,
+                    &mut col_major,
+                    self.ny,
+                    y0,
+                    strip_h,
+                    geom.buf_h,
+                    cancelled,
+                )?;
+                on_step();
+            }
+
+            convolve_channel(c, &mut col_major)?;
+            on_step();
+
+            for y0 in (0..geom.out_h).step_by(strip_cap) {
+                let strip_h = (geom.out_h - y0).min(strip_cap);
+                let strip = &mut row_strip[..strip_h * half_w];
+                transpose_cols_to_strip(
+                    &col_major,
+                    self.ny,
+                    strip,
+                    half_w,
+                    geom.pad_top + y0,
+                    strip_h,
+                    cancelled,
+                )?;
+                let dst_rows = &mut out[y0 * geom.out_w..(y0 + strip_h) * geom.out_w];
+                self.real_rows_inverse(strip, dst_rows, &geom, c, writeback, cancelled)?;
+                on_step();
+            }
+        }
+
+        check_cancelled(cancelled).ok()
+    }
+
+    fn real_rows_inverse(
         &self,
         spec: &mut [Complex<T>],
         dst_rows: &mut [Channels],
-        width: usize,
-        pad_left: usize,
+        geom: &StripGeometry,
         channel: usize,
-        keep: f64,
-        p_s_scaled: f64,
+        writeback: StripWriteback,
         cancelled: &AtomicBool,
     ) -> Option<()> {
         let nx = self.nx;
@@ -461,7 +546,7 @@ impl<T: FftScalar> FftPlan2d<T> {
         let scratch_len = self.row_inv.get_scratch_len();
         let last = half_w - 1;
         dst_rows
-            .par_chunks_exact_mut(width)
+            .par_chunks_exact_mut(geom.out_w)
             .zip(spec.par_chunks_exact_mut(half_w))
             .try_for_each_init(
                 || {
@@ -478,53 +563,20 @@ impl<T: FftScalar> FftPlan2d<T> {
                     self.row_inv
                         .process_with_scratch(spec_row, real_out, scratch)
                         .expect("valid C2R row dimensions");
-                    let cropped = &real_out[pad_left..pad_left + width];
-                    for (dst, &value) in out_row.iter_mut().zip(cropped) {
-                        dst[channel] = keep * dst[channel] + p_s_scaled * value.into_f64();
-                    }
-                    Ok::<_, ()>(())
-                },
-            )
-            .ok()
-    }
-
-    /// Inverse transform rows and store pure convolved values (without blending original)
-    /// into `dst_rows[..][channel]`, scaled by `out_scale`.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn real_rows_inverse_store(
-        &self,
-        spec: &mut [Complex<T>],
-        dst_rows: &mut [Channels],
-        width: usize,
-        pad_left: usize,
-        channel: usize,
-        out_scale: f64,
-        cancelled: &AtomicBool,
-    ) -> Option<()> {
-        let nx = self.nx;
-        let half_w = self.half_w;
-        let scratch_len = self.row_inv.get_scratch_len();
-        let last = half_w - 1;
-        dst_rows
-            .par_chunks_exact_mut(width)
-            .zip(spec.par_chunks_exact_mut(half_w))
-            .try_for_each_init(
-                || {
-                    (
-                        vec![T::zero_val(); nx],
-                        vec![Complex::default(); scratch_len],
-                    )
-                },
-                |(real_out, scratch), (out_row, spec_row)| {
-                    check_cancelled(cancelled)?;
-                    spec_row[0].im = T::zero_val();
-                    spec_row[last].im = T::zero_val();
-                    self.row_inv
-                        .process_with_scratch(spec_row, real_out, scratch)
-                        .expect("valid C2R row dimensions");
-                    let cropped = &real_out[pad_left..pad_left + width];
-                    for (dst, &value) in out_row.iter_mut().zip(cropped) {
-                        dst[channel] = out_scale * value.into_f64();
+                    let cropped = &real_out[geom.pad_left..][..geom.out_w];
+                    match writeback {
+                        StripWriteback::Blend { keep, scale } => {
+                            let scale = scale[channel];
+                            for (dst, &value) in out_row.iter_mut().zip(cropped) {
+                                dst[channel] = keep * dst[channel] + scale * value.into_f64();
+                            }
+                        }
+                        StripWriteback::Store { scale } => {
+                            let scale = scale[channel];
+                            for (dst, &value) in out_row.iter_mut().zip(cropped) {
+                                dst[channel] = scale * value.into_f64();
+                            }
+                        }
                     }
                     Ok::<_, ()>(())
                 },
@@ -578,7 +630,7 @@ pub(super) fn transpose_strip_to_cols<T: FftScalar>(
 
 /// Gather rows `src_y0 .. src_y0 + strip_h` from column-major `col_major` (`half_w × ny`)
 /// into row-major `row_strip` (`strip_h × half_w`).
-pub(super) fn transpose_cols_to_strip<T: FftScalar>(
+fn transpose_cols_to_strip<T: FftScalar>(
     col_major: &[Complex<T>],
     ny: usize,
     row_strip: &mut [Complex<T>],
@@ -609,4 +661,91 @@ pub(super) fn transpose_cols_to_strip<T: FftScalar>(
             Ok::<_, ()>(())
         })
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, sync::atomic::Ordering::Relaxed};
+
+    #[test]
+    fn strips_store_and_blend_in_place_with_partial_strips() {
+        let geometry = || StripGeometry {
+            buf_w: 7,
+            buf_h: 11,
+            out_w: 5,
+            out_h: 9,
+            pad_left: 1,
+            pad_top: 1,
+            strip_rows: 4,
+        };
+        let g = geometry();
+        let plan = FftPlan2d::<f64>::new(g.buf_w, g.buf_h);
+        let src: Vec<Channels> = (0..g.out_w * g.out_h)
+            .map(|i| [i as f64 / 8.0, -(i as f64) / 4.0, (i % 3) as f64 + 1.0])
+            .collect();
+        let mut stored = vec![[f64::NAN; 3]; src.len()];
+        let mut blended = src.clone();
+        let gains = [0.5, 1.0, 2.0];
+        let scale = gains.map(|gain| gain * plan.inv_scale);
+        let keep = 0.25;
+        let fill = |c: usize, y: usize, src: &[Channels], row: &mut [f64]| {
+            row.fill(0.0);
+            if (g.pad_top..g.pad_top + g.out_h).contains(&y) {
+                let offset = (y - g.pad_top) * g.out_w;
+                for (dst, pixel) in row[g.pad_left..][..g.out_w]
+                    .iter_mut()
+                    .zip(&src[offset..][..g.out_w])
+                {
+                    *dst = pixel[c];
+                }
+            }
+        };
+        let cancelled = AtomicBool::new(false);
+        let ticks = Cell::new(0);
+        // Forward and inverse each take three strips; use a spectral identity kernel.
+        let psf = vec![1.0; plan.ny * plan.half_w];
+        let convolve = |c, cols: &mut [Complex<f64>]| {
+            assert_eq!(ticks.get(), 7 * c + 3);
+            plan.convolve_columns(cols, &psf, &cancelled)
+        };
+        plan.convolve_strips(
+            geometry(),
+            &mut stored,
+            StripWriteback::Store { scale },
+            &cancelled,
+            |c, y, _, row| fill(c, y, &src, row),
+            convolve,
+            &mut || ticks.set(ticks.get() + 1),
+        )
+        .unwrap();
+        assert_eq!(ticks.get(), 21);
+
+        ticks.set(0);
+        let result = plan.convolve_strips(
+            geometry(),
+            &mut blended,
+            StripWriteback::Blend { keep, scale },
+            &cancelled,
+            fill,
+            convolve,
+            &mut || {
+                ticks.set(ticks.get() + 1);
+                if ticks.get() == 21 {
+                    cancelled.store(true, Relaxed);
+                }
+            },
+        );
+        assert!(
+            result.is_none(),
+            "cancellation on the last tick must propagate"
+        );
+        assert_eq!(ticks.get(), 21);
+        for ((src, stored), blended) in src.iter().zip(stored).zip(blended) {
+            for c in 0..3 {
+                assert!((stored[c] - gains[c] * src[c]).abs() < 1e-12);
+                assert_eq!(blended[c].to_bits(), (keep * src[c] + stored[c]).to_bits());
+            }
+        }
+    }
 }

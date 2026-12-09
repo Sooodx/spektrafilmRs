@@ -19,8 +19,8 @@ use super::{
     Channels, DiffusionFilterFamily, DiffusionFilterSettings, SpatialOrigin, check_cancelled,
 };
 use fft::{
-    Complex, FftPlan2d, FftScalar, f32_channel_scales, f32_safe_scale, next_smooth_2357,
-    next_smooth_even, transpose_cols_to_strip, transpose_strip_to_cols,
+    Complex, FftPlan2d, FftScalar, StripGeometry, StripWriteback, f32_channel_scales,
+    f32_safe_scale, next_smooth_2357, next_smooth_even, strip_capacity,
 };
 pub(super) use multiscale::{
     CoarseInput, DiffusionCache, DiffusionSourceId, DiffusionStageKey, FarFieldContext, L1_FACTOR,
@@ -1396,7 +1396,7 @@ fn direct_fft_working_bytes(
 }
 
 fn direct_fft_progress_steps(buf_h: usize, out_h: usize) -> u64 {
-    let strip_cap = STRIP_ROWS.min(buf_h);
+    let strip_cap = strip_capacity(buf_h, out_h, STRIP_ROWS);
     // PSF preparation, then forward strips, columns and inverse strips per channel.
     1 + 3 * (buf_h.div_ceil(strip_cap) + 1 + out_h.div_ceil(strip_cap)) as u64
 }
@@ -1977,69 +1977,33 @@ impl DiffusionPlan {
         let mut psf =
             PsfSource::new(&kernel, &plan, key, cancelled).ok_or(DiffusionError::Cancelled)?;
         on_step();
-        let half_w = plan.half_w;
-        let strip_cap = STRIP_ROWS.min(buf_h);
-        let mut row_strip = vec![Complex::<T>::default(); strip_cap * half_w];
-        let mut col_major = vec![Complex::<T>::default(); half_w * plan.ny];
         let keep = 1.0 - kernel.p_s;
-        let p_s = kernel.p_s;
-
-        for c in 0..3 {
-            check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
-            let inv_s = ch_inv_scale[c];
-            for y0 in (0..buf_h).step_by(strip_cap) {
-                let strip_h = (buf_h - y0).min(strip_cap);
-                let strip = &mut row_strip[..strip_h * half_w];
-                plan.real_rows_forward(strip, cancelled, |dy, row| {
-                    let sy = source_y[y0 + dy];
-                    for (slot, &sx) in row[..buf_w].iter_mut().zip(&source_x) {
-                        *slot = T::cast_f64(halo_data.sample(sx, sy)[c] * inv_s);
-                    }
-                    row[buf_w..].fill(T::zero_val());
-                })
-                .ok_or(DiffusionError::Cancelled)?;
-                transpose_strip_to_cols(
-                    strip,
-                    half_w,
-                    &mut col_major,
-                    plan.ny,
-                    y0,
-                    strip_h,
-                    buf_h,
-                    cancelled,
-                )
-                .ok_or(DiffusionError::Cancelled)?;
-                on_step();
-            }
-
-            psf.convolve(c, &kernel, &plan, &mut col_major, cancelled)
-                .ok_or(DiffusionError::Cancelled)?;
-            on_step();
-
-            let p_s_scaled = p_s * ch_scale[c] * plan.inv_scale;
-            for y0 in (0..oh_u).step_by(strip_cap) {
-                let strip_h = (oh_u - y0).min(strip_cap);
-                transpose_cols_to_strip(
-                    &col_major,
-                    plan.ny,
-                    &mut row_strip,
-                    half_w,
-                    r + y0,
-                    strip_h,
-                    cancelled,
-                )
-                .ok_or(DiffusionError::Cancelled)?;
-                let spec = &mut row_strip[..strip_h * half_w];
-                let dst_rows = &mut out[y0 * ow_u..(y0 + strip_h) * ow_u];
-                plan.real_rows_inverse_blend(
-                    spec, dst_rows, ow_u, r, c, keep, p_s_scaled, cancelled,
-                )
-                .ok_or(DiffusionError::Cancelled)?;
-                on_step();
-            }
-        }
-
-        check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
+        let scale = ch_scale.map(|s| kernel.p_s * s * plan.inv_scale);
+        plan.convolve_strips(
+            StripGeometry {
+                buf_w,
+                buf_h,
+                out_w: ow_u,
+                out_h: oh_u,
+                pad_left: r,
+                pad_top: r,
+                strip_rows: STRIP_ROWS,
+            },
+            &mut out,
+            StripWriteback::Blend { keep, scale },
+            cancelled,
+            |c, y, _, row| {
+                let sy = source_y[y];
+                let inv_s = ch_inv_scale[c];
+                for (slot, &sx) in row[..buf_w].iter_mut().zip(&source_x) {
+                    *slot = T::cast_f64(halo_data.sample(sx, sy)[c] * inv_s);
+                }
+                row[buf_w..].fill(T::zero_val());
+            },
+            |c, col_major| psf.convolve(c, &kernel, &plan, col_major, cancelled),
+            on_step,
+        )
+        .ok_or(DiffusionError::Cancelled)?;
         Ok(out)
     }
 
@@ -2142,76 +2106,43 @@ fn apply_direct_typed<T: HasPsfCache>(
     let key = PsfCacheKey::new(settings, pixel_um, full_dims, &plan);
     let mut psf = PsfSource::new(kernel, &plan, key, cancelled)?;
     on_step();
-    let half_w = plan.half_w;
-    let strip_cap = STRIP_ROWS.min(buf_h.max(height));
-    let mut row_strip = vec![Complex::<T>::default(); strip_cap * half_w];
-    let mut col_major = vec![Complex::<T>::default(); half_w * plan.ny];
     let source_x: Vec<_> = (0..buf_w)
         .map(|x| reflect_index(x as isize - pad_left as isize, width))
         .collect();
     let source_y = |y: usize| reflect_index(y as isize - pad_top as isize, height);
-    let keep = 1.0 - kernel.p_s;
-    let p_s = kernel.p_s;
-
     let ch_scale = if T::IS_F32 {
         f32_channel_scales(pixels, cancelled).ok()?
     } else {
         [1.0; 3]
     };
     let ch_inv_scale = ch_scale.map(|s| 1.0 / s);
+    let keep = 1.0 - kernel.p_s;
+    let scale = ch_scale.map(|s| kernel.p_s * s * plan.inv_scale);
 
-    for c in 0..3 {
-        check_cancelled(cancelled).ok()?;
-        let inv_s = ch_inv_scale[c];
-        for y0 in (0..buf_h).step_by(strip_cap) {
-            let strip_h = (buf_h - y0).min(strip_cap);
-            let strip = &mut row_strip[..strip_h * half_w];
-            plan.real_rows_forward(strip, cancelled, |dy, row| {
-                let y = y0 + dy;
-                let src_row = &pixels[source_y(y) * width..][..width];
-                for (slot, &x) in row[..buf_w].iter_mut().zip(&source_x) {
-                    *slot = T::cast_f64(src_row[x][c] * inv_s);
-                }
-                row[buf_w..].fill(T::zero_val());
-            })?;
-            transpose_strip_to_cols(
-                strip,
-                half_w,
-                &mut col_major,
-                plan.ny,
-                y0,
-                strip_h,
-                buf_h,
-                cancelled,
-            )?;
-            on_step();
-        }
-
-        psf.convolve(c, kernel, &plan, &mut col_major, cancelled)?;
-        on_step();
-
-        let p_s_scaled = p_s * ch_scale[c] * plan.inv_scale;
-        for y0 in (0..height).step_by(strip_cap) {
-            let strip_h = (height - y0).min(strip_cap);
-            transpose_cols_to_strip(
-                &col_major,
-                plan.ny,
-                &mut row_strip,
-                half_w,
-                pad_top + y0,
-                strip_h,
-                cancelled,
-            )?;
-            let spec = &mut row_strip[..strip_h * half_w];
-            let dst_rows = &mut pixels[y0 * width..(y0 + strip_h) * width];
-            plan.real_rows_inverse_blend(
-                spec, dst_rows, width, pad_left, c, keep, p_s_scaled, cancelled,
-            )?;
-            on_step();
-        }
-    }
-
-    check_cancelled(cancelled).ok()
+    plan.convolve_strips(
+        StripGeometry {
+            buf_w,
+            buf_h,
+            out_w: width,
+            out_h: height,
+            pad_left,
+            pad_top,
+            strip_rows: STRIP_ROWS,
+        },
+        pixels,
+        StripWriteback::Blend { keep, scale },
+        cancelled,
+        |c, y, pixels, row| {
+            let src_row = &pixels[source_y(y) * width..][..width];
+            let inv_s = ch_inv_scale[c];
+            for (slot, &x) in row[..buf_w].iter_mut().zip(&source_x) {
+                *slot = T::cast_f64(src_row[x][c] * inv_s);
+            }
+            row[buf_w..].fill(T::zero_val());
+        },
+        |c, col_major| psf.convolve(c, kernel, &plan, col_major, cancelled),
+        on_step,
+    )
 }
 
 #[cfg(test)]

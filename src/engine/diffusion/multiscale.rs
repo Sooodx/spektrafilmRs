@@ -15,8 +15,8 @@ use super::{
     DiffusionFilterFamily, DiffusionFilterSettings, DiffusionKernel, DiffusionSource,
     PREVIEW_DIRECT_FFT_BUDGET_BYTES, STRIP_ROWS, SingleFlightCache, SpatialOrigin, check_cancelled,
     fft::{
-        Complex, FftPlan2d, f32_channel_scales, next_smooth_2357, next_smooth_even,
-        transpose_cols_to_strip, transpose_strip_to_cols,
+        Complex, FftPlan2d, StripGeometry, StripWriteback, f32_channel_scales, next_smooth_2357,
+        next_smooth_even,
     },
     fft_task_bytes, finite_exposure, radius_px, reflect_index, sanitize_exposure,
 };
@@ -597,6 +597,50 @@ fn convolve_full_subset_f32(
     )
 }
 
+struct SubsetPsf<'a> {
+    kernel: &'a DiffusionKernel,
+    plan: &'a FftPlan2d<f32>,
+    psf_rows: Vec<f32>,
+    psf_cols: Vec<f32>,
+    psf_ready: bool,
+}
+
+impl<'a> SubsetPsf<'a> {
+    fn new(kernel: &'a DiffusionKernel, plan: &'a FftPlan2d<f32>) -> Self {
+        Self {
+            kernel,
+            plan,
+            psf_rows: vec![0.0; (kernel.radius + 1) * plan.half_w],
+            psf_cols: vec![0.0; plan.ny * plan.half_w],
+            psf_ready: false,
+        }
+    }
+
+    fn convolve(
+        &mut self,
+        c: usize,
+        col_major: &mut [Complex<f32>],
+        cancelled: &AtomicBool,
+    ) -> Option<()> {
+        if !self.psf_ready {
+            let psf_c = if self.kernel.shared_channels { 0 } else { c };
+            // Keep the subset unnormalized so layers combine linearly and common
+            // spectra can be shared even when writeback scales differ by channel.
+            self.plan.transform_psf_channel(
+                self.kernel,
+                psf_c,
+                1.0,
+                &mut self.psf_rows,
+                &mut self.psf_cols,
+                cancelled,
+            )?;
+            self.psf_ready = self.kernel.shared_channels;
+        }
+        self.plan
+            .convolve_columns(col_major, &self.psf_cols, cancelled)
+    }
+}
+
 fn convolve_full_subset_core(
     dims: [u32; 2],
     kernel: &DiffusionKernel,
@@ -610,75 +654,34 @@ fn convolve_full_subset_core(
     let buf_w = width + 2 * r;
     let buf_h = height + 2 * r;
     let plan = FftPlan2d::<f32>::new(buf_w, buf_h);
-    let half_w = plan.half_w;
-    let strip_cap = STRIP_ROWS.min(buf_h.max(height));
-
-    let mut row_strip = vec![Complex::<f32>::default(); strip_cap * half_w];
-    let mut col_major = vec![Complex::<f32>::default(); half_w * plan.ny];
-    let mut psf_rows = vec![0.0_f32; (r + 1) * half_w];
-    let mut psf_cols = vec![0.0_f32; plan.ny * half_w];
-    let mut psf_ready = false;
-
+    let mut psf = SubsetPsf::new(kernel, &plan);
     let source_x: Vec<usize> = (0..buf_w)
         .map(|x| reflect_index(x as isize - r as isize, width))
         .collect();
     let source_y = |y: usize| reflect_index(y as isize - r as isize, height);
-
     let mut out = vec![[0.0_f64; 3]; width * height];
-
-    for (c, &scale_c) in ch_scale.iter().enumerate() {
-        check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
-        if !psf_ready {
-            let psf_c = if kernel.shared_channels { 0 } else { c };
-            // inv_norm = 1.0: preserve unnormalized subset discrete sum so layers combine linearly.
-            plan.transform_psf_channel(kernel, psf_c, 1.0, &mut psf_rows, &mut psf_cols, cancelled)
-                .ok_or(DiffusionError::Cancelled)?;
-            psf_ready = kernel.shared_channels;
-        }
-
-        for y0 in (0..buf_h).step_by(strip_cap) {
-            let strip_h = (buf_h - y0).min(strip_cap);
-            let strip = &mut row_strip[..strip_h * half_w];
-            plan.real_rows_forward(strip, cancelled, |dy, row| {
-                fill_active(c, source_y(y0 + dy), &source_x, &mut row[..buf_w]);
-                row[buf_w..].fill(0.0);
-            })
-            .ok_or(DiffusionError::Cancelled)?;
-            transpose_strip_to_cols(
-                strip,
-                half_w,
-                &mut col_major,
-                plan.ny,
-                y0,
-                strip_h,
-                buf_h,
-                cancelled,
-            )
-            .ok_or(DiffusionError::Cancelled)?;
-        }
-
-        plan.convolve_columns(&mut col_major, &psf_cols, cancelled)
-            .ok_or(DiffusionError::Cancelled)?;
-
-        let out_scale = scale_c * plan.inv_scale;
-        for y0 in (0..height).step_by(strip_cap) {
-            let strip_h = (height - y0).min(strip_cap);
-            transpose_cols_to_strip(
-                &col_major,
-                plan.ny,
-                &mut row_strip,
-                half_w,
-                r + y0,
-                strip_h,
-                cancelled,
-            )
-            .ok_or(DiffusionError::Cancelled)?;
-            let spec = &mut row_strip[..strip_h * half_w];
-            let dst_rows = &mut out[y0 * width..(y0 + strip_h) * width];
-            plan.real_rows_inverse_store(spec, dst_rows, width, r, c, out_scale, cancelled)
-                .ok_or(DiffusionError::Cancelled)?;
-        }
-    }
+    let scale = ch_scale.map(|s| s * plan.inv_scale);
+    plan.convolve_strips(
+        StripGeometry {
+            buf_w,
+            buf_h,
+            out_w: width,
+            out_h: height,
+            pad_left: r,
+            pad_top: r,
+            strip_rows: STRIP_ROWS,
+        },
+        &mut out,
+        StripWriteback::Store { scale },
+        cancelled,
+        |c, y, _, row| {
+            fill_active(c, source_y(y), &source_x, &mut row[..buf_w]);
+            row[buf_w..].fill(0.0);
+        },
+        |c, col_major| psf.convolve(c, col_major, cancelled),
+        &mut || {},
+    )
+    .ok_or(DiffusionError::Cancelled)?;
 
     Ok(out)
 }
@@ -1097,86 +1100,35 @@ pub(super) fn execute_multiscale_windowed<S: DiffusionSource>(
     on_step();
 
     let plan = FftPlan2d::<f32>::new(buf_w, buf_h);
-    let half_w = plan.half_w;
-    let strip_cap = STRIP_ROWS.min(buf_h);
-    let mut row_strip = vec![Complex::<f32>::default(); strip_cap * half_w];
-    let mut col_major = vec![Complex::<f32>::default(); half_w * plan.ny];
-    let mut psf_rows = vec![0.0_f32; (r + 1) * half_w];
-    let mut psf_cols = vec![0.0_f32; plan.ny * half_w];
-    let mut psf_ready = false;
-
-    for c in 0..3 {
-        check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
-        if !psf_ready {
-            let psf_c = if near_kernel.shared_channels { 0 } else { c };
-            // Keep near PSF unnormalized (`1.0`) so shared-channel kernels truly share
-            // spectra even when per-channel `inv_total[c]` differs due to warm far halo.
-            plan.transform_psf_channel(
-                &near_kernel,
-                psf_c,
-                1.0,
-                &mut psf_rows,
-                &mut psf_cols,
-                cancelled,
-            )
-            .ok_or(DiffusionError::Cancelled)?;
-            psf_ready = near_kernel.shared_channels;
-        }
-
-        let inv_s = ch_inv_scale[c];
-        for y0 in (0..buf_h).step_by(strip_cap) {
-            let strip_h = (buf_h - y0).min(strip_cap);
-            let strip = &mut row_strip[..strip_h * half_w];
-            plan.real_rows_forward(strip, cancelled, |dy, row| {
-                let sy = source_y[y0 + dy];
-                let halo_row = &halo[(sy - min_y) as usize * span_w_u..][..span_w_u];
-                for (slot, &sx) in row[..buf_w].iter_mut().zip(&source_x) {
-                    *slot = (halo_row[(sx - min_x) as usize][c] * inv_s) as f32;
-                }
-                row[buf_w..].fill(0.0);
-            })
-            .ok_or(DiffusionError::Cancelled)?;
-            transpose_strip_to_cols(
-                strip,
-                half_w,
-                &mut col_major,
-                plan.ny,
-                y0,
-                strip_h,
-                buf_h,
-                cancelled,
-            )
-            .ok_or(DiffusionError::Cancelled)?;
-            on_step();
-        }
-
-        plan.convolve_columns(&mut col_major, &psf_cols, cancelled)
-            .ok_or(DiffusionError::Cancelled)?;
-        on_step();
-
-        // `out` already holds `keep * orig + p_s * far_weight * far`, so blend with keep = 1.0!
-        let p_s_scaled = p_s * inv_total[c] * ch_scale[c] * plan.inv_scale;
-        for y0 in (0..oh_u).step_by(strip_cap) {
-            let strip_h = (oh_u - y0).min(strip_cap);
-            transpose_cols_to_strip(
-                &col_major,
-                plan.ny,
-                &mut row_strip,
-                half_w,
-                r + y0,
-                strip_h,
-                cancelled,
-            )
-            .ok_or(DiffusionError::Cancelled)?;
-            let spec = &mut row_strip[..strip_h * half_w];
-            let dst_rows = &mut out[y0 * ow_u..(y0 + strip_h) * ow_u];
-            plan.real_rows_inverse_blend(spec, dst_rows, ow_u, r, c, 1.0, p_s_scaled, cancelled)
-                .ok_or(DiffusionError::Cancelled)?;
-            on_step();
-        }
-    }
-
-    check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
+    let mut psf = SubsetPsf::new(&near_kernel, &plan);
+    let scale = std::array::from_fn(|c| p_s * inv_total[c] * ch_scale[c] * plan.inv_scale);
+    // `out` already holds `keep * orig + p_s * far_weight * far`.
+    plan.convolve_strips(
+        StripGeometry {
+            buf_w,
+            buf_h,
+            out_w: ow_u,
+            out_h: oh_u,
+            pad_left: r,
+            pad_top: r,
+            strip_rows: STRIP_ROWS,
+        },
+        &mut out,
+        StripWriteback::Blend { keep: 1.0, scale },
+        cancelled,
+        |c, y, _, row| {
+            let sy = source_y[y];
+            let inv_s = ch_inv_scale[c];
+            let halo_row = &halo[(sy - min_y) as usize * span_w_u..][..span_w_u];
+            for (slot, &sx) in row[..buf_w].iter_mut().zip(&source_x) {
+                *slot = (halo_row[(sx - min_x) as usize][c] * inv_s) as f32;
+            }
+            row[buf_w..].fill(0.0);
+        },
+        |c, col_major| psf.convolve(c, col_major, cancelled),
+        on_step,
+    )
+    .ok_or(DiffusionError::Cancelled)?;
     Ok(out)
 }
 
