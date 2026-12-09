@@ -346,12 +346,14 @@ fn rotated_hdr_fft_ols_and_disk_agree_with_reference() {
     // At only 36 rows the fixture naturally fits direct FFT. Choose the real OLS
     // window plan for this private test, without exposing a strategy switch to callers.
     for job in &mut coupled.jobs {
-        let mut window = diffusion::WindowConvolution::new(
-            plan::rect_args(job.scan_rect),
-            engine.active_enlarger_diffusion(),
-            spatial.pixel_um,
-            dims,
-        );
+        let mut window = DiffusionPlan::for_window(DiffusionSpec {
+            settings: engine.active_enlarger_diffusion(),
+            pixel_um: spatial.pixel_um,
+            full_dims: dims,
+            out_rect: plan::rect_args(job.scan_rect),
+            mode: DiffusionMode::Exact,
+            budget: DiffusionBudget::EXPORT_TILE,
+        });
         window.use_ols_for_test();
         job.source = ScanSource::Windowed(window);
     }
@@ -1186,5 +1188,359 @@ fn bypass_and_direct_scan_ignore_inactive_optical_stages() {
                 .unwrap()
         };
         assert_eq!(preview(&off), preview(&on));
+    }
+}
+
+#[test]
+fn enlarger_and_dual_multiscale_preview_are_seamless_and_respect_cache_invalidation() {
+    let dims @ [w, h] = [512_u32, 384];
+    let reads = AtomicUsize::new(0);
+    let grid = Grid {
+        info: grid_info(dims, 4.5),
+        pixel: |x, y| {
+            reads.fetch_add(1, Ordering::Relaxed);
+            let bright = if (x == 140 || x == 360) && (y == 120 || y == 260) {
+                7.5
+            } else {
+                0.08
+            };
+            [
+                bright + 0.0005 * f64::from(x),
+                bright * 0.9 + 0.0004 * f64::from(y),
+                bright * 0.8 + 0.0002 * f64::from((x ^ y) & 63),
+            ]
+        },
+    };
+    let cancel = AtomicBool::new(false);
+    let cache = PreviewCache::default();
+
+    let make_engine = |cam: bool, enl_strength: f64, print_ev: f64, glare: bool| {
+        Engine::new_with_seed(
+            Settings {
+                print_ev,
+                spatial: SpatialSettings {
+                    camera_diffusion: DiffusionFilterSettings {
+                        enabled: cam,
+                        family: DiffusionFilterFamily::BlackProMist,
+                        strength: 0.75,
+                        spatial_scale: 1.0,
+                        halo_warmth: 0.3,
+                    },
+                    enlarger_diffusion: DiffusionFilterSettings {
+                        enabled: true,
+                        family: DiffusionFilterFamily::CineBloom,
+                        strength: enl_strength,
+                        spatial_scale: 1.0,
+                        halo_warmth: -0.25,
+                    },
+                    print_glare_enabled: glare,
+                    print_glare_percent: 0.1,
+                    ..SpatialSettings::default()
+                },
+                ..Settings::default()
+            },
+            7,
+        )
+        .unwrap()
+    };
+
+    // 1. Dual camera + enlarger multiscale preview: seamless across tiles vs full frame.
+    let dual = make_engine(true, 0.75, 0.0, false);
+    let preview = Preview::bind(Some(&dual), grid).unwrap();
+    let full = preview
+        .region(
+            PreviewRegion {
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+                stride: 1,
+            },
+            Some(&cache),
+            &cancel,
+        )
+        .unwrap();
+    let tile_a = PreviewRegion {
+        x: 128,
+        y: 96,
+        width: 128,
+        height: 128,
+        stride: 1,
+    };
+    let rendered_tile = preview.region(tile_a, Some(&cache), &cancel).unwrap();
+    let max_seam_diff = (0..128)
+        .flat_map(|dy| (0..128).map(move |dx| (dx, dy)))
+        .flat_map(|(dx, dy)| {
+            let a = rendered_tile[(dx, dy)].0;
+            let b = full[(128 + dx, 96 + dy)].0;
+            (0..3).map(move |c| a[c].abs_diff(b[c]))
+        })
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_seam_diff <= 1,
+        "dual multiscale tile vs full frame max 8-bit diff={max_seam_diff}"
+    );
+
+    // 2. Enlarger-only: pan, strength change, and print glare reuse cached L1/far-field
+    // (no full-frame 512x384 scan); print_ev edit invalidates the enlarger cache and changes output.
+    let enl_base = make_engine(false, 0.75, 0.0, false);
+    let enl_strong = make_engine(false, 1.5, 0.0, false);
+    let enl_glare = make_engine(false, 0.75, 0.0, true);
+    let enl_bright = make_engine(false, 0.75, 1.0, false);
+    let cache2 = PreviewCache::default();
+    let small_a = PreviewRegion {
+        x: 64,
+        y: 64,
+        width: 64,
+        height: 64,
+        stride: 1,
+    };
+    let small_b = PreviewRegion {
+        x: 240,
+        y: 180,
+        width: 64,
+        height: 64,
+        stride: 1,
+    };
+
+    reads.store(0, Ordering::Relaxed);
+    let img_base = Preview::bind(Some(&enl_base), grid)
+        .unwrap()
+        .region(small_a, Some(&cache2), &cancel)
+        .unwrap();
+    let cold_reads = reads.swap(0, Ordering::Relaxed);
+    assert!(
+        cold_reads >= (w * h) as usize,
+        "cold start should build L1 pyramid from full frame, got {cold_reads}"
+    );
+
+    // Pan + strength edit + glare edit must reuse cached far field (far fewer reads than full frame).
+    let _ = Preview::bind(Some(&enl_base), grid)
+        .unwrap()
+        .region(small_b, Some(&cache2), &cancel)
+        .unwrap();
+    let pan_reads = reads.swap(0, Ordering::Relaxed);
+    assert!(
+        pan_reads < (w * h / 2) as usize,
+        "pan should skip full-frame L1 rebuild, got {pan_reads}"
+    );
+
+    let img_strong = Preview::bind(Some(&enl_strong), grid)
+        .unwrap()
+        .region(small_a, Some(&cache2), &cancel)
+        .unwrap();
+    let strength_reads = reads.swap(0, Ordering::Relaxed);
+    assert_ne!(img_strong, img_base);
+    assert!(
+        strength_reads < (w * h / 2) as usize,
+        "strength edit should reuse far field, got {strength_reads}"
+    );
+
+    let _ = Preview::bind(Some(&enl_glare), grid)
+        .unwrap()
+        .region(small_b, Some(&cache2), &cancel)
+        .unwrap();
+    let glare_reads = reads.swap(0, Ordering::Relaxed);
+    assert!(
+        glare_reads < (w * h / 2) as usize,
+        "print glare edit should reuse enlarger far field, got {glare_reads}"
+    );
+
+    // Changing print_ev invalidates enlarger BasePyramid and rescans full frame.
+    let img_bright = Preview::bind(Some(&enl_bright), grid)
+        .unwrap()
+        .region(small_a, Some(&cache2), &cancel)
+        .unwrap();
+    let ev_reads = reads.swap(0, Ordering::Relaxed);
+    assert_ne!(img_bright, img_base);
+    assert!(
+        ev_reads >= (w * h) as usize,
+        "print_ev change must rebuild enlarger L1 pyramid, got {ev_reads}"
+    );
+
+    // 3. Changing camera_diffusion parameters must invalidate enlarger cache in dual mode.
+    let dual_cam_b = Engine::new_with_seed(
+        Settings {
+            spatial: SpatialSettings {
+                camera_diffusion: DiffusionFilterSettings {
+                    enabled: true,
+                    family: DiffusionFilterFamily::CineBloom,
+                    strength: 1.5,
+                    spatial_scale: 1.2,
+                    halo_warmth: -0.3,
+                },
+                enlarger_diffusion: DiffusionFilterSettings {
+                    enabled: true,
+                    family: DiffusionFilterFamily::CineBloom,
+                    strength: 0.75,
+                    spatial_scale: 1.0,
+                    halo_warmth: -0.25,
+                },
+                ..SpatialSettings::default()
+            },
+            ..Settings::default()
+        },
+        7,
+    )
+    .unwrap();
+    reads.store(0, Ordering::Relaxed);
+    let dual_tile_b = Preview::bind(Some(&dual_cam_b), grid)
+        .unwrap()
+        .region(tile_a, Some(&cache), &cancel)
+        .unwrap();
+    let cam_change_reads = reads.swap(0, Ordering::Relaxed);
+    assert_ne!(dual_tile_b, rendered_tile);
+    assert!(
+        cam_change_reads >= (w * h) as usize,
+        "changing camera_diffusion must rebuild enlarger L1 pyramid, got {cam_change_reads}"
+    );
+
+    // 4. Cropping (origin/dims) and same-sized rotation (view_tag) must invalidate caches.
+    let cropped = Grid {
+        info: GridInfo {
+            dims: [w - 32, h - 32],
+            origin: SpatialOrigin {
+                x: 16,
+                y: 16,
+                coord_step: 1,
+            },
+            ..grid.info
+        },
+        pixel: grid.pixel,
+    };
+    reads.store(0, Ordering::Relaxed);
+    let _ = Preview::bind(Some(&enl_base), cropped)
+        .unwrap()
+        .region(small_a, Some(&cache2), &cancel)
+        .unwrap();
+    assert!(
+        reads.swap(0, Ordering::Relaxed) >= ((w - 32) * (h - 32)) as usize,
+        "crop origin/dims change must invalidate enlarger cache"
+    );
+
+    let rotated = Grid {
+        info: GridInfo {
+            view_tag: 180,
+            ..grid.info
+        },
+        pixel: |x, y| (grid.pixel)(w - 1 - x, h - 1 - y),
+    };
+    reads.store(0, Ordering::Relaxed);
+    let img_rot = Preview::bind(Some(&enl_base), rotated)
+        .unwrap()
+        .region(small_a, Some(&cache2), &cancel)
+        .unwrap();
+    assert!(
+        reads.swap(0, Ordering::Relaxed) >= (w * h) as usize,
+        "same-sized rotation (view_tag) must invalidate enlarger cache"
+    );
+    assert_ne!(img_rot, img_base);
+
+    // 5. Cancellation mid-multiscale-build must not poison DiffusionCache; a fresh token succeeds.
+    let cache_cancel = PreviewCache::default();
+    let cancel_mid = AtomicBool::new(false);
+    let seen = AtomicUsize::new(0);
+    let cancellable_grid = Grid {
+        info: grid.info,
+        pixel: |x, y| {
+            if seen.fetch_add(1, Ordering::Relaxed) == 2000 {
+                cancel_mid.store(true, Ordering::Relaxed);
+            }
+            (grid.pixel)(x, y)
+        },
+    };
+    let aborted = Preview::bind(Some(&enl_base), cancellable_grid)
+        .unwrap()
+        .region(small_a, Some(&cache_cancel), &cancel_mid);
+    assert!(matches!(aborted, Err(RenderError::Cancelled)));
+
+    let fresh_cancel = AtomicBool::new(false);
+    let recovered = Preview::bind(Some(&enl_base), grid)
+        .unwrap()
+        .region(small_a, Some(&cache_cancel), &fresh_cancel)
+        .unwrap();
+    assert_eq!(recovered, img_base);
+}
+
+#[test]
+fn enlarger_and_dual_multiscale_track_exact_with_dark_isolated_hdr_highlights() {
+    // Dark background with isolated single-pixel HDR spikes: directly exercises the
+    // nonlinear film + 10^(-D) print exposure path where naive pre-averaging caused >3x error.
+    let dims = [512_u32, 384];
+    let grid = Grid {
+        info: grid_info(dims, 4.5),
+        pixel: |x, y| {
+            let is_spike = (x == 160 && y == 140)
+                || (x == 256 && y == 192)
+                || (x == 350 && y == 240)
+                || (x == 90 && y == 280);
+            if is_spike {
+                [12.0, 10.5, 9.0]
+            } else {
+                [
+                    0.02 + 0.0002 * f64::from(x),
+                    0.02 + 0.0002 * f64::from(y),
+                    0.02,
+                ]
+            }
+        },
+    };
+    let cancel = AtomicBool::new(false);
+    let region = PreviewRegion {
+        x: 128,
+        y: 96,
+        width: 256,
+        height: 192,
+        stride: 1,
+    };
+
+    for (enable_camera, max_rmse, max_abs_diff) in [(false, 1.5_f64, 6_u8), (true, 2.5_f64, 12_u8)]
+    {
+        let engine = Engine::new_with_seed(
+            Settings {
+                spatial: SpatialSettings {
+                    camera_diffusion: DiffusionFilterSettings {
+                        enabled: enable_camera,
+                        family: DiffusionFilterFamily::BlackProMist,
+                        strength: 0.75,
+                        spatial_scale: 1.0,
+                        halo_warmth: 0.25,
+                    },
+                    enlarger_diffusion: DiffusionFilterSettings {
+                        enabled: true,
+                        family: DiffusionFilterFamily::CineBloom,
+                        strength: 0.75,
+                        spatial_scale: 1.0,
+                        halo_warmth: -0.2,
+                    },
+                    ..SpatialSettings::default()
+                },
+                ..Settings::default()
+            },
+            11,
+        )
+        .unwrap();
+        let preview = Preview::bind(Some(&engine), grid).unwrap();
+        let cache = PreviewCache::default();
+        let multiscale = preview.region(region, Some(&cache), &cancel).unwrap();
+        let exact = preview.region(region, None, &cancel).unwrap();
+
+        let mut sq = 0.0_f64;
+        let mut count = 0.0_f64;
+        let mut peak_diff = 0_u8;
+        for (m, e) in multiscale.pixels().zip(exact.pixels()) {
+            for c in 0..3 {
+                let d = m.0[c].abs_diff(e.0[c]);
+                peak_diff = peak_diff.max(d);
+                sq += f64::from(d) * f64::from(d);
+                count += 1.0;
+            }
+        }
+        let rmse = (sq / count).sqrt();
+        assert!(
+            rmse <= max_rmse && peak_diff <= max_abs_diff,
+            "enable_camera={enable_camera}: multiscale vs exact rmse={rmse:.3} (limit {max_rmse}), peak_diff={peak_diff} (limit {max_abs_diff})"
+        );
     }
 }

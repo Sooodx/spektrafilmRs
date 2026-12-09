@@ -2351,6 +2351,149 @@ fn optical_diffusion_preview_timings() {
             "{family:?}: overview {overview_ms:.3} ms, 24 fit tiles {fit_ms:.3} ms, viewport {viewport_ms:.3} ms"
         );
     }
+
+    // 1:1 zoomed-in 1280x800 viewport benchmark on 24MP (6000x4000):
+    // compare baseline (no diffusion), cold zoom, pan, strength edit, and exact uncached path.
+    let no_diff = Engine::new_with_seed(Settings::default(), 42).unwrap();
+    let zoom_a = PreviewRegion {
+        x: 2000,
+        y: 1500,
+        width: 1280,
+        height: 800,
+        stride: 1,
+    };
+    let zoom_b = PreviewRegion {
+        x: 2300,
+        y: 1700,
+        width: 1280,
+        height: 800,
+        stride: 1,
+    };
+
+    let t = Instant::now();
+    let _ = photo
+        .preview_region(Rotation::None, None, zoom_a, Some(&no_diff), &cancelled)
+        .unwrap();
+    let base_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+    let cine = |strength| {
+        Engine::new_with_seed(
+            Settings {
+                spatial: SpatialSettings {
+                    camera_diffusion: DiffusionFilterSettings {
+                        enabled: true,
+                        family: DiffusionFilterFamily::CineBloom,
+                        strength,
+                        spatial_scale: 1.0,
+                        halo_warmth: 0.35,
+                    },
+                    ..SpatialSettings::default()
+                },
+                ..Settings::default()
+            },
+            42,
+        )
+        .unwrap()
+    };
+    let fresh_photo = make_photo(6000, 4000);
+    let e1 = cine(0.75);
+    let e2 = cine(1.25);
+
+    let t = Instant::now();
+    let _ = fresh_photo
+        .preview_region(Rotation::None, None, zoom_a, Some(&e1), &cancelled)
+        .unwrap();
+    let cold_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+    let t = Instant::now();
+    let _ = fresh_photo
+        .preview_region(Rotation::None, None, zoom_b, Some(&e1), &cancelled)
+        .unwrap();
+    let pan_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+    let t = Instant::now();
+    let _ = fresh_photo
+        .preview_region(Rotation::None, None, zoom_b, Some(&e2), &cancelled)
+        .unwrap();
+    let strength_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+    let t = Instant::now();
+    let _ = fresh_photo
+        .preview_session(Rotation::None, None, Some(&e1))
+        .unwrap()
+        .region(zoom_a, None, &cancelled)
+        .unwrap();
+    let exact_uncached_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+    println!(
+        "24MP 1:1 1280x800 CineBloom: no_diff={base_ms:.1} ms | multiscale cold={cold_ms:.1} ms, pan={pan_ms:.1} ms, strength={strength_ms:.1} ms | exact_f32_uncached={exact_uncached_ms:.1} ms"
+    );
+
+    // Enlarger-only and dual (camera + enlarger) 1:1 benchmarks on 24MP.
+    let enl = |cam: bool, strength: f64| {
+        Engine::new_with_seed(
+            Settings {
+                spatial: SpatialSettings {
+                    camera_diffusion: DiffusionFilterSettings {
+                        enabled: cam,
+                        family: DiffusionFilterFamily::BlackProMist,
+                        strength: 0.75,
+                        spatial_scale: 1.0,
+                        halo_warmth: 0.3,
+                    },
+                    enlarger_diffusion: DiffusionFilterSettings {
+                        enabled: true,
+                        family: DiffusionFilterFamily::CineBloom,
+                        strength,
+                        spatial_scale: 1.0,
+                        halo_warmth: -0.25,
+                    },
+                    ..SpatialSettings::default()
+                },
+                ..Settings::default()
+            },
+            42,
+        )
+        .unwrap()
+    };
+
+    let enl_photo = make_photo(6000, 4000);
+    let enl1 = enl(false, 0.75);
+    let enl2 = enl(false, 1.25);
+    let t = Instant::now();
+    let _ = enl_photo
+        .preview_region(Rotation::None, None, zoom_a, Some(&enl1), &cancelled)
+        .unwrap();
+    let enl_cold_ms = t.elapsed().as_secs_f64() * 1000.0;
+    let t = Instant::now();
+    let _ = enl_photo
+        .preview_region(Rotation::None, None, zoom_b, Some(&enl1), &cancelled)
+        .unwrap();
+    let enl_pan_ms = t.elapsed().as_secs_f64() * 1000.0;
+    let t = Instant::now();
+    let _ = enl_photo
+        .preview_region(Rotation::None, None, zoom_b, Some(&enl2), &cancelled)
+        .unwrap();
+    let enl_strength_ms = t.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "24MP 1:1 1280x800 Enlarger CineBloom: cold={enl_cold_ms:.1} ms, pan={enl_pan_ms:.1} ms, strength={enl_strength_ms:.1} ms"
+    );
+
+    let dual_photo = make_photo(6000, 4000);
+    let dual1 = enl(true, 0.75);
+    let t = Instant::now();
+    let _ = dual_photo
+        .preview_region(Rotation::None, None, zoom_a, Some(&dual1), &cancelled)
+        .unwrap();
+    let dual_cold_ms = t.elapsed().as_secs_f64() * 1000.0;
+    let t = Instant::now();
+    let _ = dual_photo
+        .preview_region(Rotation::None, None, zoom_b, Some(&dual1), &cancelled)
+        .unwrap();
+    let dual_pan_ms = t.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "24MP 1:1 1280x800 Dual (Cam BPM + Enl CineBloom): cold={dual_cold_ms:.1} ms, pan={dual_pan_ms:.1} ms"
+    );
 }
 #[test]
 fn cgroup_available_memory_accounts_for_reclaimable_file_cache_and_ancestors() {

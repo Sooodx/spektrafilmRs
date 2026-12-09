@@ -89,8 +89,6 @@ struct FrameOutput<'a, Q> {
 }
 
 impl<Q: PixelMap> FrameOutput<'_, Q> {
-    const CHANNELS: usize = Q::Pixel::CHANNEL_COUNT as usize;
-
     #[inline]
     fn write(&self, rgb: Channels, dst: &mut [Subpixel<Q>]) {
         dst.copy_from_slice(self.map.map(rgb).channels());
@@ -102,13 +100,14 @@ impl<Q: PixelMap> FrameOutput<'_, Q> {
         output: &mut [Subpixel<Q>],
     ) -> Result<(), RenderError> {
         let [width, height] = input.info.dims;
+        let channels = usize::from(Q::Pixel::CHANNEL_COUNT);
         let work = Work::Pointwise(height);
         output
-            .par_chunks_exact_mut(width as usize * Self::CHANNELS)
+            .par_chunks_exact_mut(width as usize * channels)
             .enumerate()
             .try_for_each(|(y, row)| {
                 check_cancelled(self.progress.cancelled)?;
-                for (x, dst) in row.chunks_exact_mut(Self::CHANNELS).enumerate() {
+                for (x, dst) in row.chunks_exact_mut(channels).enumerate() {
                     let density = self
                         .engine
                         .develop_negative(input.grid.sample(x as u32, y as u32));
@@ -157,15 +156,16 @@ impl<Q: PixelMap> FrameOutput<'_, Q> {
                 Ok::<_, ()>(())
             })?;
         if let Some(work) = full.camera {
+            let cam_plan = DiffusionPlan::for_in_place(
+                engine.active_camera_diffusion(),
+                plan.pixel_um,
+                dims,
+                dims,
+                diffusion::BoundaryReflect::ALL,
+                DiffusionBudget::full_frame(PrecisionPolicy::ExactF64),
+            );
             work.run(Some(progress), |tick| {
-                diffusion::apply_full_frame_with_progress(
-                    &mut raw,
-                    dims,
-                    engine.active_camera_diffusion(),
-                    plan.pixel_um,
-                    cancelled,
-                    tick,
-                )
+                cam_plan.execute_in_place(&mut raw, cancelled, tick)
             })
             .ok_or(RenderError::Cancelled)?;
         }
@@ -180,15 +180,16 @@ impl<Q: PixelMap> FrameOutput<'_, Q> {
                     engine.map_print_linear_exposure_in_place(&mut raw, cancelled),
                 )
                 .ok_or(RenderError::Cancelled)?;
+            let enl_plan = DiffusionPlan::for_in_place(
+                engine.active_enlarger_diffusion(),
+                plan.pixel_um,
+                dims,
+                dims,
+                diffusion::BoundaryReflect::ALL,
+                DiffusionBudget::full_frame(PrecisionPolicy::ExactF64),
+            );
             work.run(Some(progress), |tick| {
-                diffusion::apply_full_frame_with_progress(
-                    &mut raw,
-                    dims,
-                    engine.active_enlarger_diffusion(),
-                    plan.pixel_um,
-                    cancelled,
-                    tick,
-                )
+                enl_plan.execute_in_place(&mut raw, cancelled, tick)
             })
             .ok_or(RenderError::Cancelled)?;
             SpatialTileStage::PrintRaw(raw)
@@ -202,9 +203,8 @@ impl<Q: PixelMap> FrameOutput<'_, Q> {
             )
             .ok_or(RenderError::Cancelled)?;
         let tile = SpatialTile { rect, stage, glare };
-        let mut rows: Vec<_> = output
-            .chunks_exact_mut(width as usize * Self::CHANNELS)
-            .collect();
+        let channels = usize::from(Q::Pixel::CHANNEL_COUNT);
+        let mut rows: Vec<_> = output.chunks_exact_mut(width as usize * channels).collect();
         self.encode(full.finish, tile, &mut rows, true)
     }
 
@@ -218,8 +218,9 @@ impl<Q: PixelMap> FrameOutput<'_, Q> {
     ) -> Result<(), RenderError> {
         let [width, _] = spatial.dims();
         let [tw, th] = plan.tile_dims;
-        let row_samples = width as usize * Self::CHANNELS;
-        let tile_row_samples = tw as usize * Self::CHANNELS;
+        let channels = usize::from(Q::Pixel::CHANNEL_COUNT);
+        let row_samples = width as usize * channels;
+        let tile_row_samples = tw as usize * channels;
         let tiles_per_band = width.div_ceil(tw) as usize;
         let progress = self.progress;
         let cancelled = progress.cancelled;
@@ -335,6 +336,7 @@ impl<Q: PixelMap> FrameOutput<'_, Q> {
         } else {
             ExportTile::Unsharpened(tile)
         };
+        let channels = usize::from(Q::Pixel::CHANNEL_COUNT);
         let work = Work::Encode(interior.height);
         rows.par_chunks_mut(ROWS_PER_GROUP)
             .enumerate()
@@ -344,7 +346,7 @@ impl<Q: PixelMap> FrameOutput<'_, Q> {
                     check_cancelled(cancelled)?;
                     let y = y0 + dy as u32;
                     for (x, dst) in (interior.x..interior.x + interior.width)
-                        .zip(row.chunks_exact_mut(Self::CHANNELS))
+                        .zip(row.chunks_exact_mut(channels))
                     {
                         let rgb = match &tile {
                             ExportTile::Sharpened(pixels) => self

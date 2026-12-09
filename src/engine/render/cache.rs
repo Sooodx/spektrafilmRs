@@ -1,8 +1,8 @@
 use super::*;
 use crate::engine::DiffusionFilterFamily;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct NegativeKey {
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(in crate::engine) struct NegativeKey {
     film: usize,
     auto_exposure_scale_bits: u64,
     camera_scale_bits: u64,
@@ -10,7 +10,7 @@ pub(super) struct NegativeKey {
     spatial: Option<SpatialNegativeKey>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct SpatialNegativeKey {
     film_format_bits: u64,
     camera_diffusion: Option<(DiffusionFilterFamily, [u64; 3])>,
@@ -20,7 +20,7 @@ struct SpatialNegativeKey {
     grain: Option<GrainNegativeKey>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct GrainNegativeKey {
     sublayers: bool,
     size_bits: u64,
@@ -29,7 +29,7 @@ struct GrainNegativeKey {
 }
 
 impl Engine {
-    pub(super) fn negative_key(&self) -> NegativeKey {
+    pub(in crate::engine) fn negative_key(&self) -> NegativeKey {
         let spatial = self.spatial;
         NegativeKey {
             film: self.film_index,
@@ -74,6 +74,7 @@ pub(crate) struct PreviewCache {
     pub(super) thumbnail: Mutex<CacheSlot<ThumbnailKey, Rgb32FImage>>,
     pub(super) overview: Mutex<CacheSlot<PreviewNegativeKey, Vec<Channels>>>,
     pub(super) detail: Mutex<CacheSlot<DetailNegativeKey, Vec<Channels>>>,
+    pub(super) diffusion: DiffusionCache,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -114,16 +114,21 @@ impl<'e, G: PixelGrid> Preview<'e, G> {
         let Some(engine) = self.engine else {
             return false;
         };
-        stride != 0
-            && tile_side != 0
-            && (self.input.info.pixel_um * f64::from(stride)).is_finite()
-            && SpatialTilePlan::new(
-                self.input.sampling(stride),
-                self.input.info.pixel_um,
-                engine,
-            )
-            .total_pad()
-                >= tile_side / 2
+        if stride == 0
+            || tile_side == 0
+            || !(self.input.info.pixel_um * f64::from(stride)).is_finite()
+        {
+            return false;
+        }
+        let plan = SpatialTilePlan::new_preview(
+            self.input.sampling(stride),
+            self.input.info.pixel_um,
+            engine,
+            true,
+        );
+        plan.total_pad() >= tile_side / 2
+            || (engine.spatial.has_active_camera_diffusion() && plan.camera_pad >= tile_side / 8)
+            || (engine.has_active_enlarger_diffusion() && plan.enlarger_pad >= tile_side / 8)
     }
 
     fn validate_region(&self, request: PreviewRegion) -> Result<(), RenderError> {
@@ -282,7 +287,12 @@ impl<'e, G: PixelGrid> Preview<'e, G> {
             .engine
             .filter(|e| e.has_spatial_effects() || e.unsharp_mask().is_some())
         {
-            let plan = SpatialTilePlan::new(grid, self.input.info.pixel_um, engine);
+            let plan = SpatialTilePlan::new_preview(
+                grid,
+                self.input.info.pixel_um,
+                engine,
+                cache.is_some(),
+            );
             return self.render_spatial_preview(plan, interior, region, engine, cache, cancelled);
         }
         render_linear_display(
@@ -316,7 +326,8 @@ impl<'e, G: PixelGrid> Preview<'e, G> {
                 .collect();
         };
         let grid = self.input.sampling(regions[0].stride);
-        let plan = SpatialTilePlan::new(grid, self.input.info.pixel_um, engine);
+        let plan =
+            SpatialTilePlan::new_preview(grid, self.input.info.pixel_um, engine, cache.is_some());
         let dims = grid.dimensions();
         check_cancelled(cancelled).ok()?;
         let mut images = vec![None; regions.len()];
@@ -458,6 +469,7 @@ fn render_preview_densities<P: Pixel<Subpixel: Send>>(
             [0, 0, width, height],
             [width, height],
             pixel_um,
+            DiffusionBudget::EXPORT_TILE,
             cancelled,
         )?)
     } else {

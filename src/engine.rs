@@ -1140,24 +1140,108 @@ impl Engine {
         spatial::unsharp_padding_px(sigma)
     }
 
-    fn enlarger_diffusion_padding_px(&self, pixel_size_um: f64, full_dims: [u32; 2]) -> u32 {
-        if !self.has_active_enlarger_diffusion() {
-            return 0;
-        }
-        assert!(pixel_size_um.is_finite() && pixel_size_um > 0.0);
-        diffusion::radius_px(self.spatial.enlarger_diffusion, pixel_size_um, full_dims)
-    }
-
     pub fn film_format_mm(&self) -> f64 {
         self.spatial.film_format_mm
     }
 
-    fn camera_diffusion_padding_px(&self, pixel_size_um: f64, full_dims: [u32; 2]) -> u32 {
-        if !self.spatial.has_active_camera_diffusion() {
-            return 0;
+    fn camera_diffusion_source_id(
+        &self,
+        view_tag: u16,
+        native_dims: [u32; 2],
+        origin: SpatialOrigin,
+    ) -> diffusion::DiffusionSourceId {
+        diffusion::DiffusionSourceId {
+            view_tag,
+            native_dims,
+            origin,
+            stage: diffusion::DiffusionStageKey::Camera {
+                film_index: self.film_index,
+                auto_exposure_scale_bits: self.auto_exposure_scale.to_bits(),
+                camera_scale_bits: self.camera_scale.to_bits(),
+            },
         }
-        assert!(pixel_size_um.is_finite() && pixel_size_um > 0.0);
-        diffusion::radius_px(self.spatial.camera_diffusion, pixel_size_um, full_dims)
+    }
+
+    fn enlarger_diffusion_source_id(
+        &self,
+        view_tag: u16,
+        native_dims: [u32; 2],
+        origin: SpatialOrigin,
+        native_pixel_um: f64,
+    ) -> diffusion::DiffusionSourceId {
+        use std::hash::{Hash, Hasher};
+
+        // Two independent deterministic 64-bit hashers (128-bit fingerprint) reusing
+        // `self.negative_key()` plus enlarger exposure fields (excluding enlarger diffusion
+        // settings, paper curve morph, print glare, and scanner settings).
+        struct DualMixer {
+            h1: u64,
+            h2: u64,
+        }
+        impl DualMixer {
+            fn new() -> Self {
+                Self {
+                    h1: 0xcbf2_9ce4_8422_2325,
+                    h2: 0x9e37_79b9_7f4a_7c15,
+                }
+            }
+            #[inline]
+            fn mix_u64(&mut self, v: u64) {
+                self.h1 = (self.h1 ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+                self.h2 = self.h2.wrapping_add(v ^ 0x517c_c1b7_2722_0a95);
+                self.h2 = (self.h2 ^ (self.h2 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                self.h2 ^= self.h2 >> 27;
+            }
+        }
+        impl Hasher for DualMixer {
+            fn write(&mut self, bytes: &[u8]) {
+                let (chunks, rem) = bytes.as_chunks::<8>();
+                for &chunk in chunks {
+                    self.mix_u64(u64::from_le_bytes(chunk));
+                }
+                if !rem.is_empty() {
+                    let mut tail = [0_u8; 8];
+                    tail[..rem.len()].copy_from_slice(rem);
+                    self.mix_u64(u64::from_le_bytes(tail));
+                }
+                self.mix_u64(bytes.len() as u64);
+            }
+            fn finish(&self) -> u64 {
+                self.h1
+            }
+        }
+
+        let mut mixer = DualMixer::new();
+        self.negative_key().hash(&mut mixer);
+        if self.has_active_film_spatial_effects() {
+            mixer.mix_u64(native_pixel_um.to_bits());
+        }
+        if let OutputStage::Print { printer, .. } = &self.output {
+            mixer.mix_u64((printer.paper as *const PaperCalibration) as usize as u64);
+            mixer.mix_u64(printer.print_scale.to_bits());
+            mixer.mix_u64(printer.bw_print_scale.to_bits());
+            mixer.mix_u64(printer.print_normalization.to_bits());
+            for v in printer.raw_preflash {
+                mixer.mix_u64(v.to_bits());
+            }
+            mixer.mix_u64(printer.enlarger.len() as u64);
+            for band in &printer.enlarger {
+                for v in band.dyes {
+                    mixer.mix_u64(v.to_bits());
+                }
+                for v in band.weights {
+                    mixer.mix_u64(v.to_bits());
+                }
+            }
+        }
+        diffusion::DiffusionSourceId {
+            view_tag,
+            native_dims,
+            origin,
+            stage: diffusion::DiffusionStageKey::Enlarger {
+                fingerprint: [mixer.h1, mixer.h2],
+            },
+        }
     }
 
     fn post_camera_spatial_padding_px(&self, pixel_size_um: f64) -> u32 {
@@ -1226,6 +1310,28 @@ impl Engine {
         origin: SpatialOrigin,
         cancelled: &AtomicBool,
     ) -> Option<()> {
+        self.develop_negative_in_place_with_budget(
+            pixels,
+            width,
+            height,
+            pixel_size_um,
+            origin,
+            diffusion::DiffusionBudget::EXPORT_TILE,
+            cancelled,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn develop_negative_in_place_with_budget(
+        &self,
+        pixels: &mut [Channels],
+        width: usize,
+        height: usize,
+        pixel_size_um: f64,
+        origin: SpatialOrigin,
+        diffusion_budget: diffusion::DiffusionBudget,
+        cancelled: &AtomicBool,
+    ) -> Option<()> {
         check_cancelled(cancelled).ok()?;
         assert_eq!(width.checked_mul(height), Some(pixels.len()));
         if pixels.is_empty() || !self.has_active_film_spatial_effects() {
@@ -1234,16 +1340,16 @@ impl Engine {
         self.map_film_raw_exposure_in_place(pixels, cancelled)?;
         assert!(pixel_size_um.is_finite() && pixel_size_um > 0.0);
         if self.spatial.has_active_camera_diffusion() {
-            diffusion::apply_cancellable(
-                pixels,
-                width,
-                height,
+            let dims = [width as u32, height as u32];
+            diffusion::DiffusionPlan::for_in_place(
                 self.spatial.camera_diffusion,
                 pixel_size_um,
-                [width as u32, height as u32],
+                dims,
+                dims,
                 diffusion::BoundaryReflect::ALL,
-                cancelled,
-            )?;
+                diffusion_budget,
+            )
+            .execute_in_place(pixels, cancelled, &mut || {})?;
         }
         spatial::apply_cancellable(
             pixels,
@@ -1318,16 +1424,15 @@ impl Engine {
         // Stage 1: linear film raw + camera diffusion.
         self.map_film_raw_exposure_in_place(&mut pixels, cancelled)?;
         if self.spatial.has_active_camera_diffusion() {
-            diffusion::apply_cancellable(
-                &mut pixels,
-                rw as usize,
-                rh as usize,
+            diffusion::DiffusionPlan::for_in_place(
                 self.spatial.camera_diffusion,
                 pixel_size_um,
                 full_dims,
+                [rw, rh],
                 diffusion::BoundaryReflect::for_tile([rx, ry, rw, rh], full_dims),
-                cancelled,
-            )?;
+                diffusion::DiffusionBudget::EXPORT_TILE,
+            )
+            .execute_in_place(&mut pixels, cancelled, &mut || {})?;
             let keep = self.post_camera_spatial_padding_px(pixel_size_um);
             let nx = ix.saturating_sub(keep).max(rx);
             let ny = iy.saturating_sub(keep).max(ry);
@@ -1570,13 +1675,14 @@ impl Engine {
     /// Expose a developed negative tile through the enlarger, apply enlarger diffusion
     /// on the linear paper irradiance before log10/paper development, and crop to `interior`.
     #[allow(clippy::too_many_arguments)]
-    fn expose_and_diffuse_print_cancellable(
+    fn expose_and_diffuse_print_cancellable_with_budget(
         &self,
         densities: &[Channels],
         padded: [u32; 4],
         interior: [u32; 4],
         full_dims: [u32; 2],
         pixel_size_um: f64,
+        budget: diffusion::DiffusionBudget,
         cancelled: &AtomicBool,
     ) -> Option<Vec<Channels>> {
         check_cancelled(cancelled).ok()?;
@@ -1600,16 +1706,15 @@ impl Engine {
                 Ok::<_, ()>(())
             })
             .ok()?;
-        diffusion::apply_cancellable(
-            &mut raw,
-            rw as usize,
-            rh as usize,
+        diffusion::DiffusionPlan::for_in_place(
             self.active_enlarger_diffusion(),
             pixel_size_um,
             full_dims,
+            [rw, rh],
             diffusion::BoundaryReflect::for_tile(padded, full_dims),
-            cancelled,
-        )?;
+            budget,
+        )
+        .execute_in_place(&mut raw, cancelled, &mut || {})?;
         if padded == interior {
             return Some(raw);
         }
@@ -1620,6 +1725,28 @@ impl Engine {
             (iy - ry) as usize,
             iw as usize,
             ih as usize,
+            cancelled,
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn expose_and_diffuse_print_cancellable(
+        &self,
+        densities: &[Channels],
+        padded: [u32; 4],
+        interior: [u32; 4],
+        full_dims: [u32; 2],
+        pixel_size_um: f64,
+        cancelled: &AtomicBool,
+    ) -> Option<Vec<Channels>> {
+        self.expose_and_diffuse_print_cancellable_with_budget(
+            densities,
+            padded,
+            interior,
+            full_dims,
+            pixel_size_um,
+            diffusion::DiffusionBudget::EXPORT_TILE,
             cancelled,
         )
     }
@@ -1653,6 +1780,7 @@ impl Engine {
         interior: [u32; 4],
         full_dims: [u32; 2],
         pixel_size_um: f64,
+        budget: diffusion::DiffusionBudget,
         cancelled: &AtomicBool,
     ) -> Option<Vec<Channels>> {
         match std::sync::Arc::try_unwrap(densities) {
@@ -1662,16 +1790,15 @@ impl Engine {
                 let [ix, iy, iw, ih] = interior;
                 assert_eq!((rw as usize).checked_mul(rh as usize), Some(raw.len()));
                 self.map_print_linear_exposure_in_place(&mut raw, cancelled)?;
-                diffusion::apply_cancellable(
-                    &mut raw,
-                    rw as usize,
-                    rh as usize,
+                diffusion::DiffusionPlan::for_in_place(
                     self.active_enlarger_diffusion(),
                     pixel_size_um,
                     full_dims,
+                    [rw, rh],
                     diffusion::BoundaryReflect::for_tile(padded, full_dims),
-                    cancelled,
-                )?;
+                    budget,
+                )
+                .execute_in_place(&mut raw, cancelled, &mut || {})?;
                 if padded == interior {
                     return Some(raw);
                 }
@@ -1685,12 +1812,13 @@ impl Engine {
                     cancelled,
                 )
             }
-            Err(shared) => self.expose_and_diffuse_print_cancellable(
+            Err(shared) => self.expose_and_diffuse_print_cancellable_with_budget(
                 &shared,
                 padded,
                 interior,
                 full_dims,
                 pixel_size_um,
+                budget,
                 cancelled,
             ),
         }

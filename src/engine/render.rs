@@ -5,7 +5,10 @@ use super::{
     Channels, CropRect, Engine, OutputColorSpace, OutputTransform, SpatialOrigin, check_cancelled,
     crop_channels,
     diffusion::{
-        self, MAX_CACHED_SAMPLE_BLOCKS, OLS_TILE_HEIGHT, OLS_TILE_SIDE, SAMPLE_BLOCK_SIDE,
+        self, CoarseInput, DiffusionBudget, DiffusionCache, DiffusionError, DiffusionMode,
+        DiffusionPlan, DiffusionSource, DiffusionSpec, FarFieldContext, InternalBlockCache,
+        MAX_CACHED_SAMPLE_BLOCKS, OLS_TILE_HEIGHT, OLS_TILE_SIDE, PrecisionPolicy,
+        SAMPLE_BLOCK_SIDE,
     },
     encode_scan, encode_srgb,
     spatial::{self, GlareField, apply_unsharp_mask_cancellable},
@@ -38,7 +41,7 @@ use plan::SpatialTilePlan;
 pub(crate) use preview::Preview;
 pub use preview::PreviewRegion;
 pub(crate) use progress::ProgressUpdate;
-use scratch::{BlockSampleCache, SampleBlockEntry, TileSampleCaches};
+use scratch::TileSampleCaches;
 use tile::{SpatialTile, SpatialTileStage};
 
 type Raster<P> = ImageBuffer<P, Vec<<P as Pixel>::Subpixel>>;
