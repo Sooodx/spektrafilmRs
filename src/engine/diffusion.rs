@@ -23,7 +23,7 @@ use fft::{
     next_smooth_even, transpose_cols_to_strip, transpose_strip_to_cols,
 };
 pub(super) use multiscale::{
-    CoarseInput, DiffusionCache, DiffusionSourceId, DiffusionStageKey, FarFieldContext,
+    CoarseInput, DiffusionCache, DiffusionSourceId, DiffusionStageKey, FarFieldContext, L1_FACTOR,
 };
 
 pub(super) const STRIP_ROWS: usize = 128;
@@ -107,6 +107,9 @@ pub(super) struct DiffusionSpec {
 #[derive(Debug)]
 pub(super) enum DiffusionError {
     Cancelled,
+    F32Range,
+    OutOfBudget,
+    InvalidPlan,
     SourceIo(io::Error),
 }
 
@@ -121,16 +124,49 @@ pub(super) trait DiffusionSource: Sync {
         cancelled: &AtomicBool,
     ) -> Result<(), DiffusionError>;
 
+    /// Optical diffusion preserves signed finite exposure; invalid samples are treated as zero.
+    fn fill_finite_rect(
+        &self,
+        rect: [u32; 4],
+        dst: &mut [Channels],
+        cancelled: &AtomicBool,
+    ) -> Result<(), DiffusionError> {
+        self.fill_rect(rect, dst, cancelled)?;
+        sanitize_exposure(dst, cancelled)
+    }
+
     /// `true` when sampling is expensive (e.g., on-demand film spatial development or
     /// disk scratch reads) and benefits from internal block caching during OLS.
     fn is_expensive(&self) -> bool {
         false
     }
 
+    /// Extra memory used by the source while filling a rectangle (excluding `dst`).
+    fn fill_scratch_bytes(&self, _dims: [u32; 2]) -> u64 {
+        0
+    }
+
     /// Maximum adjacent horizontal blocks to coalesce on a cache miss when `is_expensive()`.
     fn max_coalesce_blocks(&self) -> u32 {
         1
     }
+}
+
+fn finite_exposure(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+fn sanitize_exposure(
+    pixels: &mut [Channels],
+    cancelled: &AtomicBool,
+) -> Result<(), DiffusionError> {
+    for chunk in pixels.chunks_mut(4096) {
+        check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
+        for pixel in chunk {
+            *pixel = pixel.map(finite_exposure);
+        }
+    }
+    Ok(())
 }
 
 struct SampleBlockEntry {
@@ -248,7 +284,7 @@ impl InternalBlockCache {
                     let bh = (fh - y0).min(SAMPLE_BLOCK_SIDE);
                     let strip_w = x1 - x0;
                     let mut strip_raw = vec![[0.0; 3]; strip_w as usize * bh as usize];
-                    source.fill_rect([x0, y0, strip_w, bh], &mut strip_raw, cancelled)?;
+                    source.fill_finite_rect([x0, y0, strip_w, bh], &mut strip_raw, cancelled)?;
 
                     if bx_end - bx == 1 {
                         self.entries.push(SampleBlockEntry {
@@ -914,30 +950,120 @@ impl<T: FftScalar> PsfSpectrum<T> {
     }
 }
 
+/// A shared admission limit for payloads (including evicted but borrowed values)
+/// and in-flight working buffers. Admission never waits for memory.
+struct ByteQuota {
+    limit: u64,
+    used: std::sync::atomic::AtomicU64,
+}
+
+impl ByteQuota {
+    fn new(limit: u64) -> Arc<Self> {
+        Arc::new(Self {
+            limit,
+            used: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    fn reserve(self: &Arc<Self>, bytes: u64) -> Option<ByteReservation> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.used
+            .fetch_update(Relaxed, Relaxed, |used| {
+                used.checked_add(bytes).filter(|&total| total <= self.limit)
+            })
+            .ok()?;
+        Some(ByteReservation {
+            quota: Arc::clone(self),
+            bytes,
+        })
+    }
+}
+
+struct ByteReservation {
+    quota: Arc<ByteQuota>,
+    bytes: u64,
+}
+
+impl ByteReservation {
+    fn retain(&mut self, bytes: u64) {
+        self.quota
+            .used
+            .fetch_sub(self.bytes - bytes, std::sync::atomic::Ordering::Relaxed);
+        self.bytes = bytes;
+    }
+}
+
+impl Drop for ByteReservation {
+    fn drop(&mut self) {
+        self.retain(0);
+    }
+}
+
+struct CacheValue<V> {
+    data: V,
+    _reservation: ByteReservation,
+}
+
+impl<V> std::ops::Deref for CacheValue<V> {
+    type Target = V;
+
+    fn deref(&self) -> &V {
+        &self.data
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CacheFootprint {
+    payload: u64,
+    peak: u64,
+}
+
+impl CacheFootprint {
+    fn new(payload: u64, scratch: u64) -> Self {
+        Self {
+            payload,
+            peak: payload.saturating_add(scratch),
+        }
+    }
+}
+
 /// Rayon-safe single-flight fixed-slot LRU cache shared by `PsfCache` and `DiffusionCache`.
 /// Never computes under the mutex and never parks a Rayon worker on an in-flight leader.
 struct SingleFlightCache<K: Copy + Eq, V, const SLOTS: usize> {
     state: Mutex<SingleFlightState<K, V, SLOTS>>,
     ready: Condvar,
-    max_entry_bytes: usize,
+    max_entry_bytes: u64,
 }
 
 struct SingleFlightState<K, V, const SLOTS: usize> {
-    slots: [Option<(K, Arc<V>)>; SLOTS],
+    slots: [Option<(K, Arc<CacheValue<V>>)>; SLOTS],
     in_flight: Vec<K>,
+    latest_build: u64,
 }
 
 impl<K: Copy + Eq, V, const SLOTS: usize> SingleFlightState<K, V, SLOTS> {
-    fn lookup(&mut self, key: K) -> Option<Arc<V>> {
+    fn lookup(&mut self, key: K) -> Option<Arc<CacheValue<V>>> {
         let index = self
             .slots
             .iter()
             .position(|slot| slot.as_ref().is_some_and(|(k, _)| *k == key))?;
-        self.slots.swap(0, index);
+        self.slots[..=index].rotate_right(1);
         self.slots[0].as_ref().map(|(_, v)| Arc::clone(v))
     }
 
-    fn insert(&mut self, key: K, value: Arc<V>) {
+    fn evict_idle(&mut self) -> bool {
+        let Some(index) = self.slots.iter().rposition(|slot| {
+            slot.as_ref()
+                .is_some_and(|(_, value)| Arc::strong_count(value) == 1)
+        }) else {
+            return false;
+        };
+        self.slots[index..].rotate_left(1);
+        self.slots[SLOTS - 1] = None;
+        true
+    }
+
+    fn insert(&mut self, key: K, value: Arc<CacheValue<V>>) {
         for i in (1..SLOTS).rev() {
             self.slots[i] = self.slots[i - 1].take();
         }
@@ -971,11 +1097,12 @@ impl<K: Copy + Eq, V, const SLOTS: usize> Drop for SingleFlightGuard<'_, K, V, S
 }
 
 impl<K: Copy + Eq, V, const SLOTS: usize> SingleFlightCache<K, V, SLOTS> {
-    const fn new(max_entry_bytes: usize) -> Self {
+    const fn new(max_entry_bytes: u64) -> Self {
         Self {
             state: Mutex::new(SingleFlightState {
                 slots: [const { None }; SLOTS],
                 in_flight: Vec::new(),
+                latest_build: 0,
             }),
             ready: Condvar::new(),
             max_entry_bytes,
@@ -983,49 +1110,71 @@ impl<K: Copy + Eq, V, const SLOTS: usize> SingleFlightCache<K, V, SLOTS> {
     }
 
     #[cfg(test)]
-    fn lookup(&self, key: K) -> Option<Arc<V>> {
+    fn lookup(&self, key: K) -> Option<Arc<CacheValue<V>>> {
         self.state.lock().unwrap().lookup(key)
     }
 
-    fn get_or_try_compute<E>(
+    fn evict_idle(&self) {
+        let mut state = self.state.lock().unwrap();
+        while state.evict_idle() {}
+    }
+
+    fn get_or_try_compute(
         &self,
         key: K,
         cancelled: &AtomicBool,
-        cancel_err: impl Fn() -> E,
-        bytes_of: impl Fn(&V) -> usize,
-        mut compute: impl FnMut() -> Result<V, E>,
-    ) -> Result<Arc<V>, E> {
+        quota: &Arc<ByteQuota>,
+        footprint: CacheFootprint,
+        compute: impl FnOnce() -> Result<V, DiffusionError>,
+    ) -> Result<Arc<CacheValue<V>>, DiffusionError> {
+        let check = || check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled);
+        let build = |mut reservation: ByteReservation| {
+            check()?;
+            let data = compute()?;
+            check()?;
+            reservation.retain(footprint.payload);
+            Ok(Arc::new(CacheValue {
+                data,
+                _reservation: reservation,
+            }))
+        };
         loop {
-            if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err(cancel_err());
-            }
+            check()?;
             let mut state = self.state.lock().unwrap();
+            check()?;
             if let Some(value) = state.lookup(key) {
                 return Ok(value);
             }
-            if state.in_flight.contains(&key) {
-                // A Rayon leader can run another tile while joining its FFT tasks.
-                // Blocking that tile on the leader would deadlock the same worker.
-                if rayon::current_thread_index().is_some() {
-                    drop(state);
-                    return compute().map(Arc::new);
-                }
-                while state.in_flight.contains(&key) {
-                    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-                        return Err(cancel_err());
-                    }
-                    let (next_state, _) = self
-                        .ready
+            let already_building = state.in_flight.contains(&key);
+            if already_building && rayon::current_thread_index().is_none() {
+                // Recheck cancellation and readiness together after waking.
+                drop(
+                    self.ready
                         .wait_timeout(state, Duration::from_millis(20))
-                        .unwrap();
-                    state = next_state;
-                    if let Some(value) = state.lookup(key) {
-                        return Ok(value);
-                    }
-                }
+                        .unwrap(),
+                );
                 continue;
             }
+            if footprint.peak > quota.limit {
+                return Err(DiffusionError::OutOfBudget);
+            }
+            let reservation = loop {
+                if let Some(reservation) = quota.reserve(footprint.peak) {
+                    break reservation;
+                }
+                if !state.evict_idle() {
+                    return Err(DiffusionError::OutOfBudget);
+                }
+            };
+            if already_building {
+                // Joining a leader from a Rayon worker can deadlock. Build a
+                // private value only if both builds can fit; never publish it.
+                drop(state);
+                return build(reservation);
+            }
             state.in_flight.push(key);
+            state.latest_build = state.latest_build.wrapping_add(1);
+            let generation = state.latest_build;
             drop(state);
 
             let mut guard = SingleFlightGuard {
@@ -1033,25 +1182,16 @@ impl<K: Copy + Eq, V, const SLOTS: usize> SingleFlightCache<K, V, SLOTS> {
                 key,
                 active: true,
             };
-            let computed = compute()?;
-            if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err(cancel_err());
-            }
-            let value = Arc::new(computed);
+            let value = build(reservation)?;
             let mut state = self.state.lock().unwrap();
-            state.remove_in_flight(key);
-            guard.active = false;
-            if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-                self.ready.notify_all();
-                return Err(cancel_err());
-            }
-            if let Some(existing) = state.lookup(key) {
-                self.ready.notify_all();
-                return Ok(existing);
-            }
-            if bytes_of(&value) <= self.max_entry_bytes {
+            check()?;
+            if footprint.payload <= self.max_entry_bytes
+                && (SLOTS != 1 || state.latest_build == generation)
+            {
                 state.insert(key, Arc::clone(&value));
             }
+            state.remove_in_flight(key);
+            guard.active = false;
             self.ready.notify_all();
             return Ok(value);
         }
@@ -1060,6 +1200,7 @@ impl<K: Copy + Eq, V, const SLOTS: usize> SingleFlightCache<K, V, SLOTS> {
 
 struct PsfCache<T: FftScalar> {
     inner: SingleFlightCache<PsfCacheKey, PsfSpectrum<T>, 2>,
+    quota: std::sync::OnceLock<Arc<ByteQuota>>,
 }
 
 impl<T: FftScalar> Default for PsfCache<T> {
@@ -1073,7 +1214,8 @@ impl<T: FftScalar> PsfCache<T> {
 
     const fn new() -> Self {
         Self {
-            inner: SingleFlightCache::new(Self::MAX_ENTRY_BYTES),
+            inner: SingleFlightCache::new(Self::MAX_ENTRY_BYTES as u64),
+            quota: std::sync::OnceLock::new(),
         }
     }
 
@@ -1082,7 +1224,7 @@ impl<T: FftScalar> PsfCache<T> {
     }
 
     #[cfg(test)]
-    fn lookup(&self, key: PsfCacheKey) -> Option<Arc<PsfSpectrum<T>>> {
+    fn lookup(&self, key: PsfCacheKey) -> Option<Arc<CacheValue<PsfSpectrum<T>>>> {
         self.inner.lookup(key)
     }
 
@@ -1090,15 +1232,33 @@ impl<T: FftScalar> PsfCache<T> {
         &self,
         key: PsfCacheKey,
         cancelled: &AtomicBool,
-        mut compute: impl FnMut() -> Option<PsfSpectrum<T>>,
-    ) -> Option<Arc<PsfSpectrum<T>>> {
+        compute: impl FnOnce() -> Option<PsfSpectrum<T>>,
+    ) -> Option<Arc<CacheValue<PsfSpectrum<T>>>> {
+        let channels = if (family_shape(key.family).halo_warmth_base
+            + f64::from_bits(key.halo_warmth))
+        .clamp(-1.5, 1.5)
+            == 0.0
+        {
+            1
+        } else {
+            3
+        };
+        let half_w = (key.nx / 2 + 1) as u64;
+        let scalar = size_of::<T>() as u64;
+        let payload = channels * half_w * key.ny as u64 * scalar;
+        let scratch = half_w * (key.nx.min(key.ny) / 2 + 1) as u64 * scalar
+            + fft_task_bytes(key.nx as u64, key.ny as u64, scalar);
         self.inner
             .get_or_try_compute(
                 key,
                 cancelled,
-                || (),
-                PsfSpectrum::bytes,
-                || compute().ok_or(()),
+                self.quota.get_or_init(|| ByteQuota::new(128 << 20)),
+                CacheFootprint::new(payload, scratch),
+                || {
+                    let value = compute().ok_or(DiffusionError::Cancelled)?;
+                    debug_assert_eq!(payload, value.bytes() as u64);
+                    Ok(value)
+                },
             )
             .ok()
     }
@@ -1124,7 +1284,7 @@ impl HasPsfCache for f64 {
 }
 
 enum PsfSource<T: FftScalar> {
-    Spectrum(Arc<PsfSpectrum<T>>),
+    Spectrum(Arc<CacheValue<PsfSpectrum<T>>>),
     Uncached {
         inv_norm: [f64; 3],
         row_spectra: Vec<T>,
@@ -1147,6 +1307,10 @@ impl<T: HasPsfCache> PsfSource<T> {
         T::global_psf_cache()
             .get_or_compute(key, cancelled, || PsfSpectrum::new(kernel, plan, cancelled))
             .map(Self::Spectrum)
+            .or_else(|| {
+                check_cancelled(cancelled).ok()?;
+                Self::uncached(kernel, plan, cancelled)
+            })
     }
 
     fn uncached(
@@ -1190,6 +1354,11 @@ impl<T: HasPsfCache> PsfSource<T> {
     }
 }
 
+fn fft_task_bytes(nx: u64, ny: u64, scalar: u64) -> u64 {
+    // Largest row/column task: real row plus two complex work vectors.
+    rayon::current_num_threads() as u64 * (nx * scalar + 4 * nx.max(ny) * scalar)
+}
+
 fn direct_fft_working_bytes(
     buf_w: usize,
     buf_h: usize,
@@ -1216,8 +1385,7 @@ fn direct_fft_working_bytes(
     } else {
         even_rows + row_strip
     };
-    let thread_scratch =
-        rayon::current_num_threads() as u64 * (nx * real_bytes + 2 * nx.max(ny) * complex_bytes);
+    let thread_scratch = fft_task_bytes(nx, ny, real_bytes);
     let plan_bytes = if precision.is_f32() {
         FftPlan2d::<f32>::scratch_bytes(nx, ny)
     } else {
@@ -1252,9 +1420,16 @@ enum PlanKind {
 #[derive(Clone, Copy, Debug)]
 enum Strategy {
     Inactive,
-    DirectFft { radius: u32 },
-    PartitionedOls { radius: u32 },
-    Multiscale(multiscale::MultiscaleSplit),
+    DirectFft {
+        radius: u32,
+    },
+    PartitionedOls {
+        radius: u32,
+    },
+    Multiscale {
+        split: multiscale::MultiscaleSplit,
+        cold_peak: u64,
+    },
 }
 
 /// Unified single-strategy plan for optical diffusion (windowed pull or in-place).
@@ -1267,6 +1442,7 @@ pub(super) struct DiffusionPlan {
     full_dims: [u32; 2],
     out_rect: [u32; 4],
     budget: DiffusionBudget,
+    bounded_preview: bool,
     kind: PlanKind,
     strategy: Strategy,
 }
@@ -1275,23 +1451,16 @@ impl DiffusionPlan {
     const SMALL_EXACT_F64_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
 
     pub(super) fn for_window(spec: DiffusionSpec) -> Self {
+        Self::for_window_with_coarse_transform(spec, 0)
+    }
+
+    pub(super) fn for_window_with_coarse_transform(spec: DiffusionSpec, coarse_bytes: u64) -> Self {
         let [_, _, width, height] = spec.out_rect;
         let mut budget = spec.budget;
         let strategy = if width == 0 || height == 0 || !spec.settings.is_active() {
             Strategy::Inactive
-        } else if let DiffusionMode::MultiscalePreview {
-            native_dims,
-            native_pixel_um,
-            stride,
-        } = spec.mode
-            && let Some(split) = multiscale::MultiscaleSplit::plan(
-                spec.settings,
-                native_pixel_um,
-                native_dims,
-                stride,
-            )
-        {
-            Strategy::Multiscale(split)
+        } else if let Some(multiscale) = Self::resolve_multiscale(spec, coarse_bytes) {
+            multiscale
         } else {
             let radius = radius_px(spec.settings, spec.pixel_um, spec.full_dims);
             if radius == 0 {
@@ -1310,9 +1479,42 @@ impl DiffusionPlan {
             full_dims: spec.full_dims,
             out_rect: spec.out_rect,
             budget,
+            bounded_preview: spec.budget.precision.is_f32(),
             kind: PlanKind::Window,
             strategy,
         }
+    }
+
+    fn resolve_multiscale(spec: DiffusionSpec, coarse_bytes: u64) -> Option<Strategy> {
+        let DiffusionMode::MultiscalePreview {
+            native_dims,
+            native_pixel_um,
+            stride,
+        } = spec.mode
+        else {
+            return None;
+        };
+        if !spec.budget.precision.is_f32()
+            || stride == 0
+            || native_dims.map(|d| d.div_ceil(stride)) != spec.full_dims
+            || native_pixel_um * f64::from(stride) != spec.pixel_um
+        {
+            return None;
+        }
+        let split =
+            multiscale::MultiscaleSplit::plan(spec.settings, native_pixel_um, native_dims, stride)?;
+        if !split.entries_fit() {
+            return None;
+        }
+        let cold_peak = split.cold_peak_bytes(coarse_bytes);
+        let [_, _, w, h] = spec.out_rect;
+        let near = split.near_peak_bytes([w, h], spec.full_dims, 0);
+        let limit = spec
+            .budget
+            .scratch_bytes
+            .min(PREVIEW_DIRECT_FFT_BUDGET_BYTES);
+        (split.peak_bytes(cold_peak, near) <= limit)
+            .then_some(Strategy::Multiscale { split, cold_peak })
     }
 
     pub(super) fn for_in_place(
@@ -1343,6 +1545,7 @@ impl DiffusionPlan {
             full_dims,
             out_rect: [0, 0, width, height],
             budget,
+            bounded_preview: false,
             kind: PlanKind::InPlace { reflect },
             strategy,
         }
@@ -1376,7 +1579,7 @@ impl DiffusionPlan {
     }
 
     pub(super) fn is_multiscale(self) -> bool {
-        matches!(self.strategy, Strategy::Multiscale(_))
+        matches!(self.strategy, Strategy::Multiscale { .. })
     }
 
     pub(super) fn uses_ols(self) -> bool {
@@ -1387,7 +1590,7 @@ impl DiffusionPlan {
         match self.strategy {
             Strategy::Inactive => 0,
             Strategy::DirectFft { radius } | Strategy::PartitionedOls { radius } => radius,
-            Strategy::Multiscale(split) => split.near_radius_px,
+            Strategy::Multiscale { split, .. } => split.near_radius_px,
         }
     }
 
@@ -1425,7 +1628,7 @@ impl DiffusionPlan {
                 )
             }
             (PlanKind::InPlace { .. }, Strategy::PartitionedOls { .. }) => 1,
-            (_, Strategy::Multiscale(split)) => split.progress_steps(height_u),
+            (_, Strategy::Multiscale { split, .. }) => split.progress_steps(height_u),
         }
     }
 
@@ -1442,21 +1645,19 @@ impl DiffusionPlan {
         };
         let shared = effective_warmth(self.settings) == 0.0;
         match self.strategy {
-            Strategy::Inactive | Strategy::Multiscale(_) => 0,
+            Strategy::Inactive | Strategy::Multiscale { .. } => 0,
             Strategy::DirectFft { radius } => {
                 let r = radius as usize;
                 let [buf_w, buf_h] = reflect.padded_dims([width as usize, height as usize], r);
                 direct_fft_working_bytes(buf_w, buf_h, r, shared, self.budget.precision)
             }
-            Strategy::PartitionedOls { radius } => {
-                ols::working_bytes(
-                    width,
-                    height,
-                    radius as usize,
-                    shared,
-                    self.budget.precision.is_f32(),
-                ) + u64::from(width) * u64::from(height) * size_of::<f64>() as u64
-            }
+            Strategy::PartitionedOls { radius } => ols::in_place_working_bytes(
+                width,
+                height,
+                radius as usize,
+                shared,
+                self.budget.precision.is_f32(),
+            ),
         }
     }
 
@@ -1515,26 +1716,10 @@ impl DiffusionPlan {
                         blocks.max(MAX_CACHED_SAMPLE_BLOCKS as u64),
                     )
             }
-            Strategy::Multiscale(split) => {
-                if split.near_mask == 0 || split.near_radius_px == 0 {
-                    return window_fill_bytes;
-                }
-                let r = split.near_radius_px as usize;
-                let direct = direct_fft_working_bytes(
-                    width as usize + 2 * r,
-                    height as usize + 2 * r,
-                    r,
-                    shared,
-                    PrecisionPolicy::PreviewF32,
-                );
-                let halo = [
-                    width.saturating_add(2 * split.near_radius_px),
-                    height.saturating_add(2 * split.near_radius_px),
-                ];
-                let clipped_w = u64::from(halo[0].min(self.full_dims[0]));
-                let clipped_h = u64::from(halo[1].min(self.full_dims[1]));
-                direct.max(window_fill_bytes) + clipped_w * clipped_h * size_of::<Channels>() as u64
-            }
+            Strategy::Multiscale { split, cold_peak } => split.peak_bytes(
+                cold_peak,
+                split.near_peak_bytes([width, height], self.full_dims, window_fill_bytes),
+            ),
         }
     }
 
@@ -1557,34 +1742,56 @@ impl DiffusionPlan {
         cancelled: &AtomicBool,
         on_step: &mut dyn FnMut(),
     ) -> Result<Vec<Channels>, DiffusionError> {
-        if let Strategy::Multiscale(split) = self.strategy {
-            debug_assert!(
-                far_field.is_some(),
-                "Multiscale DiffusionPlan requires FarFieldContext"
-            );
-            if let Some(far_ctx) = far_field {
-                return multiscale::execute_multiscale_windowed(
-                    self.out_rect,
-                    self.settings,
-                    self.pixel_um,
-                    self.full_dims,
-                    split,
-                    source,
-                    &far_ctx,
-                    cancelled,
-                    on_step,
-                );
+        if !matches!(self.kind, PlanKind::Window) {
+            return Err(DiffusionError::InvalidPlan);
+        }
+        if let Strategy::Multiscale { split, cold_peak } = self.strategy {
+            let far_ctx = far_field.ok_or(DiffusionError::InvalidPlan)?;
+            if far_ctx.source_id.native_dims != split.native_dims {
+                return Err(DiffusionError::InvalidPlan);
             }
-            // Defensive fallback if a caller omits far_field in release builds.
-            let exact = Self::for_window(DiffusionSpec {
-                settings: self.settings,
-                pixel_um: self.pixel_um,
-                full_dims: self.full_dims,
-                out_rect: self.out_rect,
-                mode: DiffusionMode::Exact,
-                budget: self.budget,
-            });
-            return exact.execute_windowed(source, None, cache, cancelled, on_step);
+            let near_dims =
+                split.near_source_dims([self.out_rect[2], self.out_rect[3]], self.full_dims);
+            let fill = source.fill_scratch_bytes(near_dims);
+            let near_peak =
+                split.near_peak_bytes([self.out_rect[2], self.out_rect[3]], self.full_dims, fill);
+            if split.peak_bytes(cold_peak, near_peak) > self.budget.scratch_bytes {
+                return Err(DiffusionError::OutOfBudget);
+            }
+            return multiscale::execute_multiscale_windowed(
+                self.out_rect,
+                self.settings,
+                self.pixel_um,
+                self.full_dims,
+                split,
+                source,
+                &far_ctx,
+                [cold_peak, near_peak],
+                cancelled,
+                on_step,
+            );
+        }
+        if self.bounded_preview && self.is_active() {
+            let [_, _, w, h] = self.out_rect;
+            let expensive = source.is_expensive();
+            let fill_dims = if expensive {
+                [
+                    SAMPLE_BLOCK_SIDE.saturating_mul(source.max_coalesce_blocks()),
+                    SAMPLE_BLOCK_SIDE,
+                ]
+            } else {
+                [
+                    w.saturating_add(2 * self.local_pad_px()),
+                    h.saturating_add(2 * self.local_pad_px()),
+                ]
+            };
+            let clipped = std::array::from_fn(|i| fill_dims[i].min(self.full_dims[i]));
+            let fill = source.fill_scratch_bytes(clipped);
+            let working = self.windowed_scratch_bytes(fill, expensive);
+            let out = u64::from(w) * u64::from(h) * size_of::<Channels>() as u64;
+            if working.saturating_add(out) > self.budget.scratch_bytes {
+                return Err(DiffusionError::OutOfBudget);
+            }
         }
         let mut local_cache;
         let cache = match cache {
@@ -1712,7 +1919,7 @@ impl DiffusionPlan {
             )?)
         } else {
             let mut pixels = vec![[0.0; 3]; span_w as usize * span_h as usize];
-            source.fill_rect([min_x, min_y, span_w, span_h], &mut pixels, cancelled)?;
+            source.fill_finite_rect([min_x, min_y, span_w, span_h], &mut pixels, cancelled)?;
             HaloData::Contiguous {
                 min_x,
                 min_y,
@@ -1860,6 +2067,7 @@ impl DiffusionPlan {
         else {
             return Some(());
         };
+        sanitize_exposure(pixels, cancelled).ok()?;
         if self.uses_ols() {
             let inv_norm = kernel.normalization::<3>(cancelled)?;
             match self.budget.precision {
@@ -2422,6 +2630,14 @@ mod tests {
             let waiter = scope.spawn(|| {
                 cache
                     .get_or_compute(recovery_key, &cancel_waiter, || {
+                        let kernel = DiffusionKernel::new(
+                            DiffusionFilterSettings {
+                                family: DiffusionFilterFamily::CineBloom,
+                                ..settings
+                            },
+                            pixel_um,
+                            dims,
+                        )?;
                         PsfSpectrum::new(&kernel, &plan, &cancel_waiter)
                     })
                     .unwrap()
@@ -2454,6 +2670,105 @@ mod tests {
             for other in &results[1..] {
                 assert!(Arc::ptr_eq(&results[0], other));
             }
+        });
+    }
+
+    #[test]
+    fn single_flight_quota_counts_evicted_readers_and_entry_boundary() {
+        let capacity = 16;
+        let quota = ByteQuota::new(capacity);
+        let cache = SingleFlightCache::<u32, Vec<u8>, 1>::new(capacity);
+        let cancelled = AtomicBool::new(false);
+        let load = |key, bytes| {
+            cache.get_or_try_compute(
+                key,
+                &cancelled,
+                &quota,
+                CacheFootprint::new(bytes, 0),
+                || Ok(vec![0; bytes as usize]),
+            )
+        };
+        for size in [capacity - 1, capacity] {
+            let value = load(1, size).unwrap();
+            assert_eq!(value.len() as u64, size);
+            assert!(Arc::ptr_eq(&value, &cache.lookup(1).unwrap()));
+            drop(value);
+            cache.evict_idle();
+        }
+        assert!(matches!(
+            load(1, capacity + 1),
+            Err(DiffusionError::OutOfBudget)
+        ));
+        let old = load(2, 8).unwrap();
+        let new = load(3, 8).unwrap();
+        assert!(cache.lookup(2).is_none());
+        assert_eq!(old.len(), 8);
+        assert!(matches!(load(4, 1), Err(DiffusionError::OutOfBudget)));
+        drop(old);
+        assert!(load(4, 1).is_ok());
+        assert_eq!(new.len(), 8);
+        drop(new);
+        cache.evict_idle();
+        assert_eq!(quota.used.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn single_flight_admits_different_keys_by_peak_and_does_not_publish_stale_builds() {
+        use std::sync::mpsc;
+        let quota = ByteQuota::new(16);
+        let cache = SingleFlightCache::<u32, u32, 1>::new(12);
+        let cancelled = AtomicBool::new(false);
+        let (started, running) = mpsc::channel();
+        let (resume, finish) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let (shared_cache, shared_quota, token) = (&cache, &quota, &cancelled);
+            let leader = scope.spawn(move || {
+                shared_cache.get_or_try_compute(
+                    1,
+                    token,
+                    shared_quota,
+                    CacheFootprint::new(4, 8),
+                    || {
+                        started.send(()).unwrap();
+                        finish.recv().unwrap();
+                        Ok(1)
+                    },
+                )
+            });
+            running.recv().unwrap();
+            let disallowed =
+                cache.get_or_try_compute(2, &cancelled, &quota, CacheFootprint::new(4, 1), || {
+                    panic!("over-quota build")
+                });
+            assert!(matches!(disallowed, Err(DiffusionError::OutOfBudget)));
+            let worker = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap();
+            let bypass_cancelled = AtomicBool::new(false);
+            let bypass = worker.install(|| {
+                cache.get_or_try_compute(
+                    1,
+                    &bypass_cancelled,
+                    &quota,
+                    CacheFootprint::new(4, 0),
+                    || {
+                        bypass_cancelled.store(true, Ordering::Relaxed);
+                        Ok(0)
+                    },
+                )
+            });
+            assert!(matches!(bypass, Err(DiffusionError::Cancelled)));
+            assert!(cache.lookup(1).is_none());
+            let newer = cache
+                .get_or_try_compute(2, &cancelled, &quota, CacheFootprint::new(4, 0), || Ok(2))
+                .unwrap();
+            resume.send(()).unwrap();
+            let older = leader.join().unwrap().unwrap();
+            assert_eq!(older.data, 1);
+            assert_eq!(newer.data, 2);
+            assert!(Arc::ptr_eq(&cache.lookup(2).unwrap(), &newer));
+            assert!(cache.lookup(1).is_none());
         });
     }
 
@@ -2808,9 +3123,14 @@ mod tests {
             let kernel = DiffusionKernel::new(settings, pixel_um, dims).unwrap();
             assert_eq!(kernel.shared_channels, expect_shared);
 
-            let mut cached = PsfSource::Spectrum(Arc::new(
-                PsfSpectrum::new(&kernel, &plan, &cancelled).unwrap(),
-            ));
+            let mut cached = PsfSource::new(
+                &kernel,
+                &plan,
+                PsfCacheKey::new(settings, pixel_um, dims, &plan),
+                &cancelled,
+            )
+            .unwrap();
+            assert!(matches!(cached, PsfSource::Spectrum(_)));
             let mut uncached = PsfSource::uncached(&kernel, &plan, &cancelled).unwrap();
             let mut channel_outputs = Vec::new();
 
@@ -2923,6 +3243,133 @@ mod tests {
             assert!(inv.is_finite(), "value={value:e} inv={inv:e}");
             let scaled = (value * inv) as f32;
             assert!(scaled.is_finite(), "value={value:e} scaled={scaled:e}");
+        }
+    }
+
+    #[test]
+    fn bundled_ols_keeps_dark_output_independent_of_another_slots_hdr() {
+        let dims = [2048, 2048];
+        let mut pixels = vec![[1e-12; 3]; 2048 * 2048];
+        let settings = DiffusionFilterSettings {
+            enabled: true,
+            ..DiffusionFilterSettings::default()
+        };
+        let kernel = DiffusionKernel::new(settings, 100_000.0, dims).unwrap();
+        assert_eq!(kernel.radius, 5);
+        let cancelled = AtomicBool::new(false);
+        let norm = kernel.normalization::<3>(&cancelled).unwrap();
+        let mut reference = vec![[0.0; 3]; 512 * 512];
+        for (mixed, local_check) in [(true, 512 * 512), (false, 512)] {
+            if !mixed {
+                // No nonzero dark sample in the lower input block. Each block fits
+                // f32 by itself, so this case must exercise independent slot scaling.
+                pixels[518 * 2048..].fill([0.0; 3]);
+            }
+            pixels[(512 + 900) * 2048 + 700] = [1e40, 1e33, 1e37];
+            for expensive in [false, true] {
+                let source = SliceSource {
+                    pixels: &pixels,
+                    width: dims[0],
+                    expensive,
+                    calls: AtomicUsize::new(0),
+                };
+                let mut grouped = vec![[0.0; 3]; 512 * 1024];
+                ols::convolve_windowed_ols::<f32, _>(
+                    &mut grouped,
+                    [512, 512, 512, 1024],
+                    &kernel,
+                    norm,
+                    dims,
+                    512,
+                    &source,
+                    &mut InternalBlockCache::default(),
+                    &cancelled,
+                    &mut || {},
+                )
+                .unwrap();
+                ols::convolve_windowed_ols::<f32, _>(
+                    &mut reference,
+                    [512, 512, 512, 512],
+                    &kernel,
+                    norm,
+                    dims,
+                    512,
+                    &source,
+                    &mut InternalBlockCache::default(),
+                    &cancelled,
+                    &mut || {},
+                )
+                .unwrap();
+                // The exact normalized spatial convolution of this constant halo is the constant.
+                for (grouped, separate) in grouped[..local_check].iter().zip(&reference) {
+                    for (&actual, &single) in grouped.iter().zip(separate) {
+                        assert!(
+                            (actual / 1e-12 - 1.0).abs() < 2e-5,
+                            "dark result {actual:e}"
+                        );
+                        assert!(((actual - single) / 1e-12).abs() < 2e-5);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bundled_ols_retries_over_psf_chunks_and_odd_tail_with_exact_progress() {
+        // B=16 and r=19 give 3 PSF columns, split across two p chunks. The 35-row
+        // output takes the two-row group and then the odd single-row tail.
+        let dims = [64, 40];
+        let settings = DiffusionFilterSettings {
+            enabled: true,
+            family: DiffusionFilterFamily::CineBloom,
+            ..DiffusionFilterSettings::default()
+        };
+        let kernel = DiffusionKernel::new(settings, 6.0, dims).unwrap();
+        assert_eq!(kernel.radius, 19);
+        let cancelled = AtomicBool::new(false);
+        let norm = kernel.normalization::<3>(&cancelled).unwrap();
+        let out_rect = [8, 2, 33, 35];
+        let len = 33 * 35;
+        let mut pixels = vec![[1e-12, 0.3, -2e-7]; 64 * 40];
+        pixels[17 * 64 + 24] = [1e40, 3.0, -1e30];
+        for expensive in [false, true] {
+            let source = SliceSource {
+                pixels: &pixels,
+                width: dims[0],
+                expensive,
+                calls: AtomicUsize::new(0),
+            };
+            let mut out = vec![[0.0; 3]; len];
+            let mut exact = out.clone();
+            let mut ticks = 0;
+            ols::convolve_windowed_ols::<f32, _>(
+                &mut out,
+                out_rect,
+                &kernel,
+                norm,
+                dims,
+                16,
+                &source,
+                &mut InternalBlockCache::default(),
+                &cancelled,
+                &mut || ticks += 1,
+            )
+            .unwrap();
+            ols::convolve_windowed_ols::<f64, _>(
+                &mut exact,
+                out_rect,
+                &kernel,
+                norm,
+                dims,
+                16,
+                &source,
+                &mut InternalBlockCache::default(),
+                &cancelled,
+                &mut || {},
+            )
+            .unwrap();
+            assert_eq!(out, exact, "wide-range retry is the sequential f64 result");
+            assert_eq!(ticks, ols::progress_steps(33, 35, 19, 16, false, true));
         }
     }
 

@@ -5,7 +5,7 @@ use super::{Channels, DiffusionError, DiffusionKernel, check_cancelled};
 use rayon::prelude::*;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use rustfft::{Fft, FftPlanner};
-use std::sync::{Arc, Mutex, OnceLock, atomic::AtomicBool};
+use std::sync::{Arc, OnceLock, atomic::AtomicBool};
 
 pub(super) type Complex<T> = rustfft::num_complex::Complex<T>;
 
@@ -17,33 +17,7 @@ pub(super) trait FftScalar:
     fn cast_f64(value: f64) -> Self;
     fn into_f64(self) -> f64;
     fn zero_val() -> Self;
-    fn plan_r2c(len: usize) -> Arc<dyn RealToComplex<Self>>;
-    fn plan_c2r(len: usize) -> Arc<dyn ComplexToReal<Self>>;
-    fn plan_c2c(len: usize, inverse: bool) -> Arc<dyn Fft<Self>>;
-}
-
-struct PlannerPool<T: realfft::FftNum> {
-    real: RealFftPlanner<T>,
-    complex: FftPlanner<T>,
-}
-
-impl<T: realfft::FftNum> PlannerPool<T> {
-    fn new() -> Self {
-        Self {
-            real: RealFftPlanner::new(),
-            complex: FftPlanner::new(),
-        }
-    }
-}
-
-fn pool_f32() -> &'static Mutex<PlannerPool<f32>> {
-    static POOL: OnceLock<Mutex<PlannerPool<f32>>> = OnceLock::new();
-    POOL.get_or_init(|| Mutex::new(PlannerPool::new()))
-}
-
-fn pool_f64() -> &'static Mutex<PlannerPool<f64>> {
-    static POOL: OnceLock<Mutex<PlannerPool<f64>>> = OnceLock::new();
-    POOL.get_or_init(|| Mutex::new(PlannerPool::new()))
+    fn ols_plan() -> &'static FftPlan2d<Self>;
 }
 
 impl FftScalar for f32 {
@@ -64,21 +38,9 @@ impl FftScalar for f32 {
         0.0
     }
 
-    fn plan_r2c(len: usize) -> Arc<dyn RealToComplex<Self>> {
-        pool_f32().lock().unwrap().real.plan_fft_forward(len)
-    }
-
-    fn plan_c2r(len: usize) -> Arc<dyn ComplexToReal<Self>> {
-        pool_f32().lock().unwrap().real.plan_fft_inverse(len)
-    }
-
-    fn plan_c2c(len: usize, inverse: bool) -> Arc<dyn Fft<Self>> {
-        let mut guard = pool_f32().lock().unwrap();
-        if inverse {
-            guard.complex.plan_fft_inverse(len)
-        } else {
-            guard.complex.plan_fft_forward(len)
-        }
+    fn ols_plan() -> &'static FftPlan2d<Self> {
+        static PLAN: OnceLock<FftPlan2d<f32>> = OnceLock::new();
+        PLAN.get_or_init(|| FftPlan2d::build(OLS_FFT_SIDE, OLS_FFT_SIDE))
     }
 }
 
@@ -100,23 +62,13 @@ impl FftScalar for f64 {
         0.0
     }
 
-    fn plan_r2c(len: usize) -> Arc<dyn RealToComplex<Self>> {
-        pool_f64().lock().unwrap().real.plan_fft_forward(len)
-    }
-
-    fn plan_c2r(len: usize) -> Arc<dyn ComplexToReal<Self>> {
-        pool_f64().lock().unwrap().real.plan_fft_inverse(len)
-    }
-
-    fn plan_c2c(len: usize, inverse: bool) -> Arc<dyn Fft<Self>> {
-        let mut guard = pool_f64().lock().unwrap();
-        if inverse {
-            guard.complex.plan_fft_inverse(len)
-        } else {
-            guard.complex.plan_fft_forward(len)
-        }
+    fn ols_plan() -> &'static FftPlan2d<Self> {
+        static PLAN: OnceLock<FftPlan2d<f64>> = OnceLock::new();
+        PLAN.get_or_init(|| FftPlan2d::build(OLS_FFT_SIDE, OLS_FFT_SIDE))
     }
 }
+
+const OLS_FFT_SIDE: usize = 2 * super::ols::DEFAULT_OLS_BLOCK;
 
 /// Smallest even 7-smooth number (`2^a * 3^b * 5^c * 7^d`) >= `min_n` (at least 2).
 pub(super) fn next_smooth_even(min_n: usize) -> usize {
@@ -230,6 +182,7 @@ pub(super) fn f32_channel_scales(
     Ok(max_abs.map(f32_safe_scale))
 }
 
+#[derive(Clone)]
 pub(super) struct FftPlan2d<T: FftScalar> {
     pub nx: usize,
     pub ny: usize,
@@ -243,21 +196,31 @@ pub(super) struct FftPlan2d<T: FftScalar> {
 
 impl<T: FftScalar> FftPlan2d<T> {
     pub(super) fn scratch_bytes(nx: u64, ny: u64) -> u64 {
-        // Conservative upper bound for cached planner twiddles and per-plan metadata.
-        2 * (nx + ny) * size_of::<Complex<T>>() as u64
+        // Allow for forward/inverse planner tables and their shared subplans.
+        8 * (nx + ny) * size_of::<Complex<T>>() as u64
     }
 
     pub(super) fn new(min_nx: usize, min_ny: usize) -> Self {
         let nx = next_smooth_even(min_nx);
         let ny = next_smooth_2357(min_ny);
+        if nx == OLS_FFT_SIDE && ny == OLS_FFT_SIDE {
+            return T::ols_plan().clone();
+        }
+        Self::build(nx, ny)
+    }
+
+    fn build(nx: usize, ny: usize) -> Self {
+        // Variable viewport sizes must not accumulate global rustfft/realfft plans.
+        let mut real = RealFftPlanner::<T>::new();
+        let mut complex = FftPlanner::<T>::new();
         Self {
             nx,
             ny,
             half_w: nx / 2 + 1,
-            row_fwd: T::plan_r2c(nx),
-            row_inv: T::plan_c2r(nx),
-            col_fwd: T::plan_c2c(ny, false),
-            col_inv: T::plan_c2c(ny, true),
+            row_fwd: real.plan_fft_forward(nx),
+            row_inv: real.plan_fft_inverse(nx),
+            col_fwd: complex.plan_fft_forward(ny),
+            col_inv: complex.plan_fft_inverse(ny),
             inv_scale: 1.0 / (nx as f64 * ny as f64),
         }
     }

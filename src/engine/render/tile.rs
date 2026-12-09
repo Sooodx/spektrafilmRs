@@ -238,6 +238,10 @@ impl<G: PixelGrid> DiffusionSource for OnDemandPrintSource<'_, G> {
         true
     }
 
+    fn fill_scratch_bytes(&self, dims: [u32; 2]) -> u64 {
+        self.plan.print_window_fill_bytes(dims, self.engine)
+    }
+
     fn max_coalesce_blocks(&self) -> u32 {
         self.plan.print_block_coalesce_span(self.engine)
     }

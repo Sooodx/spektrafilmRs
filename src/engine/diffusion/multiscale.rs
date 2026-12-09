@@ -8,15 +8,17 @@
 //!
 //! Each coarse level maintains `lambda / D >= 4.0` (Nyquist aliasing <= 5e-4, -66 dB).
 //! The combined L1 + L2 unit-gain far field is cached independently of `strength`,
-//! `out_rect`, and `stride`, so pan, zoom, and strength edits reuse it with zero far-field FFTs.
+//! `out_rect`, and `stride`, so a cache hit avoids rebuilding the far field.
 
 use super::{
-    Channels, DiffusionError, DiffusionFilterFamily, DiffusionFilterSettings, DiffusionKernel,
-    DiffusionSource, STRIP_ROWS, SingleFlightCache, SpatialOrigin, check_cancelled,
+    ByteQuota, ByteReservation, CacheFootprint, CacheValue, Channels, DiffusionError,
+    DiffusionFilterFamily, DiffusionFilterSettings, DiffusionKernel, DiffusionSource,
+    PREVIEW_DIRECT_FFT_BUDGET_BYTES, STRIP_ROWS, SingleFlightCache, SpatialOrigin, check_cancelled,
     fft::{
-        Complex, FftPlan2d, f32_channel_scales, transpose_cols_to_strip, transpose_strip_to_cols,
+        Complex, FftPlan2d, f32_channel_scales, next_smooth_2357, next_smooth_even,
+        transpose_cols_to_strip, transpose_strip_to_cols,
     },
-    radius_px, reflect_index,
+    fft_task_bytes, finite_exposure, radius_px, reflect_index, sanitize_exposure,
 };
 use rayon::prelude::*;
 use std::sync::{Arc, atomic::AtomicBool};
@@ -24,10 +26,43 @@ use std::sync::{Arc, atomic::AtomicBool};
 pub(super) const NEAR_LAMBDA_MAX_NATIVE_PX: f64 = 16.0;
 pub(super) const MID_LAMBDA_MAX_NATIVE_PX: f64 = 64.0;
 pub(super) const NEAR_RADIUS_LIMIT_PX: u32 = 128;
-const L1_FACTOR: u32 = 4;
+pub(in crate::engine) const L1_FACTOR: u32 = 4;
 const L2_FACTOR: u32 = 16;
 const MIN_NATIVE_SIDE_FOR_MULTISCALE: u32 = 256;
-const MAX_STAGE_ENTRY_BYTES: usize = 128 * 1024 * 1024;
+const MAX_STAGE_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
+
+fn grid_bytes([width, height]: [u32; 2], pixel_bytes: usize) -> u64 {
+    (u64::from(width) * u64::from(height)).saturating_mul(pixel_bytes as u64)
+}
+
+fn compact_grid_bytes(dims: [u32; 2]) -> u64 {
+    grid_bytes(dims, size_of::<[f32; 3]>())
+}
+
+fn rgb_grid_bytes(dims: [u32; 2]) -> u64 {
+    grid_bytes(dims, size_of::<Channels>())
+}
+
+/// This path always materializes a single full PSF column spectrum, unlike the
+/// general DirectFft path that can fall back to convolving from PSF rows.
+fn subset_fft_bytes([width, height]: [u32; 2], radius: u32) -> u64 {
+    let r = u64::from(radius);
+    let w = u64::from(width) + 2 * r;
+    let h = u64::from(height) + 2 * r;
+    let nx = next_smooth_even(w as usize) as u64;
+    let ny = next_smooth_2357(h as usize) as u64;
+    let half_w = nx / 2 + 1;
+    let strip = h.min(STRIP_ROWS as u64) * half_w * 8;
+    let columns = half_w * ny * 12; // complex image + scalar PSF
+    let psf_rows = (r + 1) * half_w * 4;
+    let indices = (w + h) * size_of::<usize>() as u64;
+    strip
+        + columns
+        + psf_rows
+        + indices
+        + fft_task_bytes(nx, ny, 4)
+        + FftPlan2d::<f32>::scratch_bytes(nx, ny)
+}
 
 /// Stage-specific linear input identity. Deliberately excludes `settings.strength`,
 /// `out_rect`, and preview `stride`.
@@ -78,26 +113,14 @@ struct BasePyramid {
     pixels: Vec<[f32; 3]>,
 }
 
-impl BasePyramid {
-    fn bytes(&self) -> usize {
-        self.pixels.len() * size_of::<[f32; 3]>()
-    }
-}
-
-/// Cached unit-gain far-field convolution (`L1 + upsampled L2`) plus its exact `f64`
-/// 2D discrete weight sum `far_sum` so any zoom `stride` achieves exact DC conservation.
+/// Cached unit-gain far-field convolution (`L1 + upsampled L2`) and its
+/// f64 weight sum for DC-normalized blending with the near field.
 struct FarFieldBuffer {
     dims: [u32; 2],
     factor: u32,
     scale: [f64; 3],
     far_sum: [f64; 3],
     pixels: Vec<[f32; 3]>,
-}
-
-impl FarFieldBuffer {
-    fn bytes(&self) -> usize {
-        self.pixels.len() * size_of::<[f32; 3]>()
-    }
 }
 
 struct StageCache {
@@ -115,15 +138,40 @@ impl Default for StageCache {
 }
 
 /// Opaque multiscale preview cache embedded in `PreviewCache`.
-/// Keeps camera and enlarger slots independent (1 base + 1 far-field per stage, bounded
-/// by `MAX_STAGE_ENTRY_BYTES`) so dual-filter previews never evict each other or grow unbounded.
-#[derive(Default)]
+/// Camera and enlarger have separate slots but share one admission quota, including
+/// cold builds, borrowed cache values and live near-field work.
 pub(in crate::engine) struct DiffusionCache {
     camera: StageCache,
     enlarger: StageCache,
+    quota: Arc<ByteQuota>,
+}
+
+impl Default for DiffusionCache {
+    fn default() -> Self {
+        Self {
+            camera: StageCache::default(),
+            enlarger: StageCache::default(),
+            quota: ByteQuota::new(PREVIEW_DIRECT_FFT_BUDGET_BYTES),
+        }
+    }
 }
 
 impl DiffusionCache {
+    fn evict_idle(&self) {
+        for stage in [&self.camera, &self.enlarger] {
+            stage.far_field.evict_idle();
+            stage.base_pyramid.evict_idle();
+        }
+    }
+
+    fn reserve_work(&self, bytes: u64) -> Result<ByteReservation, DiffusionError> {
+        if let Some(reservation) = self.quota.reserve(bytes) {
+            return Ok(reservation);
+        }
+        self.evict_idle();
+        self.quota.reserve(bytes).ok_or(DiffusionError::OutOfBudget)
+    }
+
     #[inline]
     fn stage(&self, id: DiffusionSourceId) -> &StageCache {
         if id.is_enlarger() {
@@ -275,6 +323,67 @@ impl MultiscaleSplit {
         })
     }
 
+    fn far_dims(self) -> [u32; 2] {
+        if self.mid_mask != 0 {
+            self.l1_dims
+        } else {
+            self.l2_dims
+        }
+    }
+
+    pub(super) fn cold_peak_bytes(self, coarse_transform_bytes: u64) -> u64 {
+        let base = compact_grid_bytes(self.l1_dims);
+        let l1_rgb = rgb_grid_bytes(self.l1_dims);
+        let l2_rgb = rgb_grid_bytes(self.l2_dims);
+        let l1_out = if self.mid_mask == 0 { 0 } else { l1_rgb };
+        let l2_out = if self.far_mask == 0 { 0 } else { l2_rgb };
+        let l1_conv = if self.mid_mask == 0 {
+            0
+        } else {
+            base + l1_out + subset_fft_bytes(self.l1_dims, self.mid_radius_px)
+        };
+        let l2_conv = if self.far_mask == 0 {
+            0
+        } else {
+            base + l1_out + 2 * l2_rgb + subset_fft_bytes(self.l2_dims, self.far_radius_px)
+        };
+        [
+            l1_rgb.saturating_add(base.max(coarse_transform_bytes)),
+            l1_conv,
+            l2_conv,
+            base + l1_out + l2_out + compact_grid_bytes(self.far_dims()),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or_default()
+    }
+
+    pub(super) fn near_source_dims(self, dims: [u32; 2], grid: [u32; 2]) -> [u32; 2] {
+        std::array::from_fn(|i| dims[i].saturating_add(2 * self.near_radius_px).min(grid[i]))
+    }
+
+    pub(super) fn near_peak_bytes(self, dims: [u32; 2], grid: [u32; 2], fill: u64) -> u64 {
+        let out = rgb_grid_bytes(dims);
+        if self.near_mask == 0 {
+            return out.saturating_add(fill);
+        }
+        let halo_bytes = rgb_grid_bytes(self.near_source_dims(dims, grid));
+        halo_bytes.saturating_add(fill.max(out + subset_fft_bytes(dims, self.near_radius_px)))
+    }
+
+    pub(super) fn peak_bytes(self, cold: u64, near: u64) -> u64 {
+        cold.max(
+            near.saturating_add(compact_grid_bytes(self.l1_dims))
+                .saturating_add(compact_grid_bytes(self.far_dims())),
+        )
+    }
+
+    pub(super) fn entries_fit(self) -> bool {
+        [self.l1_dims, self.far_dims()]
+            .into_iter()
+            .all(|dims| compact_grid_bytes(dims) <= MAX_STAGE_ENTRY_BYTES)
+    }
+
     pub(super) fn progress_steps(self, out_h: usize) -> u64 {
         if out_h == 0 {
             return 0;
@@ -316,11 +425,25 @@ fn pack_base_pyramid(
     })
 }
 
-/// Reflect-padded `factor × factor` linear RGB box downsampler from `native_dims` to `coarse_dims`.
+fn mean_pair(a: Channels, b: Channels) -> Channels {
+    std::array::from_fn(|c| {
+        if a[c].abs().max(b[c].abs()) <= f64::MAX * 0.5 {
+            (a[c] + b[c]) * 0.5
+        } else {
+            a[c] * 0.5 + b[c] * 0.5
+        }
+    })
+}
+
+fn mean_four([a, b, c, d]: [Channels; L1_FACTOR as usize]) -> Channels {
+    mean_pair(mean_pair(a, b), mean_pair(c, d))
+}
+
+/// Reflect-padded 4×4 linear RGB box. Pairwise averaging avoids overflowing
+/// finite inputs or unnecessarily scaling each subnormal sample down first.
 fn downsample_reflect_box(
     native_dims: [u32; 2],
     coarse_dims: [u32; 2],
-    factor: u32,
     sample_native: &(dyn Fn(u32, u32) -> Channels + Sync),
     cancelled: &AtomicBool,
 ) -> Result<Vec<Channels>, DiffusionError> {
@@ -328,29 +451,23 @@ fn downsample_reflect_box(
     let [cw, ch] = coarse_dims;
     let (cw_u, ch_u) = (cw as usize, ch as usize);
     let mut raw = vec![[0.0_f64; 3]; cw_u * ch_u];
-    let inv_area = 1.0 / f64::from(factor * factor);
-
     raw.par_chunks_exact_mut(cw_u)
         .enumerate()
         .try_for_each(|(cy, row)| {
             check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
-            let y0 = (cy as u32 * factor) as isize;
-            let sy_lut: Vec<u32> = (0..factor as isize)
-                .map(|dy| reflect_index(y0 + dy, nh as usize) as u32)
-                .collect();
+            let y0 = (cy as u32 * L1_FACTOR) as isize;
+            let ys: [u32; L1_FACTOR as usize] =
+                std::array::from_fn(|dy| reflect_index(y0 + dy as isize, nh as usize) as u32);
             for (cx, dst) in row.iter_mut().enumerate() {
-                let x0 = (cx as u32 * factor) as isize;
-                let mut sum = [0.0_f64; 3];
-                for &sy in &sy_lut {
-                    for dx in 0..factor as isize {
-                        let sx = reflect_index(x0 + dx, nw as usize) as u32;
-                        let p = sample_native(sx, sy);
-                        sum[0] += p[0];
-                        sum[1] += p[1];
-                        sum[2] += p[2];
-                    }
+                if cx.is_multiple_of(256) {
+                    check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
                 }
-                *dst = [sum[0] * inv_area, sum[1] * inv_area, sum[2] * inv_area];
+                let x0 = (cx as u32 * L1_FACTOR) as isize;
+                let xs: [u32; L1_FACTOR as usize] =
+                    std::array::from_fn(|dx| reflect_index(x0 + dx as isize, nw as usize) as u32);
+                *dst = mean_four(
+                    ys.map(|y| mean_four(xs.map(|x| sample_native(x, y).map(finite_exposure)))),
+                );
             }
             Ok::<_, DiffusionError>(())
         })?;
@@ -358,7 +475,7 @@ fn downsample_reflect_box(
 }
 
 /// Downsample native linear exposure field by factor `L1_FACTOR = 4` using exact
-/// `reflect`-padded `4×4` box averaging so edge pixels preserve exact geometric centers.
+/// `reflect`-padded `4×4` box averaging on the nominal coarse lattice.
 fn build_base_pyramid(
     native_dims: [u32; 2],
     l1_dims: [u32; 2],
@@ -367,15 +484,15 @@ fn build_base_pyramid(
 ) -> Result<BasePyramid, DiffusionError> {
     let raw = match coarse_input {
         CoarseInput::NativeLinear(sample_native) => {
-            downsample_reflect_box(native_dims, l1_dims, L1_FACTOR, *sample_native, cancelled)?
+            downsample_reflect_box(native_dims, l1_dims, *sample_native, cancelled)?
         }
         CoarseInput::DownsampleThenTransform {
             sample_native,
             transform,
         } => {
-            let mut l1 =
-                downsample_reflect_box(native_dims, l1_dims, L1_FACTOR, *sample_native, cancelled)?;
+            let mut l1 = downsample_reflect_box(native_dims, l1_dims, *sample_native, cancelled)?;
             transform(&mut l1, l1_dims, L1_FACTOR, cancelled)?;
+            sanitize_exposure(&mut l1, cancelled)?;
             l1
         }
     };
@@ -652,9 +769,9 @@ impl FarFieldBuffer {
             acc[2] += row_acc[2] * wy_val;
         }
         [
-            (acc[0] * self.scale[0]).max(0.0),
-            (acc[1] * self.scale[1]).max(0.0),
-            (acc[2] * self.scale[2]).max(0.0),
+            acc[0] * self.scale[0],
+            acc[1] * self.scale[1],
+            acc[2] * self.scale[2],
         ]
     }
 }
@@ -664,8 +781,26 @@ fn get_or_build_far_field(
     settings: DiffusionFilterSettings,
     split: MultiscaleSplit,
     ctx: &FarFieldContext<'_>,
+    cold_peak: u64,
     cancelled: &AtomicBool,
-) -> Result<Arc<FarFieldBuffer>, DiffusionError> {
+) -> Result<Arc<CacheValue<FarFieldBuffer>>, DiffusionError> {
+    let run = || build_or_fetch_far_field(settings, split, ctx, cold_peak, cancelled);
+    match run() {
+        Err(DiffusionError::OutOfBudget) => {
+            ctx.cache.evict_idle();
+            run()
+        }
+        result => result,
+    }
+}
+
+fn build_or_fetch_far_field(
+    settings: DiffusionFilterSettings,
+    split: MultiscaleSplit,
+    ctx: &FarFieldContext<'_>,
+    cold_peak: u64,
+    cancelled: &AtomicBool,
+) -> Result<Arc<CacheValue<FarFieldBuffer>>, DiffusionError> {
     let key = FarFieldKey {
         source_id: ctx.source_id,
         family: settings.family,
@@ -674,17 +809,19 @@ fn get_or_build_far_field(
         native_pixel_um_bits: split.native_pixel_um.to_bits(),
     };
     let stage_cache = ctx.cache.stage(ctx.source_id);
+    let base_bytes = compact_grid_bytes(split.l1_dims);
+    let far_bytes = compact_grid_bytes(split.far_dims());
     stage_cache.far_field.get_or_try_compute(
         key,
         cancelled,
-        || DiffusionError::Cancelled,
-        FarFieldBuffer::bytes,
+        &ctx.cache.quota,
+        CacheFootprint::new(far_bytes, cold_peak - base_bytes - far_bytes),
         || {
             let base = stage_cache.base_pyramid.get_or_try_compute(
                 ctx.source_id,
                 cancelled,
-                || DiffusionError::Cancelled,
-                BasePyramid::bytes,
+                &ctx.cache.quota,
+                CacheFootprint::new(base_bytes, 0),
                 || {
                     build_base_pyramid(
                         split.native_dims,
@@ -765,7 +902,7 @@ fn get_or_build_far_field(
                                 let u2 = (x1 as f64 + 0.5) / ratio - 0.5;
                                 let up = sample_cubic_channels(&f2, w2_u, h2_u, u2, v2);
                                 for c in 0..3 {
-                                    dst[c] = (dst[c] + up[c].max(0.0)) * inv_far_sum[c];
+                                    dst[c] = (dst[c] + up[c]) * inv_far_sum[c];
                                 }
                             }
                             Ok::<_, DiffusionError>(())
@@ -828,8 +965,16 @@ fn get_or_build_far_field(
     )
 }
 
+/// Project the center of an actual preview sample bin (including partial edge bins)
+/// onto a reflected, regularly spaced coarse level.
+fn coarse_coord(g: u32, stride: u32, native_len: u32, factor: u32) -> f64 {
+    let left = g * stride;
+    let count = stride.min(native_len - left);
+    (f64::from(left) + 0.5 * f64::from(count)) / f64::from(factor) - 0.5
+}
+
 /// Execute multiscale preview convolution on `out_rect` (in current grid coordinates):
-/// near-field subset via tiny Direct `f32` FFT + cached far-field cubic upsampling.
+/// near-field subset via Direct `f32` FFT + cached far-field cubic upsampling.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_multiscale_windowed<S: DiffusionSource>(
     out_rect: [u32; 4],
@@ -839,6 +984,7 @@ pub(super) fn execute_multiscale_windowed<S: DiffusionSource>(
     split: MultiscaleSplit,
     source: &S,
     far_ctx: &FarFieldContext<'_>,
+    [cold_peak, near_peak]: [u64; 2],
     cancelled: &AtomicBool,
     on_step: &mut dyn FnMut(),
 ) -> Result<Vec<Channels>, DiffusionError> {
@@ -849,27 +995,33 @@ pub(super) fn execute_multiscale_windowed<S: DiffusionSource>(
         return Ok(Vec::new());
     }
 
-    // 1. Fetch or compute cached far-field (L1 + L2) — 0 ms on pan/zoom/strength edits.
-    let far_buf = get_or_build_far_field(settings, split, far_ctx, cancelled)?;
+    // Reserve cold work only on a miss; release it before sampling the near field.
+    let far_buf = get_or_build_far_field(settings, split, far_ctx, cold_peak, cancelled)?;
+    let _near_work = far_ctx.cache.reserve_work(near_peak)?;
     let p_s = super::strength_to_scatter(settings.strength, settings.family);
     let keep = 1.0 - p_s;
 
     // 2. If there are no near-field terms (e.g. high spatial_scale), simply blend orig + far.
     if split.near_mask == 0 || split.near_radius_px == 0 {
         let mut out = vec![[0.0_f64; 3]; len];
-        source.fill_rect(out_rect, &mut out, cancelled)?;
-        let stride_f = f64::from(split.stride);
-        let half_stride_shift = 0.5 * (stride_f - 1.0);
-        let inv_factor = 1.0 / f64::from(far_buf.factor);
+        source.fill_finite_rect(out_rect, &mut out, cancelled)?;
         out.par_chunks_exact_mut(ow_u)
             .enumerate()
             .try_for_each(|(dy, row)| {
                 check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
-                let ny = f64::from(oy + dy as u32) * stride_f + half_stride_shift;
-                let v = (ny + 0.5) * inv_factor - 0.5;
+                let v = coarse_coord(
+                    oy + dy as u32,
+                    split.stride,
+                    split.native_dims[1],
+                    far_buf.factor,
+                );
                 for (dx, dst) in row.iter_mut().enumerate() {
-                    let nx = f64::from(ox + dx as u32) * stride_f + half_stride_shift;
-                    let u = (nx + 0.5) * inv_factor - 0.5;
+                    let u = coarse_coord(
+                        ox + dx as u32,
+                        split.stride,
+                        split.native_dims[0],
+                        far_buf.factor,
+                    );
                     let far = far_buf.sample_cubic(u, v);
                     for c in 0..3 {
                         dst[c] = keep * dst[c] + p_s * far[c];
@@ -878,6 +1030,7 @@ pub(super) fn execute_multiscale_windowed<S: DiffusionSource>(
                 Ok::<_, DiffusionError>(())
             })?;
         on_step();
+        check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
         return Ok(out);
     }
 
@@ -915,16 +1068,13 @@ pub(super) fn execute_multiscale_windowed<S: DiffusionSource>(
     let span_h = max_y - min_y + 1;
 
     let mut halo = vec![[0.0_f64; 3]; span_w as usize * span_h as usize];
-    source.fill_rect([min_x, min_y, span_w, span_h], &mut halo, cancelled)?;
+    source.fill_finite_rect([min_x, min_y, span_w, span_h], &mut halo, cancelled)?;
 
     let ch_scale = f32_channel_scales(&halo, cancelled)?;
     let ch_inv_scale = ch_scale.map(|s| 1.0 / s);
 
     // Initialize `out` with `keep * orig + p_s * far_weight * far`, then add `p_s * near_conv` in-place!
     let mut out = vec![[0.0_f64; 3]; len];
-    let stride_f = f64::from(split.stride);
-    let half_stride_shift = 0.5 * (stride_f - 1.0);
-    let inv_factor = 1.0 / f64::from(far_buf.factor);
     let span_w_u = span_w as usize;
     out.par_chunks_exact_mut(ow_u)
         .enumerate()
@@ -932,13 +1082,11 @@ pub(super) fn execute_multiscale_windowed<S: DiffusionSource>(
             check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
             let gy = oy + dy as u32;
             let halo_row = &halo[(gy - min_y) as usize * span_w_u..][..span_w_u];
-            let ny = f64::from(gy) * stride_f + half_stride_shift;
-            let v = (ny + 0.5) * inv_factor - 0.5;
+            let v = coarse_coord(gy, split.stride, split.native_dims[1], far_buf.factor);
             for (dx, dst) in row.iter_mut().enumerate() {
                 let gx = ox + dx as u32;
                 let orig = halo_row[(gx - min_x) as usize];
-                let nx = f64::from(gx) * stride_f + half_stride_shift;
-                let u = (nx + 0.5) * inv_factor - 0.5;
+                let u = coarse_coord(gx, split.stride, split.native_dims[0], far_buf.factor);
                 let far = far_buf.sample_cubic(u, v);
                 for c in 0..3 {
                     dst[c] = keep * orig[c] + p_s * far_weight[c] * far[c];
@@ -1028,6 +1176,7 @@ pub(super) fn execute_multiscale_windowed<S: DiffusionSource>(
         }
     }
 
+    check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
     Ok(out)
 }
 
@@ -1100,6 +1249,379 @@ mod tests {
         }
     }
 
+    fn cinebloom() -> DiffusionFilterSettings {
+        DiffusionFilterSettings {
+            enabled: true,
+            family: DiffusionFilterFamily::CineBloom,
+            strength: 0.75,
+            spatial_scale: 1.0,
+            halo_warmth: 0.35,
+        }
+    }
+
+    #[test]
+    fn preview_plans_charge_cold_l1_l2_and_decline_it_before_sampling() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            for (native_dims, min_cold_mib, multiscale) in [
+                ([6000, 4000], 63, true),
+                ([9504, 6336], 157, true),
+                ([11648, 8736], 261, false),
+            ] {
+                let pixel_um = 36_000.0 / f64::from(native_dims[0]);
+                let settings = cinebloom();
+                let split = MultiscaleSplit::plan(settings, pixel_um, native_dims, 1).unwrap();
+                assert!(split.cold_peak_bytes(0) >= min_cold_mib << 20);
+                let spec = DiffusionSpec {
+                    settings,
+                    pixel_um,
+                    full_dims: native_dims,
+                    out_rect: [2000, 1200, 64, 64],
+                    budget: DiffusionBudget::PREVIEW,
+                    mode: DiffusionMode::MultiscalePreview {
+                        native_dims,
+                        native_pixel_um: pixel_um,
+                        stride: 1,
+                    },
+                };
+                let plan = DiffusionPlan::for_window(spec);
+                assert_eq!(plan.is_multiscale(), multiscale);
+                let bytes = plan.windowed_scratch_bytes(0, false);
+                assert!(bytes <= DiffusionBudget::PREVIEW.scratch_bytes);
+                if multiscale {
+                    assert!(bytes >= min_cold_mib << 20);
+                    let too_small = DiffusionPlan::for_window(DiffusionSpec {
+                        budget: DiffusionBudget {
+                            scratch_bytes: bytes - 1,
+                            ..spec.budget
+                        },
+                        ..spec
+                    });
+                    assert!(!too_small.is_multiscale());
+                    let coarse = DiffusionPlan::for_window_with_coarse_transform(spec, 210 << 20);
+                    assert_eq!(coarse.is_multiscale(), native_dims[0] == 6000);
+                } else {
+                    assert!(plan.uses_ols());
+                }
+                let export = DiffusionPlan::for_window(DiffusionSpec {
+                    budget: DiffusionBudget::EXPORT_TILE,
+                    ..spec
+                });
+                assert!(!export.is_multiscale());
+            }
+        });
+    }
+
+    #[test]
+    fn cold_far_field_reserves_before_sampling_and_releases_build_scratch() {
+        let dims = [513, 513];
+        let settings = cinebloom();
+        let split = MultiscaleSplit::plan(settings, 4.5, dims, 1).unwrap();
+        let cold = split.cold_peak_bytes(0);
+        let reads = AtomicUsize::new(0);
+        let sample = |_, _| {
+            reads.fetch_add(1, Ordering::Relaxed);
+            [0.25; 3]
+        };
+        let cancelled = AtomicBool::new(false);
+        let cache = DiffusionCache {
+            quota: ByteQuota::new(cold - 1),
+            ..DiffusionCache::default()
+        };
+        let context = |cache| FarFieldContext {
+            cache,
+            source_id: test_source_id(dims),
+            coarse_input: CoarseInput::NativeLinear(&sample),
+        };
+        let denied = get_or_build_far_field(settings, split, &context(&cache), cold, &cancelled);
+        assert!(matches!(denied, Err(DiffusionError::OutOfBudget)));
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+
+        let cache = DiffusionCache {
+            quota: ByteQuota::new(cold),
+            ..DiffusionCache::default()
+        };
+        let abort = AtomicBool::new(false);
+        let aborting_sample = |_, _| {
+            abort.store(true, Ordering::Relaxed);
+            [0.0; 3]
+        };
+        let aborting_context = FarFieldContext {
+            coarse_input: CoarseInput::NativeLinear(&aborting_sample),
+            ..context(&cache)
+        };
+        let aborted = get_or_build_far_field(settings, split, &aborting_context, cold, &abort);
+        assert!(matches!(aborted, Err(DiffusionError::Cancelled)));
+        let borrowed =
+            get_or_build_far_field(settings, split, &context(&cache), cold, &cancelled).unwrap();
+        assert!(reads.load(Ordering::Relaxed) > 0);
+        assert!(
+            borrowed
+                .sample_cubic(0.0, 0.0)
+                .iter()
+                .all(|v| (v - 0.25).abs() < 1e-6)
+        );
+        cache.evict_idle(); // only the base can go while this reader pins the far field
+        let far_bytes = compact_grid_bytes(split.far_dims());
+        assert!(cache.quota.reserve(cold - far_bytes + 1).is_none());
+        drop(borrowed);
+        cache.evict_idle();
+        assert!(cache.quota.reserve(cold).is_some());
+    }
+
+    #[test]
+    fn low_budget_preview_renders_a_window_without_scanning_the_native_source() {
+        struct Uniform;
+        impl DiffusionSource for Uniform {
+            fn fill_rect(
+                &self,
+                _: [u32; 4],
+                dst: &mut [Channels],
+                _: &AtomicBool,
+            ) -> Result<(), DiffusionError> {
+                dst.fill([0.125, 0.25, 0.5]);
+                Ok(())
+            }
+        }
+        let native_dims = [6000, 4000];
+        let stride = 8;
+        let native_pixel_um = 6.0;
+        let spec = DiffusionSpec {
+            settings: cinebloom(),
+            pixel_um: native_pixel_um * f64::from(stride),
+            full_dims: [750, 500],
+            out_rect: [200, 150, 12, 16],
+            mode: DiffusionMode::MultiscalePreview {
+                native_dims,
+                native_pixel_um,
+                stride,
+            },
+            budget: DiffusionBudget::PREVIEW,
+        };
+        assert!(DiffusionPlan::for_window(spec).is_multiscale());
+        let low = DiffusionPlan::for_window(DiffusionSpec {
+            budget: DiffusionBudget {
+                scratch_bytes: 32 << 20,
+                ..spec.budget
+            },
+            ..spec
+        });
+        assert!(!low.is_multiscale());
+        let cache = DiffusionCache::default();
+        let ctx = FarFieldContext {
+            cache: &cache,
+            source_id: test_source_id(native_dims),
+            coarse_input: CoarseInput::NativeLinear(&|_, _| {
+                panic!("native sampling after downgrade")
+            }),
+        };
+        let out = low
+            .execute_windowed(
+                &Uniform,
+                Some(ctx),
+                None,
+                &AtomicBool::new(false),
+                &mut || {},
+            )
+            .unwrap();
+        assert!(out.iter().all(|p| {
+            p.iter()
+                .zip([0.125, 0.25, 0.5])
+                .all(|(v, expected)| (v - expected).abs() < 1e-6)
+        }));
+    }
+
+    #[test]
+    fn multiscale_rejects_missing_context_or_wrong_plan_and_checks_final_tick() {
+        let dims = [321, 319];
+        let pixels = vec![[-0.4, 0.1, 0.0]; 321 * 319];
+        let source = GridSource {
+            pixels: &pixels,
+            dims,
+            stride: 1,
+        };
+        let cache = DiffusionCache::default();
+        let sample = |_, _| pixels[0];
+        let ctx = || FarFieldContext {
+            cache: &cache,
+            source_id: test_source_id(dims),
+            coarse_input: CoarseInput::NativeLinear(&sample),
+        };
+        for (pixel_um, pure_far) in [(4.5, false), (0.8, true)] {
+            let settings = DiffusionFilterSettings {
+                spatial_scale: if pure_far { 4.0 } else { 1.0 },
+                ..cinebloom()
+            };
+            let plan = DiffusionPlan::for_window(DiffusionSpec {
+                settings,
+                pixel_um,
+                full_dims: dims,
+                out_rect: [0, 0, 32, 24],
+                budget: DiffusionBudget::PREVIEW,
+                mode: DiffusionMode::MultiscalePreview {
+                    native_dims: dims,
+                    native_pixel_um: pixel_um,
+                    stride: 1,
+                },
+            });
+            assert!(plan.is_multiscale());
+            assert_eq!(plan.local_pad_px() == 0, pure_far);
+            let cancelled = AtomicBool::new(false);
+            let mut ticks = 0;
+            assert!(matches!(
+                plan.execute_windowed(&source, None, None, &cancelled, &mut || ticks += 1),
+                Err(DiffusionError::InvalidPlan)
+            ));
+            assert_eq!(ticks, 0);
+            let wrong = DiffusionPlan::for_in_place(
+                settings,
+                pixel_um,
+                dims,
+                dims,
+                BoundaryReflect::ALL,
+                DiffusionBudget::EXPORT_TILE,
+            );
+            assert!(matches!(
+                wrong.execute_windowed(&source, Some(ctx()), None, &cancelled, &mut || {}),
+                Err(DiffusionError::InvalidPlan)
+            ));
+
+            let result = plan.execute_windowed(&source, Some(ctx()), None, &cancelled, &mut || {
+                ticks += 1;
+                if ticks == plan.steps() {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
+            });
+            assert!(matches!(result, Err(DiffusionError::Cancelled)));
+            assert_eq!(ticks, plan.steps());
+            cancelled.store(false, Ordering::Relaxed);
+            let signed = plan
+                .execute_windowed(&source, Some(ctx()), None, &cancelled, &mut || {})
+                .unwrap();
+            assert!(signed.iter().all(|p| {
+                p.iter()
+                    .zip(pixels[0])
+                    .all(|(actual, expected)| (actual - expected).abs() < 1e-5)
+            }));
+        }
+    }
+
+    #[test]
+    fn coarse_boxes_average_finite_extremes_and_replace_only_non_finite_samples() {
+        let cancelled = AtomicBool::new(false);
+        let signed = downsample_reflect_box(
+            [319, 321],
+            [80, 81],
+            &|_, y| {
+                [
+                    f64::MAX,
+                    -f64::MAX,
+                    if y.is_multiple_of(2) { f64::NAN } else { 1.0 },
+                ]
+            },
+            &cancelled,
+        )
+        .unwrap();
+        assert!(signed.iter().all(|&p| p == [f64::MAX, -f64::MAX, 0.5]));
+        let invalid = downsample_reflect_box(
+            [513, 513],
+            [129, 129],
+            &|_, _| [f64::NEG_INFINITY, f64::INFINITY, f64::NAN],
+            &cancelled,
+        )
+        .unwrap();
+        assert!(invalid.iter().all(|&p| p == [0.0; 3]));
+        assert_eq!(coarse_coord(106, 3, 319, 4), 318.5 / 4.0 - 0.5);
+    }
+
+    #[test]
+    fn odd_preview_corners_and_partial_stride_bins_track_an_exact_f64_reference() {
+        let cancelled = AtomicBool::new(false);
+        for (dims, stride) in [([319, 321], 1), ([513, 513], 1), ([799, 793], 3)] {
+            let [w, h] = dims;
+            let grid_dims = dims.map(|d: u32| d.div_ceil(stride));
+            let mut pixels = vec![[0.18, -0.22, 0.3]; (w * h) as usize];
+            for (x, y) in [(0, 0), (w - 1, h - 1), (w - 3, h - 7)] {
+                pixels[(y * w + x) as usize] = [0.95, -0.7, 0.6];
+            }
+            let source = GridSource {
+                pixels: &pixels,
+                dims,
+                stride,
+            };
+            let native_pixel_um = 4.5;
+            let pixel_um = native_pixel_um * f64::from(stride);
+            let settings = cinebloom();
+            let [gw, gh] = grid_dims;
+            let cache = DiffusionCache::default();
+            let sample = |x, y| pixels[(y * w + x) as usize];
+            let mut exact = vec![[0.0; 3]; (gw * gh) as usize];
+            source
+                .fill_rect([0, 0, gw, gh], &mut exact, &cancelled)
+                .unwrap();
+            DiffusionPlan::for_in_place(
+                settings,
+                pixel_um,
+                grid_dims,
+                grid_dims,
+                BoundaryReflect::ALL,
+                DiffusionBudget::full_frame(super::super::PrecisionPolicy::ExactF64),
+            )
+            .execute_in_place(&mut exact, &cancelled, &mut || {})
+            .unwrap();
+            for [x, y, ww, hh] in [[0, 0, 16, 16], [gw - 16, gh - 16, 16, 16]] {
+                let run = |rect| {
+                    let plan = DiffusionPlan::for_window(DiffusionSpec {
+                        settings,
+                        pixel_um,
+                        full_dims: grid_dims,
+                        out_rect: rect,
+                        mode: DiffusionMode::MultiscalePreview {
+                            native_dims: dims,
+                            native_pixel_um,
+                            stride,
+                        },
+                        budget: DiffusionBudget::PREVIEW,
+                    });
+                    assert!(plan.is_multiscale(), "{dims:?}, stride {stride}");
+                    plan.execute_windowed(
+                        &source,
+                        Some(FarFieldContext {
+                            cache: &cache,
+                            source_id: test_source_id(dims),
+                            coarse_input: CoarseInput::NativeLinear(&sample),
+                        }),
+                        None,
+                        &cancelled,
+                        &mut || {},
+                    )
+                    .unwrap()
+                };
+                let joined = run([x, y, ww, hh]);
+                let split = run([x + ww / 2, y, ww / 2, hh]);
+                for dy in 0..hh {
+                    for dx in 0..ww {
+                        let actual = joined[(dy * ww + dx) as usize];
+                        let reference = exact[((y + dy) * gw + x + dx) as usize];
+                        assert!(
+                            actual
+                                .iter()
+                                .zip(reference)
+                                .all(|(a, r)| (a - r).abs() < 0.025)
+                        );
+                        if dx >= ww / 2 {
+                            let tile = split[(dy * (ww / 2) + dx - ww / 2) as usize];
+                            assert!(actual.iter().zip(tile).all(|(a, b)| (a - b).abs() < 2e-5));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn multiscale_conserves_dc_energy_across_families_and_strides() {
         let dims = [1024_u32, 768];
@@ -1142,6 +1664,10 @@ mod tests {
                     split,
                     &source,
                     &ctx,
+                    [
+                        split.cold_peak_bytes(0),
+                        split.near_peak_bytes([96, 80], gdims, 0),
+                    ],
                     &cancelled,
                     &mut || ticks += 1,
                 )

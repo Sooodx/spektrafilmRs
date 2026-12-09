@@ -4,10 +4,9 @@
 //! Splits both the output region and the `(2r + 1) × (2r + 1)` radial PSF into `B × B`
 //! spatial blocks convolved via `2B × 2B` real-to-complex 2D FFTs (`B + B - 1 < 2B`).
 //! - In `f32` mode (`PreviewF32`), all 3 RGB channels are bundled per input block with
-//!   per-block dynamic power-of-two scaling so dark output tiles with bright HDR halos
-//!   never overflow `f32`, and each PSF row `q` is transformed once per output group.
-//! - In `f64` mode (`ExactF64`), channels run sequentially to keep working memory
-//!   strictly within the 160 MiB export budget while benefiting from SIMD `realfft` + `rustfft`.
+//!   per-input and per-output-block power-of-two scales. Each PSF row `q` is
+//!   transformed once per output group. Unrepresentable mixed ranges retry in f64.
+//! - In `f64` mode (`ExactF64`), channels run sequentially to limit working memory.
 
 use rayon::prelude::*;
 use std::sync::atomic::AtomicBool;
@@ -28,6 +27,63 @@ const MAX_PSF_CHUNK_F32: usize = 2;
 const ROWS_PER_TASK: usize = 16;
 const COL_BAND: usize = 16;
 const RGB_STRIP_H: usize = 128;
+// Leave exponent headroom for small PSF weights, normalized pixels and FFT rounding.
+const MIN_F32_RATIO: f64 = 1.0 / (1_u128 << 80) as f64;
+
+#[derive(Clone, Copy)]
+struct InputRange {
+    min: [f64; 3],
+    max: [f64; 3],
+}
+
+impl InputRange {
+    fn new() -> Self {
+        Self {
+            min: [f64::INFINITY; 3],
+            max: [0.0; 3],
+        }
+    }
+
+    fn include(&mut self, pixel: Channels) {
+        for (c, x) in pixel.into_iter().map(f64::abs).enumerate() {
+            if x > 0.0 {
+                self.min[c] = self.min[c].min(x);
+                self.max[c] = self.max[c].max(x);
+            }
+        }
+    }
+
+    fn merge(self, rhs: Self) -> Self {
+        Self {
+            min: std::array::from_fn(|c| self.min[c].min(rhs.min[c])),
+            max: std::array::from_fn(|c| self.max[c].max(rhs.max[c])),
+        }
+    }
+
+    fn scales(self) -> Result<[f64; 3], DiffusionError> {
+        if (0..3).any(|c| self.max[c] > 0.0 && self.min[c] / self.max[c] < MIN_F32_RATIO) {
+            return Err(DiffusionError::F32Range);
+        }
+        Ok(self
+            .max
+            .map(|m| if m == 0.0 { 0.0 } else { f32_safe_scale(m) }))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ScaledInput {
+    scale: Channels,
+    range: InputRange,
+}
+
+impl ScaledInput {
+    fn empty() -> Self {
+        Self {
+            scale: [0.0; 3],
+            range: InputRange::new(),
+        }
+    }
+}
 
 /// Number of `on_step` ticks emitted by `convolve_windowed_ols`.
 pub(super) fn progress_steps(
@@ -83,6 +139,59 @@ pub(super) fn working_bytes_with_threads(
     shared_channels: bool,
     is_f32: bool,
 ) -> u64 {
+    let bytes = layout_bytes(
+        out_w,
+        out_h,
+        radius,
+        threads,
+        shared_channels,
+        is_f32,
+        false,
+    );
+    if is_f32 {
+        // Retry drops all bundled buffers before allocating sequential f64 scratch.
+        bytes.max(layout_bytes(
+            out_w,
+            out_h,
+            radius,
+            threads,
+            shared_channels,
+            false,
+            false,
+        ))
+    } else {
+        bytes
+    }
+}
+
+pub(super) fn in_place_working_bytes(
+    width: u32,
+    height: u32,
+    radius: usize,
+    shared_channels: bool,
+    is_f32: bool,
+) -> u64 {
+    layout_bytes(
+        width,
+        height,
+        radius,
+        rayon::current_num_threads(),
+        shared_channels,
+        is_f32,
+        true,
+    ) + u64::from(width) * u64::from(height) * size_of::<f64>() as u64
+}
+
+fn layout_bytes(
+    out_w: u32,
+    out_h: u32,
+    radius: usize,
+    threads: usize,
+    shared_channels: bool,
+    is_f32: bool,
+    in_place: bool,
+) -> u64 {
+    let bundled = is_f32 && !in_place;
     let b = DEFAULT_OLS_BLOCK as u64;
     let nx = 2 * b;
     let ny = 2 * b;
@@ -91,7 +200,7 @@ pub(super) fn working_bytes_with_threads(
     let complex_bytes = 2 * scalar_bytes;
     let spec_bytes = half_w * ny * complex_bytes;
 
-    let max_acc_w = if is_f32 {
+    let max_acc_w = if bundled {
         MAX_ACC_W_F32 as u64
     } else {
         MAX_ACC_W as u64
@@ -99,14 +208,14 @@ pub(super) fn working_bytes_with_threads(
     let w_blocks = u64::from(out_w).div_ceil(b).clamp(1, max_acc_w);
     let h_blocks = u64::from(out_h).div_ceil(b).clamp(1, MAX_ACC_H as u64);
     let p_count = (2 * radius as u64 + 1).div_ceil(b);
-    let max_psf_chunk = if is_f32 {
+    let max_psf_chunk = if bundled {
         MAX_PSF_CHUNK_F32 as u64
     } else {
         MAX_PSF_CHUNK_F64 as u64
     };
     let hp = p_count.clamp(1, max_psf_chunk);
-    let ch_bundle = if is_f32 { 3_u64 } else { 1_u64 };
-    let h_channels = if is_f32 && !shared_channels {
+    let ch_bundle = if bundled { 3_u64 } else { 1_u64 };
+    let h_channels = if bundled && !shared_channels {
         3_u64
     } else {
         1_u64
@@ -118,7 +227,7 @@ pub(super) fn working_bytes_with_threads(
     let psf_bytes = h_channels * hp * spec_bytes;
     let row_buf_bytes = ny * half_w * complex_bytes;
     // `forward_real_block_rgb` holds a 128-row 3-channel frequency strip + raw pixel strip.
-    let rgb_strip_bytes = if is_f32 {
+    let rgb_strip_bytes = if bundled {
         let strip_h = (RGB_STRIP_H as u64).min(2 * b - 1);
         3 * strip_h * half_w * complex_bytes + strip_h * (2 * b - 1) * size_of::<Channels>() as u64
     } else {
@@ -137,8 +246,13 @@ pub(super) fn working_bytes_with_threads(
         .min(b)
         .max(1)
         .div_ceil(ROWS_PER_TASK as u64);
-    let fwd_row_bytes = threads.min(fwd_row_chunks)
-        * (nx * scalar_bytes + nx * complex_bytes + (2 * b - 1) * size_of::<Channels>() as u64);
+    let source_line = if in_place || bundled {
+        0
+    } else {
+        (2 * b - 1) * size_of::<Channels>() as u64
+    };
+    let fwd_row_bytes =
+        threads.min(fwd_row_chunks) * (nx * scalar_bytes + nx * complex_bytes + source_line);
     let col_bytes = threads.min(col_chunks) * ny * complex_bytes;
     let inv_row_bytes = threads.min(inv_row_chunks)
         * (nx * scalar_bytes + (nx + ROWS_PER_TASK as u64 * half_w) * complex_bytes);
@@ -149,8 +263,18 @@ pub(super) fn working_bytes_with_threads(
     } else {
         FftPlan2d::<f64>::scratch_bytes(nx, ny)
     };
-    let indices = 2 * (2 * b - 1) * size_of::<Option<usize>>() as u64;
-    acc_bytes
+    let index_bytes = if in_place {
+        size_of::<Option<usize>>()
+    } else {
+        size_of::<u32>()
+    };
+    let indices = 2 * (2 * b - 1) * index_bytes as u64;
+    let scales = if bundled {
+        (x_row_blocks + w_blocks * h_blocks) * size_of::<ScaledInput>() as u64
+    } else {
+        0
+    };
+    let working = acc_bytes
         + x_row_bytes
         + psf_bytes
         + row_buf_bytes
@@ -159,6 +283,14 @@ pub(super) fn working_bytes_with_threads(
         + thread_bytes
         + plan_bytes
         + indices
+        + scales;
+    let init_block =
+        u64::from(out_w).min(b) * u64::from(out_h).min(b) * size_of::<Channels>() as u64;
+    if in_place {
+        working
+    } else {
+        working.max(init_block)
+    }
 }
 
 /// Dispatch windowed OLS convolution for `PrecisionPolicy` (`f32` bundled vs `f64` exact).
@@ -176,10 +308,51 @@ pub(super) fn convolve_windowed_ols<T: FftScalar, S: DiffusionSource>(
     on_step: &mut dyn FnMut(),
 ) -> Result<(), DiffusionError> {
     if T::IS_F32 {
-        convolve_windowed_ols_bundled::<T, S>(
-            out, out_rect, kernel, inv_norm, full_dims, block_side, source, cache, cancelled,
-            on_step,
-        )
+        let mut emitted = 0;
+        match convolve_windowed_ols_bundled::<T, S>(
+            out,
+            out_rect,
+            kernel,
+            inv_norm,
+            full_dims,
+            block_side,
+            source,
+            cache,
+            cancelled,
+            &mut || {
+                emitted += 1;
+                on_step();
+            },
+        ) {
+            Err(DiffusionError::F32Range) => {
+                convolve_windowed_ols_sequential::<f64, S>(
+                    out,
+                    out_rect,
+                    kernel,
+                    inv_norm,
+                    full_dims,
+                    block_side,
+                    source,
+                    cache,
+                    cancelled,
+                    &mut || {},
+                )?;
+                let steps = progress_steps(
+                    out_rect[2],
+                    out_rect[3],
+                    kernel.radius,
+                    block_side,
+                    kernel.shared_channels,
+                    true,
+                );
+                for _ in emitted..steps {
+                    check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
+                    on_step();
+                }
+                check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)
+            }
+            result => result,
+        }
     } else {
         convolve_windowed_ols_sequential::<T, S>(
             out, out_rect, kernel, inv_norm, full_dims, block_side, source, cache, cancelled,
@@ -228,7 +401,7 @@ fn init_unblurred_out<S: DiffusionSource>(
             } else {
                 let count = bw_u * bh as usize;
                 tmp.resize(count, [0.0; 3]);
-                source.fill_rect(win, &mut tmp[..count], cancelled)?;
+                source.fill_finite_rect(win, &mut tmp[..count], cancelled)?;
                 out[by0_u * ow_usize..(by0_u + bh as usize) * ow_usize]
                     .par_chunks_exact_mut(ow_usize)
                     .zip(tmp[..count].par_chunks_exact(bw_u))
@@ -244,28 +417,23 @@ fn init_unblurred_out<S: DiffusionSource>(
     Ok(())
 }
 
-/// Rescale an entire channel's accumulator buffers by an exact power-of-two factor `factor <= 1.0`.
-fn rescale_acc_channel<T: FftScalar>(
-    slots: &mut [Vec<Complex<T>>],
+/// Rescale a single target spectrum. A tiny nonzero ratio triggers a retry, not a clear.
+fn rescale_spectrum<T: FftScalar>(
+    spectrum: &mut [Complex<T>],
     factor: f64,
     cancelled: &AtomicBool,
 ) -> Result<(), DiffusionError> {
-    let scale = T::cast_f64(factor);
-    let zero = scale == T::zero_val();
-    for slot in slots {
-        if zero {
-            slot.fill(Complex::default());
-        } else {
-            slot.par_chunks_mut(8192).try_for_each(|chunk| {
-                check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
-                for v in chunk {
-                    *v = Complex::new(v.re * scale, v.im * scale);
-                }
-                Ok::<_, DiffusionError>(())
-            })?;
-        }
+    if factor < MIN_F32_RATIO {
+        return Err(DiffusionError::F32Range);
     }
-    Ok(())
+    let scale = T::cast_f64(factor);
+    spectrum.par_chunks_mut(8192).try_for_each(|chunk| {
+        check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
+        for v in chunk {
+            *v = Complex::new(v.re * scale, v.im * scale);
+        }
+        Ok(())
+    })
 }
 
 /// 3-channel bundled OLS (`f32` preview path):
@@ -329,7 +497,8 @@ fn convolve_windowed_ols_bundled<T: FftScalar, S: DiffusionSource>(
             .map(|_| vec![Complex::default(); spec_len])
             .collect()
     });
-    let mut x_scales: Vec<[f64; 3]> = vec![[0.0; 3]; max_x_blocks];
+    let mut x_scales = vec![ScaledInput::empty(); max_x_blocks];
+    let mut acc_scales = vec![ScaledInput::empty(); max_w_blocks * max_h_blocks];
     let mut h_specs: Vec<Vec<Vec<Complex<T>>>> = (0..h_channels)
         .map(|_| {
             (0..max_hp)
@@ -373,7 +542,7 @@ fn convolve_windowed_ols_bundled<T: FftScalar, S: DiffusionSource>(
         for b0 in (0..bx_count).step_by(MAX_ACC_W_F32) {
             let w_blocks = (bx_count - b0).min(MAX_ACC_W_F32);
             let active_acc = h_blocks * w_blocks;
-            let mut acc_scale = [0.0_f64; 3];
+            acc_scales[..active_acc].fill(ScaledInput::empty());
             for acc_c in &mut acc {
                 for slot in &mut acc_c[..active_acc] {
                     slot.fill(Complex::default());
@@ -429,7 +598,7 @@ fn convolve_windowed_ols_bundled<T: FftScalar, S: DiffusionSource>(
                                        dst_specs: [&mut [Complex<T>]; 3],
                                        row_buf: &mut [Complex<T>],
                                        cache: &mut InternalBlockCache|
-                 -> Result<[f64; 3], DiffusionError> {
+                 -> Result<ScaledInput, DiffusionError> {
                     let x_start = ox as isize + (ix_b - 1) * b as isize + r as isize + 1;
                     let mut min_x = u32::MAX;
                     let mut max_x = 0_u32;
@@ -448,34 +617,24 @@ fn convolve_windowed_ols_bundled<T: FftScalar, S: DiffusionSource>(
                             source,
                             cancelled,
                         )?;
-                        let block_max = (min_y..=max_y)
+                        let range = (min_y..=max_y)
                             .into_par_iter()
-                            .try_fold(
-                                || [0.0_f64; 3],
-                                |mut max_v, sy| {
-                                    check_cancelled(cancelled)
-                                        .map_err(|_| DiffusionError::Cancelled)?;
-                                    for sx in min_x..=max_x {
-                                        let p = window.sample(sx, sy);
-                                        for c in 0..3 {
-                                            max_v[c] = max_v[c].max(p[c].abs());
-                                        }
-                                    }
-                                    Ok::<_, DiffusionError>(max_v)
-                                },
-                            )
-                            .try_reduce(
-                                || [0.0_f64; 3],
-                                |a, b| Ok([a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])]),
-                            )?;
-                        let block_scale =
-                            block_max.map(|m| if m == 0.0 { 0.0 } else { f32_safe_scale(m) });
+                            .try_fold(InputRange::new, |mut range, sy| {
+                                check_cancelled(cancelled)
+                                    .map_err(|_| DiffusionError::Cancelled)?;
+                                for sx in min_x..=max_x {
+                                    range.include(window.sample(sx, sy));
+                                }
+                                Ok::<_, DiffusionError>(range)
+                            })
+                            .try_reduce(InputRange::new, |a, b| Ok(a.merge(b)))?;
+                        let scale = range.scales()?;
                         for (c, dst_spec) in dst_specs.into_iter().enumerate() {
-                            if block_scale[c] == 0.0 {
+                            if scale[c] == 0.0 {
                                 dst_spec.fill(Complex::default());
                                 continue;
                             }
-                            let inv_s = 1.0 / block_scale[c];
+                            let inv_s = 1.0 / scale[c];
                             forward_real_block(
                                 &plan,
                                 active_in,
@@ -491,7 +650,7 @@ fn convolve_windowed_ols_bundled<T: FftScalar, S: DiffusionSource>(
                                 },
                             )?;
                         }
-                        Ok(block_scale)
+                        Ok(ScaledInput { range, scale })
                     } else {
                         forward_real_block_rgb(
                             &plan, active_in, dst_specs, min_x, span_w, sx_ref, source_y, source,
@@ -501,31 +660,16 @@ fn convolve_windowed_ols_bundled<T: FftScalar, S: DiffusionSource>(
                 };
 
                 let accumulate_block_into_row = |acc: &mut [Vec<Vec<Complex<T>>>; 3],
-                                                 acc_scale: &mut [f64; 3],
+                                                 acc_scales: &mut [ScaledInput],
                                                  row_offset: usize,
                                                  x_spec: [&[Complex<T>]; 3],
-                                                 x_scale: [f64; 3],
+                                                 x_scale: ScaledInput,
                                                  ix_b: isize,
                                                  h_specs: &[Vec<Vec<Complex<T>>>]|
                  -> Result<(), DiffusionError> {
                     for c in 0..3 {
-                        let xs = x_scale[c];
+                        let xs = x_scale.scale[c];
                         if xs == 0.0 {
-                            continue;
-                        }
-                        let ratio = if acc_scale[c] == 0.0 {
-                            acc_scale[c] = xs;
-                            1.0
-                        } else if xs > acc_scale[c] {
-                            let down = acc_scale[c] / xs;
-                            rescale_acc_channel(&mut acc[c][..active_acc], down, cancelled)?;
-                            acc_scale[c] = xs;
-                            1.0
-                        } else {
-                            xs / acc_scale[c]
-                        };
-                        let ratio_t = T::cast_f64(ratio);
-                        if ratio_t == T::zero_val() {
                             continue;
                         }
                         let hc = if kernel.shared_channels { 0 } else { c };
@@ -535,9 +679,30 @@ fn convolve_windowed_ols_bundled<T: FftScalar, S: DiffusionSource>(
                         {
                             let p_signed = (b0 + slot) as isize - ix_b;
                             if p_signed >= p0 as isize && p_signed < (p0 + hp) as isize {
+                                let target = &mut acc_scales[row_offset + slot];
+                                target.range.min[c] = target.range.min[c].min(x_scale.range.min[c]);
+                                target.range.max[c] = target.range.max[c].max(x_scale.range.max[c]);
+                                if target.range.min[c] / target.range.max[c] < MIN_F32_RATIO {
+                                    return Err(DiffusionError::F32Range);
+                                }
+                                let scale = &mut target.scale[c];
+                                if *scale == 0.0 {
+                                    *scale = xs;
+                                } else if xs > *scale {
+                                    rescale_spectrum(acc_slot, *scale / xs, cancelled)?;
+                                    *scale = xs;
+                                }
+                                let ratio = xs / *scale;
+                                if ratio < MIN_F32_RATIO {
+                                    return Err(DiffusionError::F32Range);
+                                }
                                 let h = &h_specs[hc][(p_signed - p0 as isize) as usize];
                                 accumulate_spectrum_scaled(
-                                    acc_slot, x_spec[c], h, ratio_t, cancelled,
+                                    acc_slot,
+                                    x_spec[c],
+                                    h,
+                                    T::cast_f64(ratio),
+                                    cancelled,
                                 )?;
                             }
                         }
@@ -563,7 +728,7 @@ fn convolve_windowed_ols_bundled<T: FftScalar, S: DiffusionSource>(
                             )?;
                             accumulate_block_into_row(
                                 &mut acc,
-                                &mut acc_scale,
+                                &mut acc_scales,
                                 0,
                                 [&x_row[0][0], &x_row[1][0], &x_row[2][0]],
                                 block_scale,
@@ -593,7 +758,7 @@ fn convolve_windowed_ols_bundled<T: FftScalar, S: DiffusionSource>(
                         )?;
                         accumulate_block_into_row(
                             &mut acc,
-                            &mut acc_scale,
+                            &mut acc_scales,
                             w_blocks,
                             [&x_row[0][0], &x_row[1][0], &x_row[2][0]],
                             block_scale,
@@ -618,7 +783,7 @@ fn convolve_windowed_ols_bundled<T: FftScalar, S: DiffusionSource>(
                         *scale_slot = block_scale;
                         accumulate_block_into_row(
                             &mut acc,
-                            &mut acc_scale,
+                            &mut acc_scales,
                             0,
                             [&x_row[0][idx], &x_row[1][idx], &x_row[2][idx]],
                             block_scale,
@@ -637,7 +802,7 @@ fn convolve_windowed_ols_bundled<T: FftScalar, S: DiffusionSource>(
                             let ix_b = ix_min + idx as isize;
                             accumulate_block_into_row(
                                 &mut acc,
-                                &mut acc_scale,
+                                &mut acc_scales,
                                 w_blocks,
                                 [&x_row[0][idx], &x_row[1][idx], &x_row[2][idx]],
                                 *scale_slot,
@@ -657,7 +822,7 @@ fn convolve_windowed_ols_bundled<T: FftScalar, S: DiffusionSource>(
                             *scale_slot = block_scale;
                             accumulate_block_into_row(
                                 &mut acc,
-                                &mut acc_scale,
+                                &mut acc_scales,
                                 0,
                                 [&x_row[0][idx], &x_row[1][idx], &x_row[2][idx]],
                                 block_scale,
@@ -670,8 +835,7 @@ fn convolve_windowed_ols_bundled<T: FftScalar, S: DiffusionSource>(
                 }
             }
 
-            for (c, (acc_c, &scale_c)) in acc.iter_mut().zip(&acc_scale).enumerate() {
-                let p_s_scaled = p_s * scale_c * plan.inv_scale;
+            for (c, acc_c) in acc.iter_mut().enumerate() {
                 for by_rel in 0..h_blocks {
                     let by = by0_blk + by_rel;
                     let out_by0 = by * b;
@@ -680,7 +844,10 @@ fn convolve_windowed_ols_bundled<T: FftScalar, S: DiffusionSource>(
                         let bx = b0 + slot;
                         let out_bx0 = bx * b;
                         let bw = (ow_usize - out_bx0).min(b);
+                        let i = by_rel * w_blocks + slot;
+                        let scale_c = acc_scales[i].scale[c];
                         if scale_c == 0.0 {
+                            check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
                             for dy in 0..bh {
                                 let row =
                                     &mut out[(out_by0 + dy) * ow_usize..][out_bx0..out_bx0 + bw];
@@ -691,7 +858,7 @@ fn convolve_windowed_ols_bundled<T: FftScalar, S: DiffusionSource>(
                         } else {
                             inverse_real_block_blend(
                                 &plan,
-                                &mut acc_c[by_rel * w_blocks + slot],
+                                &mut acc_c[i],
                                 b - 1,
                                 b - 1,
                                 out,
@@ -702,7 +869,7 @@ fn convolve_windowed_ols_bundled<T: FftScalar, S: DiffusionSource>(
                                 bh,
                                 c,
                                 keep,
-                                p_s_scaled,
+                                p_s * scale_c * plan.inv_scale,
                                 cancelled,
                             )?;
                         }
@@ -716,8 +883,7 @@ fn convolve_windowed_ols_bundled<T: FftScalar, S: DiffusionSource>(
     check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)
 }
 
-/// Sequential per-channel OLS (`f64` exact export path): stays strictly within the 160 MiB
-/// scratch budget while accelerating every FFT with SIMD `realfft` + `rustfft`.
+/// Sequential per-channel OLS (`f64` export and wide-range preview retry).
 #[allow(clippy::too_many_arguments)]
 fn convolve_windowed_ols_sequential<T: FftScalar, S: DiffusionSource>(
     out: &mut [Channels],
@@ -1510,7 +1676,7 @@ fn forward_real_block_direct_channel<T: FftScalar, S: DiffusionSource>(
                 for (dy, out_row) in chunk.chunks_exact_mut(half_w).enumerate() {
                     let sy = source_y[y_base + dy];
                     if sy != cached_sy {
-                        source.fill_rect([min_x, sy, span_w, 1], src_line, cancelled)?;
+                        source.fill_finite_rect([min_x, sy, span_w, 1], src_line, cancelled)?;
                         cached_sy = sy;
                     }
                     for (dst, &sx) in real_buf[..active_in].iter_mut().zip(source_x) {
@@ -1542,7 +1708,7 @@ fn forward_real_block_rgb<T: FftScalar, S: DiffusionSource>(
     source_y: &[u32],
     source: &S,
     cancelled: &AtomicBool,
-) -> Result<[f64; 3], DiffusionError> {
+) -> Result<ScaledInput, DiffusionError> {
     let nx = plan.nx;
     let ny = plan.ny;
     let half_w = plan.half_w;
@@ -1559,58 +1725,46 @@ fn forward_real_block_rgb<T: FftScalar, S: DiffusionSource>(
     let mut strip_pixels = vec![[0.0_f64; 3]; strip_cap * span_w_u];
     let [spec_r, spec_g, spec_b] = dst_specs;
     let mut block_scale = [0.0_f64; 3];
+    let mut block_range = InputRange::new();
 
     for y0 in (0..active_rows).step_by(strip_cap) {
         let strip_h = (active_rows - y0).min(strip_cap);
         let strip_slice = &mut strip_pixels[..strip_h * span_w_u];
 
-        // 1. Sample each row in this strip once and record per-channel strip maxima.
-        let strip_max = strip_slice
+        // 1. Scan each sampled row once; the full range includes earlier strips.
+        let strip_range = strip_slice
             .par_chunks_exact_mut(span_w_u)
             .enumerate()
-            .try_fold(
-                || [0.0_f64; 3],
-                |mut max_v, (dy, row)| {
-                    check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
-                    let sy = source_y[y0 + dy];
-                    source.fill_rect([min_x, sy, span_w, 1], row, cancelled)?;
-                    for p in row.iter() {
-                        for c in 0..3 {
-                            max_v[c] = max_v[c].max(p[c].abs());
-                        }
-                    }
-                    Ok::<_, DiffusionError>(max_v)
-                },
-            )
-            .try_reduce(
-                || [0.0_f64; 3],
-                |a, b| Ok([a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])]),
-            )?;
+            .try_fold(InputRange::new, |mut range, (dy, row)| {
+                let sy = source_y[y0 + dy];
+                source.fill_finite_rect([min_x, sy, span_w, 1], row, cancelled)?;
+                for &p in row.iter() {
+                    range.include(p);
+                }
+                Ok::<_, DiffusionError>(range)
+            })
+            .try_reduce(InputRange::new, |a, b| Ok(a.merge(b)))?;
+        block_range = block_range.merge(strip_range);
+        let next_scales = block_range.scales()?;
 
         // 2. Promote block_scale if this strip exceeds previous rows, rescaling prior rows in place.
         let specs: [&mut [Complex<T>]; 3] = [spec_r, spec_g, spec_b];
-        for (c, spec) in specs.into_iter().enumerate() {
-            if strip_max[c] == 0.0 {
-                continue;
-            }
-            let next_scale = f32_safe_scale(strip_max[c]);
+        for (c, (spec, next_scale)) in specs.into_iter().zip(next_scales).enumerate() {
             if block_scale[c] == 0.0 {
                 block_scale[c] = next_scale;
             } else if next_scale > block_scale[c] {
-                let ratio = T::cast_f64(block_scale[c] / next_scale);
-                if y0 > 0 {
-                    spec.par_chunks_exact_mut(ny).try_for_each(|col| {
-                        check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
-                        if ratio == T::zero_val() {
-                            col[..y0].fill(Complex::default());
-                        } else {
-                            for v in &mut col[..y0] {
-                                *v = Complex::new(v.re * ratio, v.im * ratio);
-                            }
-                        }
-                        Ok::<_, DiffusionError>(())
-                    })?;
+                let ratio = block_scale[c] / next_scale;
+                if ratio < MIN_F32_RATIO {
+                    return Err(DiffusionError::F32Range);
                 }
+                let ratio = T::cast_f64(ratio);
+                spec.par_chunks_exact_mut(ny).try_for_each(|col| {
+                    check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
+                    for v in &mut col[..y0] {
+                        *v = Complex::new(v.re * ratio, v.im * ratio);
+                    }
+                    Ok::<_, DiffusionError>(())
+                })?;
                 block_scale[c] = next_scale;
             }
         }
@@ -1686,7 +1840,10 @@ fn forward_real_block_rgb<T: FftScalar, S: DiffusionSource>(
             },
         )?;
     }
-    Ok(block_scale)
+    Ok(ScaledInput {
+        range: block_range,
+        scale: block_scale,
+    })
 }
 
 fn transpose_and_col_fwd<T: FftScalar>(

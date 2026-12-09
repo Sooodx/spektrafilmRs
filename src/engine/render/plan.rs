@@ -22,7 +22,7 @@ pub(super) struct SpatialTilePlan {
     camera_active: bool,
     post_camera_neg_pad: u32,
     pub(super) enlarger_pad: u32,
-    enlarger_multiscale: bool,
+    coarse_enlarger_bytes: u64,
     pub(super) scan_pad: u32,
     pub(super) unsharp: Option<(f64, f64)>,
 }
@@ -74,18 +74,30 @@ impl SpatialTilePlan {
             settings: engine.active_camera_diffusion(),
             pixel_um,
             full_dims: dims,
-            out_rect: [0, 0, width, height],
+            out_rect: [0, 0, width.min(1), height.min(1)],
             mode: diffusion_mode,
             budget: diffusion_budget,
         });
-        let enlarger_stage = DiffusionPlan::for_window(DiffusionSpec {
-            settings: engine.active_enlarger_diffusion(),
-            pixel_um,
-            full_dims: dims,
-            out_rect: [0, 0, width, height],
-            mode: diffusion_mode,
-            budget: diffusion_budget,
-        });
+        let coarse_enlarger_bytes =
+            if matches!(diffusion_mode, DiffusionMode::MultiscalePreview { .. })
+                && engine.has_active_enlarger_diffusion()
+                && engine.has_active_film_spatial_effects()
+            {
+                engine.coarse_enlarger_scratch(grid.native_dims, full_pixel_um, diffusion_budget)
+            } else {
+                0
+            };
+        let enlarger_stage = DiffusionPlan::for_window_with_coarse_transform(
+            DiffusionSpec {
+                settings: engine.active_enlarger_diffusion(),
+                pixel_um,
+                full_dims: dims,
+                out_rect: [0, 0, width.min(1), height.min(1)],
+                mode: diffusion_mode,
+                budget: diffusion_budget,
+            },
+            coarse_enlarger_bytes,
+        );
         Self {
             grid,
             pixel_um,
@@ -95,20 +107,14 @@ impl SpatialTilePlan {
             camera_active: camera_stage.is_active(),
             post_camera_neg_pad: engine.post_camera_spatial_padding_px(pixel_um),
             enlarger_pad: enlarger_stage.local_pad_px(),
-            enlarger_multiscale: enlarger_stage.is_multiscale(),
+            coarse_enlarger_bytes,
             scan_pad: unsharp.map_or(0, |(sigma, _)| engine.unsharp_padding_px(sigma)),
             unsharp,
         }
     }
 
     pub(super) fn print_block_coalesce_span(self, engine: &Engine) -> u32 {
-        // Group up to 3 missing horizontal blocks into one negative pass when
-        // camera diffusion isn't active, amortizing halation/DIR halos across blocks.
-        if engine.has_active_film_spatial_effects() && !self.camera_active {
-            3
-        } else {
-            1
-        }
+        engine.print_block_coalesce_span(self.camera_active)
     }
 
     fn neg_pad(self) -> u32 {
@@ -206,6 +212,40 @@ impl SpatialTilePlan {
 }
 
 impl Engine {
+    fn print_block_coalesce_span(&self, camera_active: bool) -> u32 {
+        // Amortize the halation/DIR halos only if the camera optical stage is inactive.
+        if self.has_active_film_spatial_effects() && !camera_active {
+            3
+        } else {
+            1
+        }
+    }
+
+    fn coarse_enlarger_scratch(
+        &self,
+        native: [u32; 2],
+        native_pixel_um: f64,
+        budget: DiffusionBudget,
+    ) -> u64 {
+        let factor = diffusion::L1_FACTOR;
+        let [w, h] = native.map(|dim| dim.div_ceil(factor));
+        let dims = [w, h];
+        let rect = CropRect::full(w, h);
+        let raw_bytes = rect.pixels() * size_of::<Channels>() as u64;
+        let camera = DiffusionPlan::for_in_place(
+            self.active_camera_diffusion(),
+            native_pixel_um * f64::from(factor),
+            dims,
+            dims,
+            diffusion::BoundaryReflect::ALL,
+            budget,
+        );
+        camera.in_place_scratch_bytes().max(
+            self.film_stage_scratch_bytes(rect)
+                .saturating_sub(raw_bytes),
+        )
+    }
+
     /// Peak working buffers for scratch-file preparation and for final rendering.
     /// The two passes run in sequence and have separate sample caches.
     fn spatial_tile_scratch_bytes(
@@ -220,7 +260,6 @@ impl Engine {
             .unsharp_mask()
             .map_or(0, |(sigma, _)| self.unsharp_padding_px(sigma));
         let scan_rect = interior.padded(scan_pad, (fw, fh));
-        let scan_dims = [scan_rect.width, scan_rect.height];
         let scan_bytes = scan_rect.pixels() * size_of::<Channels>() as u64;
         let post_cam_pad = self.post_camera_spatial_padding_px(pixel_um);
         let cache_bytes = diffusion::sample_cache_bytes(full_dims, MAX_CACHED_SAMPLE_BLOCKS as u64);
@@ -295,11 +334,8 @@ impl Engine {
                 (develop, 0)
             } else {
                 let fill_bytes = if self.has_active_film_spatial_effects() {
-                    let coalesce_blocks = if self.spatial.has_active_camera_diffusion() {
-                        1
-                    } else {
-                        3
-                    };
+                    let coalesce_blocks =
+                        self.print_block_coalesce_span(self.spatial.has_active_camera_diffusion());
                     let width = coalesce_blocks * SAMPLE_BLOCK_SIDE;
                     let double_pad = post_cam_pad.saturating_mul(2);
                     neg_stage_bytes(CropRect::full(
@@ -323,7 +359,6 @@ impl Engine {
         } else {
             (neg_stage_bytes(scan_rect.padded(post_cam_pad, (fw, fh))), 0)
         };
-        let _ = scan_dims;
         (0, develop.max(finish + retained).max(1))
     }
 
@@ -511,17 +546,38 @@ impl SpatialTilePlan {
         NegativePlan {
             interior,
             padded,
-            camera: self.camera_active.then(|| {
-                DiffusionPlan::for_window(DiffusionSpec {
-                    settings: engine.active_camera_diffusion(),
-                    pixel_um: self.pixel_um,
-                    full_dims: self.dims(),
-                    out_rect: rect_args(padded),
-                    mode: self.diffusion_mode,
-                    budget: self.diffusion_budget,
-                })
-            }),
+            camera: self.camera_window(padded, engine),
         }
+    }
+
+    fn camera_window(self, padded: CropRect, engine: &Engine) -> Option<DiffusionPlan> {
+        self.camera_active.then(|| {
+            DiffusionPlan::for_window(DiffusionSpec {
+                settings: engine.active_camera_diffusion(),
+                pixel_um: self.pixel_um,
+                full_dims: self.dims(),
+                out_rect: rect_args(padded),
+                mode: self.diffusion_mode,
+                budget: self.diffusion_budget,
+            })
+        })
+    }
+
+    pub(super) fn print_window_fill_bytes(self, [w, h]: [u32; 2], engine: &Engine) -> u64 {
+        if !engine.has_active_film_spatial_effects() {
+            return 0;
+        }
+        let [fw, fh] = self.dims();
+        let pad = self.post_camera_neg_pad.saturating_mul(2);
+        let padded = CropRect::full(w.saturating_add(pad).min(fw), h.saturating_add(pad).min(fh));
+        let film = engine.film_stage_scratch_bytes(padded);
+        // A nested multiscale camera reserves its own window separately in the shared quota.
+        let camera = self
+            .camera_window(padded, engine)
+            .filter(|cam| !cam.is_multiscale());
+        film.max(camera.map_or(0, |cam| {
+            padded.pixels() * size_of::<Channels>() as u64 + cam.windowed_scratch_bytes(0, false)
+        }))
     }
 
     pub(super) fn dims(self) -> [u32; 2] {
@@ -536,26 +592,46 @@ impl SpatialTilePlan {
         separate: bool,
     ) -> ScanSource {
         let enlarger = || {
-            DiffusionPlan::for_window(DiffusionSpec {
+            let spec = DiffusionSpec {
                 settings: engine.active_enlarger_diffusion(),
                 pixel_um: self.pixel_um,
                 full_dims: self.dims(),
                 out_rect: rect_args(scan_rect),
                 mode: self.diffusion_mode,
                 budget: self.diffusion_budget,
-            })
+            };
+            let plan =
+                DiffusionPlan::for_window_with_coarse_transform(spec, self.coarse_enlarger_bytes);
+            if plan.is_multiscale() {
+                let pad = plan.local_pad_px().saturating_mul(2);
+                let [fw, fh] = self.dims();
+                let halo = [
+                    scan_rect.width.saturating_add(pad).min(fw),
+                    scan_rect.height.saturating_add(pad).min(fh),
+                ];
+                let fill = self.print_window_fill_bytes(halo, engine);
+                if plan.windowed_scratch_bytes(fill, true) > self.diffusion_budget.scratch_bytes {
+                    // Resolve this fallback before any caller reads the plan's pad/steps.
+                    return DiffusionPlan::for_window(DiffusionSpec {
+                        mode: DiffusionMode::Exact,
+                        ..spec
+                    });
+                }
+            }
+            plan
         };
         if separate {
             ScanSource::Scratch(enlarger())
         } else if engine.has_active_enlarger_diffusion() {
-            if self.enlarger_multiscale {
-                ScanSource::Windowed(enlarger())
+            let window = enlarger();
+            if window.is_multiscale() {
+                ScanSource::Windowed(window)
             } else {
-                let rect = scan_rect.padded(self.enlarger_pad, self.grid.dimensions());
+                let rect = scan_rect.padded(window.local_pad_px(), self.grid.dimensions());
                 if rect.pixels() <= MAX_MATERIALIZED_ENLARGER_PIXELS {
                     ScanSource::Materialized(self.negative(rect, engine))
                 } else {
-                    ScanSource::Windowed(enlarger())
+                    ScanSource::Windowed(window)
                 }
             }
         } else {
