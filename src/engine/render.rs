@@ -1,14 +1,14 @@
 //! Spatial Render Pipeline: immutable stride-one input views, typed previews and exports.
-//! The sessions own layout, spatial scheduling, and output transforms, but not file encoding.
+//! Render requests own layout, spatial scheduling, and output transforms, but not file encoding.
 
 use super::{
     Channels, CropRect, Engine, OutputColorSpace, OutputTransform, SpatialOrigin, check_cancelled,
     crop_channels,
     diffusion::{
         self, CoarseInput, DiffusionBudget, DiffusionCache, DiffusionError, DiffusionMode,
-        DiffusionPlan, DiffusionSource, DiffusionSpec, FarFieldContext, InternalBlockCache,
-        MAX_CACHED_SAMPLE_BLOCKS, OLS_TILE_HEIGHT, OLS_TILE_SIDE, PrecisionPolicy,
-        SAMPLE_BLOCK_SIDE,
+        DiffusionPlan, DiffusionSource, DiffusionSpec, DiffusionSupport, FarFieldContext,
+        InPlaceDiffusionPlan, InternalBlockCache, MAX_CACHED_SAMPLE_BLOCKS, NearSourceScratch,
+        OLS_TILE_HEIGHT, OLS_TILE_SIDE, PrecisionPolicy, SAMPLE_BLOCK_SIDE, WindowDiffusionPlan,
     },
     encode_scan, encode_srgb,
     spatial::{self, GlareField, apply_unsharp_mask_cancellable},
@@ -26,6 +26,8 @@ use std::{
 
 mod cache;
 mod export;
+mod memory;
+mod overview;
 mod plan;
 mod preview;
 mod progress;
@@ -37,6 +39,8 @@ mod tile;
 use cache::DetailNegativeKey;
 pub(crate) use cache::PreviewCache;
 pub(crate) use export::Export;
+#[cfg(test)]
+pub(crate) use memory::cgroup_available_memory_from;
 use plan::SpatialTilePlan;
 pub(crate) use preview::Preview;
 pub use preview::PreviewRegion;
@@ -51,12 +55,29 @@ pub(crate) enum RenderError {
     Cancelled,
     InvalidInput(&'static str),
     MissingEngine,
-    PreviewFailed,
+    RenderFailed,
+    WindowTooLarge,
+    OutOfBudget,
+    SourceIo(io::Error),
     OutputTooLarge,
     ScratchIo {
         directory: PathBuf,
         source: io::Error,
     },
+}
+
+impl From<DiffusionError> for RenderError {
+    fn from(error: DiffusionError) -> Self {
+        match error {
+            DiffusionError::Cancelled => Self::Cancelled,
+            DiffusionError::WindowTooLarge => Self::WindowTooLarge,
+            DiffusionError::OutOfBudget => Self::OutOfBudget,
+            DiffusionError::SourceIo(error) => Self::SourceIo(error),
+            DiffusionError::InvalidPlan
+            | DiffusionError::F32Range
+            | DiffusionError::RenderFailed => Self::RenderFailed,
+        }
+    }
 }
 
 impl From<()> for RenderError {
@@ -117,6 +138,71 @@ impl<G: PixelGrid> Input<G> {
             stride,
         }
     }
+}
+
+/// The bound view is shared by one-shot render requests. Frame rendering
+/// requires an engine; preview requests can also render the original.
+struct SpatialRender<G, E> {
+    input: Input<G>,
+    engine: E,
+}
+
+impl<G: PixelGrid, E> SpatialRender<G, E> {
+    fn bind(engine: E, grid: G) -> Result<Self, RenderError> {
+        Ok(Self {
+            input: Input::bind(grid)?,
+            engine,
+        })
+    }
+
+    fn render<R: RenderRequest<E>>(
+        &self,
+        request: R,
+        context: RenderContext<'_>,
+    ) -> Result<R::Output, RenderError> {
+        check_cancelled(context.cancelled)?;
+        request.run(self, context)
+    }
+}
+
+struct RenderContext<'a> {
+    cancelled: &'a AtomicBool,
+    /// `None` probes when needed; `Some(bytes)`, including zero, is authoritative.
+    memory_headroom: Option<u64>,
+}
+
+impl RenderContext<'_> {
+    fn observed_headroom(&self) -> Option<u64> {
+        memory::resolve_headroom(self.memory_headroom, memory::probe_headroom)
+    }
+}
+
+struct Frame<'a, Q> {
+    target: ExportTarget<Q>,
+    scratch_dir: &'a Path,
+    report: &'a (dyn Fn(ProgressUpdate) + Sync),
+}
+
+struct Overview<'a, Q> {
+    max_side: u32,
+    cache: Option<&'a PreviewCache>,
+    color_space: Option<OutputColorSpace>,
+    map: Q,
+}
+
+struct ViewportRegions<'a> {
+    requests: &'a [PreviewRegion],
+    cache: Option<&'a PreviewCache>,
+}
+
+trait RenderRequest<E> {
+    type Output;
+
+    fn run<G: PixelGrid>(
+        self,
+        pipeline: &SpatialRender<G, E>,
+        context: RenderContext<'_>,
+    ) -> Result<Self::Output, RenderError>;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -226,6 +312,14 @@ pub(crate) trait PixelMap: Sync {
 pub(crate) struct Rgb8;
 pub(crate) struct Rgb16;
 pub(crate) struct Rgb32f;
+struct DisplayRgba;
+
+impl PixelMap for DisplayRgba {
+    type Pixel = Rgba<u8>;
+    fn map(&self, rgb: Channels) -> Self::Pixel {
+        display_pixel(rgb)
+    }
+}
 
 impl PixelMap for Rgb8 {
     type Pixel = Rgb<u8>;
@@ -284,7 +378,8 @@ impl ExportTarget<Rgb32f> {
 
 #[derive(Clone, Copy)]
 pub(crate) struct ExportResources<'a> {
-    /// Zero means unknown: bounded rendering remains available.
-    pub available_memory_bytes: u64,
+    /// `None` probes host/cgroup headroom when considering a full-frame pass.
+    /// `Some(0)` is known zero headroom; the bounded export fallback remains available.
+    pub memory_headroom: Option<u64>,
     pub scratch_dir: &'a Path,
 }

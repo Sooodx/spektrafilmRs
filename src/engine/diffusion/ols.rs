@@ -85,14 +85,15 @@ impl ScaledInput {
     }
 }
 
-/// Number of `on_step` ticks emitted by `convolve_windowed_ols`.
-pub(super) fn progress_steps(
+/// Estimate local milestones for one pass, independent of the render's stage weight.
+fn estimated_milestones(
     out_w: u32,
     out_h: u32,
     radius: usize,
     block_side: usize,
     shared_channels: bool,
-    is_f32: bool,
+    bundled: bool,
+    windowed: bool,
 ) -> u64 {
     let b = block_side as u64;
     let bx = u64::from(out_w).div_ceil(b);
@@ -100,16 +101,29 @@ pub(super) fn progress_steps(
     let p_count = (2 * radius as u64 + 1).div_ceil(b);
     let blocks = bx * by;
     let psf_count = if shared_channels { 1 } else { 3 };
-    if is_f32 {
+    let init = if windowed { blocks } else { 0 };
+    if bundled {
         let groups = bx.div_ceil(MAX_ACC_W_F32 as u64) * by.div_ceil(MAX_ACC_H as u64);
         let p_groups = p_count.div_ceil(MAX_PSF_CHUNK_F32 as u64);
         // Init blocks + PSF octants + bundled partition rows + 3-channel inverse blocks.
-        blocks + psf_count + groups * p_groups * p_count + 3 * blocks
+        init + psf_count + groups * p_groups * p_count + 3 * blocks
     } else {
         let groups = bx.div_ceil(MAX_ACC_W as u64) * by.div_ceil(MAX_ACC_H as u64);
         let p_groups = p_count.div_ceil(MAX_PSF_CHUNK_F64 as u64);
         // Init blocks + PSF octants + per-channel partition rows and inverse blocks.
-        blocks + psf_count + 3 * (groups * p_groups * p_count + blocks)
+        init + psf_count + 3 * (groups * p_groups * p_count + blocks)
+    }
+}
+
+fn milestone_reporter(
+    estimate: u64,
+    [start, end]: [f64; 2],
+    report: &mut dyn FnMut(f64),
+) -> impl FnMut() + '_ {
+    let mut done = 0;
+    move || {
+        done += 1;
+        report(start + (end - start) * (done as f64 / estimate.max(1) as f64).min(1.0));
     }
 }
 
@@ -305,11 +319,28 @@ pub(super) fn convolve_windowed_ols<T: FftScalar, S: DiffusionSource>(
     source: &S,
     cache: &mut InternalBlockCache,
     cancelled: &AtomicBool,
-    on_step: &mut dyn FnMut(),
+    report: &mut dyn FnMut(f64),
 ) -> Result<(), DiffusionError> {
+    check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
+    let estimate = |bundled| {
+        estimated_milestones(
+            out_rect[2],
+            out_rect[3],
+            kernel.radius,
+            block_side,
+            kernel.shared_channels,
+            bundled,
+            true,
+        )
+    };
     if T::IS_F32 {
-        let mut emitted = 0;
-        match convolve_windowed_ols_bundled::<T, S>(
+        // A range error can occur late in the bundled pass. Leave it room to retry.
+        let mut last = 0.0;
+        let mut track = |fraction| {
+            last = fraction;
+            report(fraction);
+        };
+        let attempt = convolve_windowed_ols_bundled::<T, S>(
             out,
             out_rect,
             kernel,
@@ -319,44 +350,35 @@ pub(super) fn convolve_windowed_ols<T: FftScalar, S: DiffusionSource>(
             source,
             cache,
             cancelled,
-            &mut || {
-                emitted += 1;
-                on_step();
-            },
-        ) {
-            Err(DiffusionError::F32Range) => {
-                convolve_windowed_ols_sequential::<f64, S>(
-                    out,
-                    out_rect,
-                    kernel,
-                    inv_norm,
-                    full_dims,
-                    block_side,
-                    source,
-                    cache,
-                    cancelled,
-                    &mut || {},
-                )?;
-                let steps = progress_steps(
-                    out_rect[2],
-                    out_rect[3],
-                    kernel.radius,
-                    block_side,
-                    kernel.shared_channels,
-                    true,
-                );
-                for _ in emitted..steps {
-                    check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
-                    on_step();
-                }
-                check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)
-            }
+            &mut milestone_reporter(estimate(true), [0.0, 0.95], &mut track),
+        );
+        match attempt {
+            Err(DiffusionError::F32Range) => convolve_windowed_ols_sequential::<f64, S>(
+                out,
+                out_rect,
+                kernel,
+                inv_norm,
+                full_dims,
+                block_side,
+                source,
+                cache,
+                cancelled,
+                &mut milestone_reporter(estimate(false), [last, 1.0], report),
+            ),
             result => result,
         }
     } else {
         convolve_windowed_ols_sequential::<T, S>(
-            out, out_rect, kernel, inv_norm, full_dims, block_side, source, cache, cancelled,
-            on_step,
+            out,
+            out_rect,
+            kernel,
+            inv_norm,
+            full_dims,
+            block_side,
+            source,
+            cache,
+            cancelled,
+            &mut milestone_reporter(estimate(false), [0.0, 1.0], report),
         )
     }
 }
@@ -379,6 +401,7 @@ fn init_unblurred_out<S: DiffusionSource>(
     for by0 in (0..oh).step_by(b) {
         let bh = (oh - by0).min(b as u32);
         for bx0 in (0..ow).step_by(b) {
+            check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
             let bw = (ow - bx0).min(b as u32);
             let win = [ox + bx0, oy + by0, bw, bh];
             let bw_u = bw as usize;
@@ -519,7 +542,9 @@ fn convolve_windowed_ols_bundled<T: FftScalar, S: DiffusionSource>(
         let oct = kernel
             .octant_channel_budgeted::<T>(0, inv_norm[0], 1, cancelled)
             .ok_or(DiffusionError::Cancelled)?;
-        on_step();
+        if oct.is_some() {
+            on_step();
+        }
         [oct, None, None]
     } else {
         let mut arr = [None, None, None];
@@ -527,7 +552,9 @@ fn convolve_windowed_ols_bundled<T: FftScalar, S: DiffusionSource>(
             *slot = kernel
                 .octant_channel_budgeted::<T>(c, inv_norm[c], 3, cancelled)
                 .ok_or(DiffusionError::Cancelled)?;
-            on_step();
+            if slot.is_some() {
+                on_step();
+            }
         }
         arr
     };
@@ -1217,7 +1244,9 @@ fn convolve_ols_sequential<T: FftScalar, I: SequentialOlsInput<T>>(
         let octant = kernel
             .octant_channel_budgeted::<T>(0, inv_norm[0], 1, cancelled)
             .ok_or(DiffusionError::Cancelled)?;
-        on_step();
+        if octant.is_some() {
+            on_step();
+        }
         octant
     } else {
         None
@@ -1234,7 +1263,9 @@ fn convolve_ols_sequential<T: FftScalar, I: SequentialOlsInput<T>>(
             let octant = kernel
                 .octant_channel_budgeted::<T>(psf_c, inv_norm[psf_c], 1, cancelled)
                 .ok_or(DiffusionError::Cancelled)?;
-            on_step();
+            if octant.is_some() {
+                on_step();
+            }
             octant
         };
         let octant = shared_octant.as_deref().or(owned_octant.as_deref());
@@ -1369,8 +1400,19 @@ pub(super) fn apply_in_place_ols<T: FftScalar>(
     reflect: BoundaryReflect,
     block_side: usize,
     cancelled: &AtomicBool,
+    report: &mut dyn FnMut(f64),
 ) -> Option<()> {
+    check_cancelled(cancelled).ok()?;
     let active_in = 2 * block_side - 1;
+    let estimate = estimated_milestones(
+        width as u32,
+        height as u32,
+        kernel.radius,
+        block_side,
+        kernel.shared_channels,
+        false,
+        false,
+    );
     convolve_ols_sequential::<T, _>(
         pixels,
         [width, height],
@@ -1389,7 +1431,7 @@ pub(super) fn apply_in_place_ols<T: FftScalar>(
             radius: kernel.radius,
         },
         cancelled,
-        &mut || {},
+        &mut milestone_reporter(estimate, [0.0, 1.0], report),
     )
     .ok()
 }
@@ -1925,6 +1967,100 @@ mod tests {
     }
 
     #[test]
+    fn bundled_ols_range_retry_reports_real_progress_and_can_cancel() {
+        // B=16 and r=19 split three PSF columns across two chunks. The output
+        // covers a two-row group followed by an odd single-row tail.
+        let dims = [64, 40];
+        let settings = DiffusionFilterSettings {
+            enabled: true,
+            family: DiffusionFilterFamily::CineBloom,
+            ..DiffusionFilterSettings::default()
+        };
+        let kernel = DiffusionKernel::new(settings, 6.0, dims).unwrap();
+        assert_eq!(kernel.radius, 19);
+        let cancelled = AtomicBool::new(false);
+        let norm = kernel.normalization::<3>(&cancelled).unwrap();
+        let rect = [8, 2, 33, 35];
+        let mut pixels = vec![[1e-12, 0.3, -2e-7]; 64 * 40];
+        pixels[17 * 64 + 24] = [1e40, 3.0, -1e30];
+        for expensive in [false, true] {
+            cancelled.store(false, Relaxed);
+            let source = TestSource {
+                pixels: &pixels,
+                width: dims[0],
+                expensive,
+                fail: AtomicBool::new(false),
+            };
+            let mut out = vec![[0.0; 3]; 33 * 35];
+            let mut exact = out.clone();
+            let mut attempt_milestones = 0;
+            let attempt = convolve_windowed_ols_bundled::<f32, _>(
+                &mut out,
+                rect,
+                &kernel,
+                norm,
+                dims,
+                16,
+                &source,
+                &mut InternalBlockCache::default(),
+                &cancelled,
+                &mut || attempt_milestones += 1,
+            );
+            assert!(matches!(attempt, Err(DiffusionError::F32Range)));
+            assert!(attempt_milestones > 0);
+
+            let retry = |out: &mut [Channels], report: &mut dyn FnMut(f64)| {
+                convolve_windowed_ols::<f32, _>(
+                    out,
+                    rect,
+                    &kernel,
+                    norm,
+                    dims,
+                    16,
+                    &source,
+                    &mut InternalBlockCache::default(),
+                    &cancelled,
+                    report,
+                )
+            };
+            let mut progress = Vec::new();
+            retry(&mut out, &mut |fraction| progress.push(fraction)).unwrap();
+            super::super::assert_normalized_progress(&progress);
+            assert!(progress[attempt_milestones] > progress[attempt_milestones - 1]);
+            assert_eq!(progress.last(), Some(&1.0));
+            convolve_windowed_ols::<f64, _>(
+                &mut exact,
+                rect,
+                &kernel,
+                norm,
+                dims,
+                16,
+                &source,
+                &mut InternalBlockCache::default(),
+                &cancelled,
+                &mut |_| {},
+            )
+            .unwrap();
+            assert_same_bits(&out, &exact);
+
+            let mut stopped = Vec::new();
+            out.fill([0.0; 3]);
+            let result = retry(&mut out, &mut |fraction| {
+                stopped.push(fraction);
+                if stopped.len() > attempt_milestones {
+                    cancelled.store(true, Relaxed);
+                }
+            });
+            assert!(matches!(result, Err(DiffusionError::Cancelled)));
+            assert_eq!(stopped, progress[..=attempt_milestones]);
+            assert_ne!(
+                out, exact,
+                "cancellation must interrupt the f64 pass, not its reporting after completion"
+            );
+        }
+    }
+
+    #[test]
     fn sequential_ols_matches_spatial_and_both_window_sources_bitwise() {
         let [w, h] = DIMS;
         // 4×3 output blocks (including both row-group heights and two odd tails),
@@ -1945,6 +2081,7 @@ mod tests {
                 BoundaryReflect::ALL,
                 BLOCK,
                 &cancelled,
+                &mut |_| {},
             )
             .unwrap();
 
@@ -1956,8 +2093,8 @@ mod tests {
                     fail: AtomicBool::new(false),
                 };
                 let mut out = vec![[0.0; 3]; src.len()];
-                let mut ticks = 0;
-                convolve_windowed_ols_sequential::<f64, _>(
+                let mut progress = Vec::new();
+                convolve_windowed_ols::<f64, _>(
                     &mut out,
                     [0, 0, w, h],
                     &kernel,
@@ -1967,13 +2104,10 @@ mod tests {
                     &source,
                     &mut InternalBlockCache::default(),
                     &cancelled,
-                    &mut || ticks += 1,
+                    &mut |fraction| progress.push(fraction),
                 )
                 .unwrap();
-                assert_eq!(
-                    ticks,
-                    progress_steps(w, h, RADIUS, BLOCK, kernel.shared_channels, false)
-                );
+                super::super::assert_normalized_progress(&progress);
                 assert_same_bits(&out, &in_place);
             }
 
@@ -2058,6 +2192,7 @@ mod tests {
             BoundaryReflect::ALL,
             BLOCK,
             &cancelled,
+            &mut |_| {},
         )
         .unwrap();
         assert_same_bits(&hdr, &expected);
@@ -2078,8 +2213,8 @@ mod tests {
                 expensive,
                 fail: AtomicBool::new(false),
             };
-            let mut ticks = 0;
-            let result = convolve_windowed_ols_sequential::<f64, _>(
+            let mut progress = Vec::new();
+            let result = convolve_windowed_ols::<f64, _>(
                 &mut [[0.0; 3]; 25],
                 rect,
                 &kernel,
@@ -2089,8 +2224,8 @@ mod tests {
                 &source,
                 &mut InternalBlockCache::default(),
                 &cancelled,
-                &mut || {
-                    ticks += 1;
+                &mut |fraction| {
+                    progress.push(fraction);
                     // After init, loading the adjacent block must fail even with caching.
                     source.fail.store(true, Relaxed);
                 },
@@ -2098,7 +2233,8 @@ mod tests {
             assert!(
                 matches!(result, Err(DiffusionError::SourceIo(err)) if err.kind() == io::ErrorKind::UnexpectedEof)
             );
-            assert_eq!(ticks, 2); // Init and shared octant, but no complete partition row.
+            super::super::assert_normalized_progress(&progress);
+            assert!(*progress.last().unwrap() < 1.0);
         }
 
         let source = TestSource {
@@ -2107,11 +2243,10 @@ mod tests {
             expensive: false,
             fail: AtomicBool::new(false),
         };
-        let steps = progress_steps(rect[2], rect[3], RADIUS, BLOCK, true, false);
-        for stop in [3, steps] {
+        for stop in [0.15, 1.0] {
             cancelled.store(false, Relaxed);
-            let mut ticks = 0;
-            let result = convolve_windowed_ols_sequential::<f64, _>(
+            let mut progress = Vec::new();
+            let result = convolve_windowed_ols::<f64, _>(
                 &mut [[0.0; 3]; 25],
                 rect,
                 &kernel,
@@ -2121,15 +2256,16 @@ mod tests {
                 &source,
                 &mut InternalBlockCache::default(),
                 &cancelled,
-                &mut || {
-                    ticks += 1;
-                    if ticks == stop {
+                &mut |fraction| {
+                    progress.push(fraction);
+                    if fraction >= stop {
                         cancelled.store(true, Relaxed);
                     }
                 },
             );
             assert!(matches!(result, Err(DiffusionError::Cancelled)));
-            assert_eq!(ticks, stop);
+            super::super::assert_normalized_progress(&progress);
+            assert!(*progress.last().unwrap() >= stop);
         }
 
         let mut in_place = pixels();
@@ -2144,6 +2280,7 @@ mod tests {
                 BoundaryReflect::ALL,
                 BLOCK,
                 &cancelled,
+                &mut |_| {},
             )
             .is_none()
         );

@@ -1,4 +1,4 @@
-use super::plan::{ExportPlan, FullFramePlan, ScanSource, TiledPlan};
+use super::plan::{ExportPlan, ScanSource, TILE_SCRATCH_BUDGET_BYTES, TileAdmission};
 use super::*;
 use crate::engine::{
     DiffusionFilterFamily, DiffusionFilterSettings, OutputPath, ScannerSettings, Settings,
@@ -79,6 +79,13 @@ fn assert_reports(updates: &[ProgressUpdate], height: u32, success: bool) {
     assert!(updates.windows(2).all(|w| w[0].per_mille <= w[1].per_mille && w[0].rows_completed <= w[1].rows_completed));
     if success {
         assert_eq!(
+            updates[updates.len() - 2],
+            ProgressUpdate {
+                per_mille: 999,
+                rows_completed: height,
+            }
+        );
+        assert_eq!(
             updates.last(),
             Some(&ProgressUpdate {
                 per_mille: 1000,
@@ -105,10 +112,32 @@ fn filter() -> DiffusionFilterSettings {
     }
 }
 
+const DUAL_OPTICAL_DIMS: [u32; 2] = [1531, 1873];
+
+fn dual_optical_engine() -> Engine {
+    Engine::new(Settings {
+        spatial: SpatialSettings {
+            camera_diffusion: DiffusionFilterSettings {
+                halo_warmth: -0.85, // CineBloom's base warmth is 0.85.
+                ..filter()
+            },
+            enlarger_diffusion: DiffusionFilterSettings {
+                family: DiffusionFilterFamily::Glimmerglass,
+                spatial_scale: 0.25,
+                halo_warmth: 0.0,
+                ..filter()
+            },
+            ..SpatialSettings::default()
+        },
+        ..Settings::default()
+    })
+    .unwrap()
+}
+
 #[test]
 fn export_resources_select_full_frame_or_scratch_and_cancel_without_completion() {
-    // Above the direct FFT limit, but small enough to fit the full-frame budget.
-    let dims = [2400, 1600];
+    // The windowed camera working set exceeds the tile budget.
+    let dims = DUAL_OPTICAL_DIMS;
     let samples = AtomicUsize::new(0);
     let grid = Grid {
         info: grid_info(dims, 6.0),
@@ -117,15 +146,7 @@ fn export_resources_select_full_frame_or_scratch_and_cancel_without_completion()
             [if (x + y) % 77 == 0 { 4.0 } else { 0.12 }; 3]
         },
     };
-    let engine = Engine::new(Settings {
-        spatial: SpatialSettings {
-            camera_diffusion: filter(),
-            enlarger_diffusion: filter(),
-            ..SpatialSettings::default()
-        },
-        ..Settings::default()
-    })
-    .unwrap();
+    let engine = dual_optical_engine();
     let export = Export::bind(&engine, grid).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("missing");
@@ -135,7 +156,7 @@ fn export_resources_select_full_frame_or_scratch_and_cancel_without_completion()
         let result = export.render(
             ExportTarget::rgb8(OutputColorSpace::Srgb),
             ExportResources {
-                available_memory_bytes: available,
+                memory_headroom: Some(available),
                 scratch_dir,
             },
             &cancelled,
@@ -202,11 +223,100 @@ fn rotated_hdr_input() -> Grid<impl Fn(u32, u32) -> Channels + Copy> {
     }
 }
 
+#[test]
+fn rotated_hdr_ols_windows_match_reflected_fft_across_block_seams() {
+    struct FrameSamples<'a> {
+        pixels: &'a [Channels],
+        width: usize,
+    }
+    impl DiffusionSource for FrameSamples<'_> {
+        fn fill_rect(
+            &self,
+            [x, y, w, h]: [u32; 4],
+            dst: &mut [Channels],
+            cancelled: &AtomicBool,
+        ) -> Result<(), DiffusionError> {
+            check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
+            for (dy, row) in dst
+                .chunks_exact_mut(w as usize)
+                .enumerate()
+                .take(h as usize)
+            {
+                let start = (y as usize + dy) * self.width + x as usize;
+                row.copy_from_slice(&self.pixels[start..start + w as usize]);
+            }
+            Ok(())
+        }
+    }
+    let grid = rotated_hdr_input();
+    let dims @ [w, h] = grid.info.dims;
+    let cancelled = AtomicBool::new(false);
+    let pixels: Vec<_> = (0..h)
+        .flat_map(|y| (0..w).map(move |x| grid.sample(x, y)))
+        .collect();
+    let mut expected = pixels.clone();
+    let pixel_um = grid.info.pixel_um;
+    let settings = DiffusionFilterSettings {
+        family: DiffusionFilterFamily::BlackProMist,
+        spatial_scale: 0.25,
+        halo_warmth: -0.25,
+        ..filter()
+    };
+    let fft = reference_optics(settings, pixel_um, dims, dims);
+    assert!(!fft.uses_ols());
+    fft.execute_in_place(&mut expected, &cancelled, &mut |_| {})
+        .unwrap();
+    let source = FrameSamples {
+        pixels: &pixels,
+        width: w as usize,
+    };
+    let support = DiffusionSupport::new(settings, pixel_um, dims, DiffusionMode::Exact);
+    // The small fixture fits the export FFT ceiling. At the numerical seam,
+    // a zero direct-FFT allowance selects OLS without modifying an admitted plan.
+    for [x, width] in [[0, 520], [500, 540], [1024, 576]] {
+        let plan = WindowDiffusionPlan::exact(
+            DiffusionSpec {
+                settings,
+                pixel_um,
+                full_dims: dims,
+                out_rect: [x, 0, width, h],
+                mode: DiffusionMode::Exact,
+                budget: DiffusionBudget {
+                    scratch_bytes: 0,
+                    ..DiffusionBudget::EXPORT_TILE
+                },
+            },
+            support,
+        );
+        assert!(plan.uses_ols());
+        let actual = plan
+            .execute_windowed(&source, None, None, &cancelled, &mut |_| {})
+            .unwrap();
+        for (y, row) in actual.chunks_exact(width as usize).enumerate() {
+            let start = y * w as usize + x as usize;
+            assert_linear_agrees(
+                row.as_flattened(),
+                expected[start..start + width as usize].as_flattened(),
+            );
+        }
+    }
+}
+
 fn reference_frame<G: PixelGrid>(
     grid: G,
     engine: &Engine,
     stride: u32,
     output: Option<&OutputTransform>,
+) -> Vec<Channels> {
+    reference_frame_with_optical_extent(grid, engine, stride, output, None)
+}
+
+fn reference_frame_with_optical_extent<G: PixelGrid>(
+    grid: G,
+    engine: &Engine,
+    stride: u32,
+    output: Option<&OutputTransform>,
+    optical_extent: Option<[u32; 2]>,
 ) -> Vec<Channels> {
     let input = Input::bind(grid).unwrap();
     let sampling = input.sampling(stride);
@@ -214,25 +324,39 @@ fn reference_frame<G: PixelGrid>(
     let rect = CropRect::full(w, h);
     let pixel_um = input.info.pixel_um * f64::from(stride);
     let cancelled = AtomicBool::new(false);
-    let pixels = input.sample_grid(sampling, rect, &cancelled).unwrap();
-    let densities = engine.develop_negative_buffer_at(
-        &pixels,
-        w as usize,
-        h as usize,
-        pixel_um,
-        sampling.origin(),
-    );
-    let print = engine.has_active_enlarger_diffusion().then(|| {
-        engine
-            .expose_and_diffuse_print_cancellable(
-                &densities,
-                [0, 0, w, h],
-                [0, 0, w, h],
-                [w, h],
+    let mut densities = input.sample_grid(sampling, rect, &cancelled).unwrap();
+    let dims = [w, h];
+    let optical_extent = optical_extent.unwrap_or(dims);
+    engine
+        .develop_negative_in_place_with_camera(
+            &mut densities,
+            w as usize,
+            h as usize,
+            pixel_um,
+            sampling.origin(),
+            Some(reference_optics(
+                engine.active_camera_diffusion(),
                 pixel_um,
-                &cancelled,
-            )
-            .unwrap()
+                optical_extent,
+                dims,
+            )),
+            &cancelled,
+        )
+        .unwrap();
+    let print = engine.has_active_enlarger_diffusion().then(|| {
+        let mut raw: Vec<_> = densities
+            .iter()
+            .map(|&d| engine.print_linear_exposure(d).unwrap())
+            .collect();
+        reference_optics(
+            engine.active_enlarger_diffusion(),
+            pixel_um,
+            optical_extent,
+            dims,
+        )
+        .execute_in_place(&mut raw, &cancelled, &mut |_| {})
+        .unwrap();
+        raw
     });
     let glare = sampling.print_glare(engine, rect, &cancelled).unwrap();
     let mut linear: Vec<_> = densities
@@ -264,10 +388,39 @@ fn reference_frame<G: PixelGrid>(
     linear
 }
 
+fn reference_optics(
+    settings: DiffusionFilterSettings,
+    pixel_um: f64,
+    full_dims: [u32; 2],
+    dims: [u32; 2],
+) -> InPlaceDiffusionPlan {
+    DiffusionPlan::for_in_place(
+        settings,
+        pixel_um,
+        full_dims,
+        dims,
+        diffusion::BoundaryReflect::ALL,
+        DiffusionBudget::full_frame(PrecisionPolicy::ExactF64),
+    )
+}
+
+fn assert_linear_agrees(actual: &[f64], expected: &[f64]) {
+    assert_eq!(actual.len(), expected.len());
+    let max_err = actual
+        .iter()
+        .zip(expected)
+        .map(|(a, b)| {
+            assert!(a.is_finite() && b.is_finite());
+            (a - b).abs()
+        })
+        .fold(0.0, f64::max);
+    assert!(max_err < 1e-8, "max error {max_err:e}");
+}
+
 #[test]
-fn rotated_hdr_fft_ols_and_disk_agree_with_reference() {
+fn rotated_hdr_frame_and_viewport_match_full_reflected_reference() {
     let grid = rotated_hdr_input();
-    let dims @ [w, h] = grid.info.dims;
+    let [w, h] = grid.info.dims;
     let engine = Engine::new_with_seed(
         Settings {
             film: 10,
@@ -310,88 +463,24 @@ fn rotated_hdr_fft_ols_and_disk_agree_with_reference() {
     let transform = engine.output_transform(OutputColorSpace::Srgb, false);
     let expected = reference_frame(grid, &engine, 1, Some(&transform));
     let dir = tempfile::tempdir().unwrap();
-    let export = Export::bind(&engine, grid).unwrap();
-    let via_session = export
+    let updates = Mutex::new(Vec::new());
+    let actual = SpatialRender::bind(&engine, grid)
+        .unwrap()
         .render(
-            linear_target(),
-            ExportResources {
-                available_memory_bytes: 0,
+            Frame {
+                target: linear_target(),
                 scratch_dir: dir.path(),
+                report: &|p| updates.lock().unwrap().push(p),
             },
-            &cancelled,
-            &|_| {},
+            RenderContext {
+                cancelled: &cancelled,
+                memory_headroom: Some(0),
+            },
         )
         .unwrap();
-    assert!(
-        via_session
-            .as_raw()
-            .iter()
-            .zip(expected.as_flattened())
-            .all(|(a, b)| (a - b).abs() < 1e-8)
-    );
-    let spatial = SpatialTilePlan::new(
-        Input::bind(grid).unwrap().sampling(1),
-        grid.info.pixel_um,
-        &engine,
-    );
-    let full = FullFramePlan::new(
-        spatial,
-        &engine,
-        engine
-            .full_frame_diffusion_export_steps(dims, spatial.pixel_um, 256 << 20)
-            .unwrap(),
-    );
-    let mut coupled =
-        TiledPlan::new(spatial, &engine, [OLS_TILE_SIDE, h], false, &cancelled).unwrap();
-    // At only 36 rows the fixture naturally fits direct FFT. Choose the real OLS
-    // window plan for this private test, without exposing a strategy switch to callers.
-    for job in &mut coupled.jobs {
-        let mut window = DiffusionPlan::for_window(DiffusionSpec {
-            settings: engine.active_enlarger_diffusion(),
-            pixel_um: spatial.pixel_um,
-            full_dims: dims,
-            out_rect: plan::rect_args(job.scan_rect),
-            mode: DiffusionMode::Exact,
-            budget: DiffusionBudget::EXPORT_TILE,
-        });
-        window.use_ols_for_test();
-        job.source = ScanSource::Windowed(window);
-    }
-    let disk = TiledPlan::new(
-        spatial,
-        &engine,
-        [2 * SAMPLE_BLOCK_SIDE, h],
-        true,
-        &cancelled,
-    )
-    .unwrap();
-    assert_eq!(coupled.jobs[1].finish.interior.x, 1536);
-    assert_eq!(disk.jobs[1].finish.interior.x, 1024);
-    for plan in [
-        ExportPlan::FullFrame(spatial, full),
-        ExportPlan::Tiled(spatial, coupled),
-        ExportPlan::Tiled(spatial, disk),
-    ] {
-        let updates = Mutex::new(Vec::new());
-        let actual = export
-            .execute(linear_target(), plan, dir.path(), &cancelled, &|p| {
-                updates.lock().unwrap().push(p)
-            })
-            .unwrap();
-        assert_eq!(actual.dimensions(), (w, h));
-        let max_err = actual
-            .as_raw()
-            .iter()
-            .zip(expected.as_flattened())
-            .map(|(a, b)| {
-                assert!(a.is_finite() && b.is_finite());
-                (a - b).abs()
-            })
-            .fold(0.0, f64::max);
-        assert!(max_err < 1e-8, "max error {max_err:e}");
-        assert_reports(&updates.into_inner().unwrap(), h, true);
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
-    }
+    assert_eq!(actual.dimensions(), (w, h));
+    assert_linear_agrees(actual.as_raw(), expected.as_flattened());
+    assert_reports(&updates.into_inner().unwrap(), h, true);
     let preview = Preview::bind(Some(&engine), grid).unwrap();
     for stride in [1, 2] {
         let dims = (w.div_ceil(stride), h.div_ceil(stride));
@@ -422,203 +511,143 @@ fn rotated_hdr_fft_ols_and_disk_agree_with_reference() {
 }
 
 #[test]
-fn high_megapixel_spatial_tile_scratch_stays_within_export_budget() {
-    use super::plan::{
-        FULL_FRAME_SCRATCH_BUDGET_BYTES, TILE_SCRATCH_BUDGET_BYTES, full_frame_scratch_budget,
-    };
-    let cancelled = AtomicBool::new(false);
+fn full_frame_request_matches_the_reflected_reference() {
+    assert_frame_request_matches_reflected_reference(8_u64 << 30);
+}
 
-    const BUDGET: u64 = TILE_SCRATCH_BUDGET_BYTES;
-    let cinebloom_warm = DiffusionFilterSettings {
-        enabled: true,
-        family: DiffusionFilterFamily::CineBloom,
-        strength: 1.0,
-        spatial_scale: 1.5,
-        halo_warmth: 0.5,
-    };
-    let cinebloom_cool = DiffusionFilterSettings {
-        halo_warmth: -0.4,
-        ..cinebloom_warm
-    };
+#[test]
+fn disk_request_matches_the_reflected_reference() {
+    assert_frame_request_matches_reflected_reference(0);
+}
 
-    let configs = [
-        SpatialSettings {
-            camera_diffusion: cinebloom_warm,
-            ..SpatialSettings::default()
-        },
-        SpatialSettings {
-            enlarger_diffusion: cinebloom_cool,
-            ..SpatialSettings::default()
-        },
-        SpatialSettings {
-            camera_diffusion: cinebloom_warm,
-            enlarger_diffusion: cinebloom_cool,
-            grain_enabled: true,
-            print_glare_enabled: true,
-            ..SpatialSettings::default()
-        },
-    ];
-
-    for spatial in configs {
-        let engine = Engine::new(Settings {
-            spatial,
-            scanner: ScannerSettings {
-                unsharp_enabled: true,
-                unsharp_sigma: 1.8,
-                unsharp_amount: 0.8,
-                ..ScannerSettings::default()
+fn assert_frame_request_matches_reflected_reference(memory_headroom: u64) {
+    // A long axis exceeds the tile FFT budget with few pixels and small halos.
+    let [w, h] = [203_161_u32, 7];
+    let motif_dims @ [mw, mh] = [31, 4];
+    // Both ends of each frame axis lie on reflection axes of the motif.
+    assert!((w - 1).is_multiple_of(mw - 1) && (h - 1).is_multiple_of(mh - 1));
+    let reflect = |coordinate: u32, side: u32| {
+        let period = 2 * (side - 1);
+        let phase = coordinate % period;
+        phase.min(period - phase)
+    };
+    let motif_pixel = |x: u32, y: u32| {
+        let near_seam = x.abs_diff(reflect(OLS_TILE_SIDE, mw)) < 4;
+        let near_edge = x < 4 || y == 0;
+        let bright = if (near_seam || near_edge) && (2 * x + y) % 7 == 2 {
+            6.5
+        } else if (x + y) % 17 < 3 {
+            3.2
+        } else {
+            0.03
+        };
+        [
+            bright + f64::from(x % 29) * 0.004,
+            bright * 0.9 + f64::from(y % 71) * 0.001,
+            bright * 0.8 + f64::from((x ^ y) % 37) * 0.002,
+        ]
+    };
+    let grid = Grid {
+        info: GridInfo {
+            origin: SpatialOrigin {
+                x: 9,
+                y: 7,
+                coord_step: 1,
             },
-            ..Settings::default()
-        })
-        .unwrap();
-
-        // 24 MP, 60 MP, and 100 MP exports use OLS-aligned tiles within the 256 MiB scratch budget.
-        for [w, h] in [[6000, 4000], [9504, 6336], [11648, 8736]] {
-            let pixel_um = 36_000.0 / f64::from(w);
-            assert!(!engine.fits_single_pass_spatial_export([w, h], pixel_um, BUDGET));
-            let plan = SpatialTilePlan::new(
-                SampleGrid {
-                    native_dims: [w, h],
-                    origin: SpatialOrigin::default(),
-                    stride: 1,
+            view_tag: 90,
+            ..grid_info([w, h], 6.0)
+        },
+        pixel: |x, y| motif_pixel(reflect(x, mw), reflect(y, mh)),
+    };
+    let engine = dual_optical_engine();
+    // Keep these CPU-intensive comparisons off the global pool used by the
+    // other spatial regressions running in parallel.
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    // The working estimate includes per-worker FFT scratch.
+    let pool = POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(12)
+            .build()
+            .unwrap()
+    });
+    // Even PSFs and pointwise film/print transforms preserve the motif's
+    // reflection axes. The oracle uses the full-frame kernel radii, while its
+    // independently assembled in-place stages only need the reflected motif.
+    static REFERENCE_MOTIF: std::sync::OnceLock<Vec<Channels>> = std::sync::OnceLock::new();
+    let motif = REFERENCE_MOTIF.get_or_init(|| {
+        pool.install(|| {
+            let transform = engine.output_transform(OutputColorSpace::Srgb, false);
+            reference_frame_with_optical_extent(
+                Grid {
+                    info: GridInfo {
+                        dims: motif_dims,
+                        ..grid.info
+                    },
+                    pixel: motif_pixel,
                 },
-                pixel_um,
                 &engine,
-            );
-            let separate = plan.camera_pad > 0 && plan.enlarger_pad > 0;
-            let tile_dims = plan
-                .optical_export_tile_dims(&engine, separate, &cancelled)
-                .unwrap();
-            assert!(tile_dims[0] <= OLS_TILE_SIDE);
-            assert!(tile_dims[1] <= OLS_TILE_HEIGHT);
-            assert!(
-                tile_dims
-                    .into_iter()
-                    .all(|dim| dim.is_multiple_of(SAMPLE_BLOCK_SIDE))
-            );
-            let (prepare, render) = plan
-                .export_tile_scratch(&engine, tile_dims, separate, &cancelled)
-                .unwrap();
-            assert_eq!(prepare > 0, separate);
-            assert!(
-                prepare.max(render) <= BUDGET,
-                "{w}x{h}, {tile_dims:?}: prepare={prepare}, render={render}, budget={BUDGET}"
-            );
-            println!("{w}x{h}, {tile_dims:?}: prepare={prepare}, render={render}");
-        }
-    }
-
-    // A machine's live buffers reduce its available FFT budget. Known
-    // headroom permits the 24 MP direct path. Low or unknown memory keeps the
-    // same image on the bounded tile path.
-    let dims = [6000, 4000];
-    let engine = Engine::new(Settings {
-        spatial: SpatialSettings {
-            camera_diffusion: cinebloom_warm,
-            enlarger_diffusion: cinebloom_cool,
-            ..SpatialSettings::default()
-        },
-        ..Settings::default()
-    })
-    .unwrap();
-    let gib = 1024_u64.pow(3);
-    let info = grid_info(dims, 6.0);
-    let grid = SampleGrid {
-        native_dims: dims,
-        origin: info.origin,
-        stride: 1,
-    };
-    let output_bytes = u64::from(dims[0]) * u64::from(dims[1]) * 6;
-    for (available, expect_full_frame) in [(0, false), (2 * gib, false), (8 * gib, true)] {
-        let budget = full_frame_scratch_budget(available, info.resident_input_bytes + output_bytes);
-        assert!(budget <= FULL_FRAME_SCRATCH_BUDGET_BYTES);
-        assert_eq!(
-            engine
-                .full_frame_diffusion_export_steps(dims, 6.0, budget)
-                .is_some(),
-            expect_full_frame,
-        );
-        match ExportPlan::new(&engine, grid, info, available, output_bytes, &cancelled).unwrap() {
-            ExportPlan::FullFrame(..) => assert!(expect_full_frame),
-            ExportPlan::Tiled(_, tiled) => assert!(!expect_full_frame && tiled.separate),
-            ExportPlan::Pointwise(_) => panic!("active spatial effects"),
-        }
-    }
-
-    // The camera prepass owns the wider halo when both optical stages use scratch.
-    let all_stages = Engine::new(Settings {
-        spatial: SpatialSettings {
-            camera_diffusion: cinebloom_warm,
-            enlarger_diffusion: cinebloom_cool,
-            halation_enabled: true,
-            scatter_enabled: true,
-            dir_diffusion_enabled: true,
-            grain_enabled: true,
-            print_glare_enabled: true,
-            ..SpatialSettings::default()
-        },
-        ..Settings::default()
-    })
-    .unwrap();
-    let plan = SpatialTilePlan::new(
-        SampleGrid {
-            native_dims: [6000, 4000],
-            origin: SpatialOrigin::default(),
-            stride: 1,
-        },
-        6.0,
-        &all_stages,
-    );
-    let preferred = [OLS_TILE_SIDE, OLS_TILE_HEIGHT];
-    let (preferred_prepare, _) = plan
-        .export_tile_scratch(&all_stages, preferred, true, &cancelled)
-        .unwrap();
-    let tile_dims = plan
-        .optical_export_tile_dims(&all_stages, true, &cancelled)
-        .unwrap();
-    let (prepare, render) = plan
-        .export_tile_scratch(&all_stages, tile_dims, true, &cancelled)
-        .unwrap();
-    assert!(preferred_prepare > BUDGET);
-    assert!(prepare < preferred_prepare);
-    assert!(render <= BUDGET);
-    assert!(prepare < 900 * 1024 * 1024, "prepare={prepare}");
-    println!("6000x4000, all stages, {tile_dims:?}: prepare={prepare}, render={render}");
-
-    let wide_iir = Engine::new(Settings {
-        spatial: SpatialSettings {
-            camera_diffusion: DiffusionFilterSettings::default(),
-            enlarger_diffusion: DiffusionFilterSettings::default(),
-            ..all_stages.spatial
-        },
-        ..Settings::default()
-    })
-    .unwrap();
-    let ExportPlan::Tiled(spatial, bands) =
-        ExportPlan::new(&wide_iir, grid, info, 0, output_bytes, &cancelled).unwrap()
-    else {
-        panic!("wide recursive film halos use tiled export");
-    };
-    assert!(spatial.local_pad() >= 256);
-    assert!(!bands.separate);
-    assert_eq!(bands.tile_dims, [6000, 1024]);
-
-    // Moderate-resolution camera diffusion that fits in Direct 2D FFT uses a single untiled pass.
-    let moderate = Engine::new(Settings {
-        spatial: SpatialSettings {
-            camera_diffusion: DiffusionFilterSettings {
-                enabled: true,
-                family: DiffusionFilterFamily::CineBloom,
-                strength: 0.75,
-                spatial_scale: 1.0,
-                halo_warmth: 0.0,
+                1,
+                Some(&transform),
+                Some([w, h]),
+            )
+        })
+    });
+    let pipeline = SpatialRender::bind(&engine, grid).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("no-scratch-in-full-frame");
+    let cancelled = AtomicBool::new(false);
+    let run = |scratch_dir, report: &(dyn Fn(ProgressUpdate) + Sync)| {
+        pipeline.render(
+            Frame {
+                target: linear_target(),
+                scratch_dir,
+                report,
             },
-            ..SpatialSettings::default()
-        },
-        ..Settings::default()
-    })
-    .unwrap();
-    assert!(moderate.fits_single_pass_spatial_export([2000, 1333], 18.0, BUDGET));
+            RenderContext {
+                cancelled: &cancelled,
+                memory_headroom: Some(memory_headroom),
+            },
+        )
+    };
+    let updates = Mutex::new(Vec::new());
+    let actual = pool.install(|| {
+        let plan = ExportPlan::new(
+            &engine,
+            pipeline.input.sampling(1),
+            grid.info,
+            || Some(memory_headroom),
+            output_bytes::<Rgb<f64>>(w, h).unwrap() as u64,
+            &cancelled,
+        )
+        .unwrap();
+        let scratch_dir = if memory_headroom == 0 {
+            let ExportPlan::Tiled(_, disk) = plan else {
+                panic!("zero headroom selects tiled export");
+            };
+            assert!(disk.separate);
+            assert_eq!(disk.tile_dims, [OLS_TILE_SIDE, h]);
+            assert_eq!(disk.jobs.len(), w.div_ceil(OLS_TILE_SIDE) as usize);
+            assert!(matches!(
+                run(&missing, &|_| {}),
+                Err(RenderError::ScratchIo { .. })
+            ));
+            dir.path()
+        } else {
+            assert!(matches!(plan, ExportPlan::FullFrame(..)));
+            missing.as_path()
+        };
+        run(scratch_dir, &|update| updates.lock().unwrap().push(update)).unwrap()
+    });
+    assert_eq!(actual.dimensions(), (w, h));
+    let mut expected_row = Vec::with_capacity(w as usize);
+    for (y, row) in (0..h).zip(actual.as_raw().chunks_exact(w as usize * 3)) {
+        let start = (reflect(y, mh) * mw) as usize;
+        expected_row.extend((0..w).map(|x| motif[start + reflect(x, mw) as usize]));
+        assert_linear_agrees(row, expected_row.as_flattened());
+        expected_row.clear();
+    }
+    assert_reports(&updates.into_inner().unwrap(), h, true);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
 #[test]
@@ -629,7 +658,7 @@ fn pointwise_export_binds_transfer_and_quantization_and_reports_complete_rows() 
     let scratch = tempfile::tempdir().unwrap();
     let missing = scratch.path().join("pointwise-does-not-open-scratch");
     let resources = ExportResources {
-        available_memory_bytes: 0,
+        memory_headroom: Some(0),
         scratch_dir: &missing,
     };
     let cancelled = AtomicBool::new(false);
@@ -680,6 +709,169 @@ fn pointwise_export_binds_transfer_and_quantization_and_reports_complete_rows() 
     let updates = updates.into_inner().unwrap();
     assert_eq!(updates.last().unwrap().rows_completed, height);
     assert_reports(&updates, height, false);
+}
+
+#[test]
+fn tiled_export_can_cancel_after_the_last_complete_band() {
+    let dims @ [w, h] = [577, 9];
+    let grid = Grid {
+        info: grid_info(dims, 80.0),
+        pixel: |x, y| [f64::from((x + y) % 29) / 29.0; 3],
+    };
+    let engine = Engine::new(Settings {
+        scanner: ScannerSettings {
+            unsharp_enabled: true,
+            unsharp_sigma: 1.4,
+            unsharp_amount: 0.65,
+            ..ScannerSettings::default()
+        },
+        ..Settings::default()
+    })
+    .unwrap();
+    let pipeline = SpatialRender::bind(&engine, grid).unwrap();
+    let cancelled = AtomicBool::new(false);
+    let ExportPlan::Tiled(_, plan) = ExportPlan::new(
+        &engine,
+        pipeline.input.sampling(1),
+        grid.info,
+        || Some(0),
+        output_bytes::<Rgb<f64>>(w, h).unwrap() as u64,
+        &cancelled,
+    )
+    .unwrap() else {
+        panic!("unsharp masking uses spatial tiles");
+    };
+    assert!(plan.tile_dims[0] < w);
+    let dir = tempfile::tempdir().unwrap();
+    let updates = Mutex::new(Vec::new());
+    let result = pipeline.render(
+        Frame {
+            target: linear_target(),
+            scratch_dir: dir.path(),
+            report: &|update| {
+                updates.lock().unwrap().push(update);
+                if update.rows_completed == h && update.per_mille < 1000 {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
+            },
+        },
+        RenderContext {
+            cancelled: &cancelled,
+            memory_headroom: Some(0),
+        },
+    );
+    assert!(matches!(result, Err(RenderError::Cancelled)));
+    let updates = updates.into_inner().unwrap();
+    assert_reports(&updates, h, false);
+    assert_eq!(updates.last().unwrap().rows_completed, h);
+    assert!(
+        updates[..updates.len() - 1]
+            .iter()
+            .all(|p| p.rows_completed == 0)
+    );
+}
+
+#[test]
+fn oversized_spatial_viewport_is_refused_before_sampling() {
+    let grid = Grid {
+        info: grid_info([6000, 4000], 6.0),
+        pixel: |_, _| panic!("a refused viewport must not pull any pixels"),
+    };
+    let engine = Engine::new(Settings {
+        spatial: SpatialSettings {
+            camera_diffusion: filter(),
+            ..SpatialSettings::default()
+        },
+        ..Settings::default()
+    })
+    .unwrap();
+    let preview = Preview::bind(Some(&engine), grid).unwrap();
+    let oversized = PreviewRegion {
+        x: 0,
+        y: 0,
+        width: 6000,
+        height: 4000,
+        stride: 1,
+    };
+    let cancelled = AtomicBool::new(false);
+    assert!(matches!(
+        preview.region(oversized, None, &cancelled),
+        Err(RenderError::WindowTooLarge)
+    ));
+    let small = PreviewRegion {
+        width: 32,
+        height: 32,
+        ..oversized
+    };
+    assert!(matches!(
+        preview.regions(&[small, oversized], None, &cancelled),
+        Err(RenderError::WindowTooLarge)
+    ));
+}
+
+#[test]
+fn spatial_viewport_rejects_unrepresentable_working_set_before_sampling() {
+    let dims = [600_000_000; 2];
+    let grid = Grid {
+        info: grid_info(dims, 6.0),
+        pixel: |_, _| panic!("viewport admission must finish before sampling"),
+    };
+    let engine = Engine::new(Settings {
+        spatial: SpatialSettings {
+            dir_diffusion_enabled: true,
+            ..SpatialSettings::default()
+        },
+        ..Settings::default()
+    })
+    .unwrap();
+    let preview = Preview::bind(Some(&engine), grid).unwrap();
+    let cancelled = AtomicBool::new(false);
+    let oversized = PreviewRegion {
+        x: 0,
+        y: 0,
+        width: dims[0],
+        height: dims[1],
+        stride: 1,
+    };
+    let valid = PreviewRegion {
+        width: 1,
+        height: 1,
+        stride: 16,
+        ..oversized
+    };
+    assert!(matches!(
+        preview.region(oversized, None, &cancelled),
+        Err(RenderError::OutputTooLarge)
+    ));
+    assert!(matches!(
+        preview.regions(&[valid, oversized], None, &cancelled),
+        Err(RenderError::OutputTooLarge)
+    ));
+    assert!(!preview.prefers_batch(1, 512));
+    let empty = PreviewRegion {
+        width: 0,
+        ..oversized
+    };
+    assert_eq!(
+        preview
+            .region(empty, None, &cancelled)
+            .unwrap()
+            .dimensions(),
+        (0, dims[1])
+    );
+    assert!(preview.regions(&[], None, &cancelled).unwrap().is_empty());
+
+    let original = Preview::bind(
+        None,
+        Grid {
+            info: grid.info,
+            pixel: |_, _| [0.18; 3],
+        },
+    )
+    .unwrap();
+    let one_pixel = PreviewRegion { stride: 1, ..valid };
+    let pixel = original.region(one_pixel, None, &cancelled).unwrap();
+    assert_eq!(pixel[(0, 0)], display_pixel([encode_srgb(0.18); 3]));
 }
 
 #[test]
@@ -777,6 +969,256 @@ fn no_engine_preview_keeps_hdr_bins_partial_edges_and_validates_requests() {
         preview.regions(&[], None, &cancel),
         Err(RenderError::Cancelled)
     ));
+}
+
+#[test]
+fn native_and_scaled_dual_diffusion_overviews_match_the_exact_reference() {
+    let dims @ [w, h] = [83, 61];
+    let reads = AtomicUsize::new(0);
+    let pixel = |x, y| {
+        let x = f64::from(x);
+        let y = f64::from(y);
+        [
+            0.02 + 1.7 * (x / 82.0).powi(4),
+            0.005 + y * 0.004,
+            0.08 + (2.0 * x + y) * 0.003,
+        ]
+    };
+    let info = GridInfo {
+        origin: SpatialOrigin {
+            x: 11,
+            y: 7,
+            coord_step: 1,
+        },
+        view_tag: 90,
+        ..grid_info(dims, 15.0)
+    };
+    let grid = Grid {
+        info,
+        pixel: |x, y| {
+            reads.fetch_add(1, Ordering::Relaxed);
+            pixel(x, y)
+        },
+    };
+    let settings = Settings {
+        film: 10,
+        spatial: SpatialSettings {
+            camera_diffusion: filter(),
+            enlarger_diffusion: DiffusionFilterSettings {
+                family: DiffusionFilterFamily::BlackProMist,
+                halo_warmth: -0.35,
+                ..filter()
+            },
+            grain_enabled: true,
+            print_glare_enabled: true,
+            print_glare_percent: 0.12,
+            ..SpatialSettings::default()
+        },
+        scanner: ScannerSettings {
+            unsharp_enabled: true,
+            unsharp_sigma: 2.4,
+            ..ScannerSettings::default()
+        },
+        ..Settings::default()
+    };
+    let engine = Engine::new_with_seed(settings, 31).unwrap();
+    let preview = Preview::bind(Some(&engine), grid).unwrap();
+    let cache = PreviewCache::default();
+    let cancelled = AtomicBool::new(false);
+    for [width, height] in [[83, 61], [49, 36]] {
+        let scale = f64::from(width) / f64::from(w);
+        let reference_engine = Engine::new_with_seed(
+            Settings {
+                scanner: ScannerSettings {
+                    unsharp_sigma: settings.scanner.unsharp_sigma * scale,
+                    ..settings.scanner
+                },
+                ..settings
+            },
+            31,
+        )
+        .unwrap();
+        // Build the proportional f32 bins independently of the Overview adapter.
+        let reference_grid = Grid {
+            info: GridInfo {
+                dims: [width, height],
+                pixel_um: info.pixel_um * (f64::from(w) / f64::from(width)),
+                ..info
+            },
+            pixel: |x, y| {
+                if width == w {
+                    return pixel(x, y);
+                }
+                super::super::sampling::average(
+                    x * w / width..(x + 1) * w / width,
+                    y * h / height..(y + 1) * h / height,
+                    pixel,
+                )
+                .map(|v| f64::from(v as f32))
+            },
+        };
+        let display = preview.overview(width, Some(&cache), &cancelled).unwrap();
+        assert_eq!(display.dimensions(), (width, height));
+        assert_eq!(reads.swap(0, Ordering::Relaxed), (w * h) as usize);
+        let reference = reference_frame(reference_grid, &reference_engine, 1, None);
+        assert!(
+            display.pixels().copied().eq(reference
+                .into_iter()
+                .map(|rgb| display_pixel(encode_scan(rgb))))
+        );
+        assert_eq!(
+            display,
+            preview.overview(width, Some(&cache), &cancelled).unwrap()
+        );
+        let rgb16 = preview
+            .overview_rgb16(width, OutputColorSpace::DisplayP3, Some(&cache), &cancelled)
+            .unwrap();
+        let transform = reference_engine.output_transform(OutputColorSpace::DisplayP3, true);
+        let reference = reference_frame(reference_grid, &reference_engine, 1, Some(&transform));
+        assert!(
+            rgb16.pixels().copied().eq(reference
+                .into_iter()
+                .map(|rgb| Rgb16.map(transform.encode_rgb(rgb))))
+        );
+        assert_ne!(
+            rgb16,
+            preview
+                .overview_rgb16(width, OutputColorSpace::Srgb, Some(&cache), &cancelled)
+                .unwrap()
+        );
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            0,
+            "both targets reuse the exact overview negative"
+        );
+    }
+}
+
+#[test]
+fn bounded_overview_uses_exact_tiles_and_lazy_proportional_bins() {
+    let [w, h] = [230, 151];
+    let info = grid_info([w, h], 700.0);
+    let reads = AtomicUsize::new(0);
+    let grid = Grid {
+        info,
+        pixel: |x, y| {
+            reads.fetch_add(1, Ordering::Relaxed);
+            let bright = if x % 27 < 2 && y % 41 < 2 { 6.0 } else { 0.02 };
+            [
+                bright + f64::from(x % 19) * 0.004,
+                bright,
+                bright + f64::from(y % 17) * 0.005,
+            ]
+        },
+    };
+    let optical = DiffusionFilterSettings {
+        spatial_scale: 0.25,
+        ..filter()
+    };
+    let engine = Engine::new(Settings {
+        spatial: SpatialSettings {
+            camera_diffusion: optical,
+            enlarger_diffusion: optical,
+            ..SpatialSettings::default()
+        },
+        scanner: ScannerSettings {
+            unsharp_enabled: true,
+            unsharp_sigma: 1.8,
+            ..ScannerSettings::default()
+        },
+        ..Settings::default()
+    })
+    .unwrap();
+    let cancelled = AtomicBool::new(false);
+    let max_side = 173;
+    let [width, height] = [173, 114];
+    let context = |channels, scratch| RenderContext {
+        cancelled: &cancelled,
+        memory_headroom: Some(
+            2 * (info.resident_input_bytes + u64::from(width * height) * channels + scratch),
+        ),
+    };
+    let cache = PreviewCache::default();
+    let pipeline = SpatialRender::bind(Some(&engine), grid).unwrap();
+    let request = || Overview {
+        max_side,
+        cache: Some(&cache),
+        color_space: Some(OutputColorSpace::DisplayP3),
+        map: Rgb16,
+    };
+    let expected = pipeline
+        .render(request(), context(6, TILE_SCRATCH_BUDGET_BYTES))
+        .unwrap();
+    reads.store(0, Ordering::Relaxed);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let bounded = pool
+        .install(|| pipeline.render(request(), context(6, 1_400_000)))
+        .unwrap();
+    assert_eq!(bounded.dimensions(), (width, height));
+    assert!(
+        reads.swap(0, Ordering::Relaxed) > (w * h) as usize,
+        "bounded tiles resample overlapping proportional halos"
+    );
+    assert!(
+        bounded
+            .as_raw()
+            .iter()
+            .zip(expected.as_raw())
+            .all(|(a, b)| a.abs_diff(*b) <= 1)
+    );
+    assert!(matches!(
+        pipeline.render(
+            request(),
+            RenderContext {
+                cancelled: &cancelled,
+                memory_headroom: Some(0)
+            }
+        ),
+        Err(RenderError::WindowTooLarge)
+    ));
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        0,
+        "rejected overview does not sample"
+    );
+
+    let display = || Overview {
+        max_side,
+        cache: None,
+        color_space: None,
+        map: DisplayRgba,
+    };
+    let expected = pipeline
+        .render(display(), context(4, TILE_SCRATCH_BUDGET_BYTES))
+        .unwrap();
+    let bounded = pool
+        .install(|| pipeline.render(display(), context(4, 1_400_000)))
+        .unwrap();
+    assert!(
+        bounded
+            .as_raw()
+            .iter()
+            .zip(expected.as_raw())
+            .all(|(a, b)| a.abs_diff(*b) <= 1)
+    );
+
+    let original = SpatialRender::bind(None, grid).unwrap();
+    let expected = original
+        .render(display(), context(4, TILE_SCRATCH_BUDGET_BYTES))
+        .unwrap();
+    let actual = original
+        .render(
+            display(),
+            RenderContext {
+                cancelled: &cancelled,
+                memory_headroom: Some(0),
+            },
+        )
+        .unwrap();
+    assert_eq!(actual, expected, "lazy f32 bins preserve no-Engine sRGB");
 }
 
 #[test]
@@ -1144,11 +1586,278 @@ fn detail_batch_merges_work_preserving_order_and_gutters() {
 }
 
 #[test]
+fn viewport_headroom_preflights_mixed_strides_and_counts_the_union_raster() {
+    let reads = AtomicUsize::new(0);
+    let info = grid_info([128, 96], 80.0);
+    let grid = Grid {
+        info,
+        pixel: |x, y| {
+            reads.fetch_add(1, Ordering::Relaxed);
+            [f64::from(1 + (x + 3 * y) % 41) / 42.0; 3]
+        },
+    };
+    let engine = Engine::new(Settings {
+        scanner: ScannerSettings {
+            unsharp_enabled: true,
+            unsharp_sigma: 1.8,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    let pipeline = SpatialRender::bind(Some(&engine), grid).unwrap();
+    let original = SpatialRender::bind(None, grid).unwrap();
+    let cancelled = AtomicBool::new(false);
+    let zero = || RenderContext {
+        cancelled: &cancelled,
+        memory_headroom: Some(0),
+    };
+    let context = |requests: &[PreviewRegion], scratch| {
+        let final_bytes: u64 = requests
+            .iter()
+            .map(|r| u64::from(r.width) * u64::from(r.height) * 4)
+            .sum();
+        RenderContext {
+            cancelled: &cancelled,
+            memory_headroom: Some(2 * (info.resident_input_bytes + final_bytes + scratch)),
+        }
+    };
+    let first = PreviewRegion {
+        x: -1,
+        y: 11,
+        width: 35,
+        height: 27,
+        stride: 1,
+    };
+    let second = PreviewRegion {
+        x: 8,
+        y: 11,
+        ..first
+    };
+    let empty = PreviewRegion { width: 0, ..first };
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        let requests = [first, empty, second];
+        let sampling = pipeline.input.sampling(1);
+        let plan = SpatialTilePlan::new_preview(sampling, info.pixel_um, &engine, false);
+        let first_rect = CropRect {
+            x: 0,
+            y: 11,
+            width: 34,
+            height: 27,
+        };
+        let second_rect = CropRect {
+            x: 8,
+            y: 11,
+            width: 35,
+            height: 27,
+        };
+        let working = |rect| {
+            plan.tile_job(rect, &engine, false, TileAdmission::Export)
+                .unwrap()
+                .1
+                .render_peak_bytes
+        };
+        let union_working = working(first_rect.union(second_rect));
+        assert!(union_working > working(first_rect).max(working(second_rect)));
+        let run = |requests: &[PreviewRegion], ctx| {
+            pipeline.render(
+                ViewportRegions {
+                    requests,
+                    cache: None,
+                },
+                ctx,
+            )
+        };
+        let high = run(&requests, context(&requests, TILE_SCRATCH_BUDGET_BYTES)).unwrap();
+        let merged_reads = reads.swap(0, Ordering::Relaxed);
+        let split = run(&requests, context(&requests, union_working)).unwrap();
+        let split_reads = reads.swap(0, Ordering::Relaxed);
+        assert!(
+            merged_reads < split_reads,
+            "the union fits only before its raster is charged"
+        );
+        let singles = requests
+            .iter()
+            .map(|r| {
+                let one = std::slice::from_ref(r);
+                run(one, context(one, union_working))
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(split_reads, reads.swap(0, Ordering::Relaxed));
+        assert_eq!(high, singles);
+        assert_eq!(split, singles);
+        assert_eq!(split[1].dimensions(), (0, empty.height));
+        assert_eq!(
+            split[0][(0, 0)],
+            split[0][(1, 0)],
+            "the gutter repeats the edge"
+        );
+        assert!(matches!(
+            run(&requests, zero()),
+            Err(RenderError::WindowTooLarge)
+        ));
+        let mixed = [
+            first,
+            PreviewRegion {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 48,
+                stride: 2,
+            },
+        ];
+        assert!(matches!(
+            run(&mixed, context(&mixed, union_working)),
+            Err(RenderError::WindowTooLarge)
+        ));
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            0,
+            "even the first valid mixed-stride job must not sample"
+        );
+        assert_eq!(
+            run(&[empty], zero()).unwrap()[0].dimensions(),
+            (0, empty.height)
+        );
+        assert!(run(&[], zero()).unwrap().is_empty());
+        let pointwise = ViewportRegions {
+            requests: &requests,
+            cache: None,
+        };
+        assert_eq!(
+            original.render(pointwise, zero()).unwrap()[0].dimensions(),
+            (first.width, first.height)
+        );
+    });
+}
+
+#[test]
+fn viewport_detail_cache_distinguishes_exact_and_multiscale_camera() {
+    let info = grid_info([2112, 2112], 0.6);
+    let reads = AtomicUsize::new(0);
+    let grid = Grid {
+        info,
+        pixel: |x, y| {
+            reads.fetch_add(1, Ordering::Relaxed);
+            let bright = if x / 37 % 2 == y / 41 % 2 { 5.0 } else { 0.08 };
+            [bright, bright * 0.5, bright * 0.25]
+        },
+    };
+    let engine = Engine::new(Settings {
+        spatial: SpatialSettings {
+            camera_diffusion: DiffusionFilterSettings {
+                strength: 0.75,
+                spatial_scale: 3.0,
+                halo_warmth: 0.0,
+                ..filter()
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    let pipeline = SpatialRender::bind(Some(&engine), grid).unwrap();
+    let region = PreviewRegion {
+        x: 99,
+        y: 87,
+        width: 32,
+        height: 24,
+        stride: 8,
+    };
+    let requests = [region];
+    let cancelled = AtomicBool::new(false);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        let grid = pipeline.input.sampling(region.stride);
+        let interior = CropRect {
+            x: 99,
+            y: 87,
+            width: region.width,
+            height: region.height,
+        };
+        let exact_plan = SpatialTilePlan::new_preview(grid, info.pixel_um, &engine, false);
+        let (_, peaks) = exact_plan
+            .tile_job(interior, &engine, false, TileAdmission::Export)
+            .unwrap();
+        let low = peaks.render_peak_bytes;
+        let high = TILE_SCRATCH_BUDGET_BYTES;
+        let plan = SpatialTilePlan::new_preview(grid, info.pixel_um, &engine, true);
+        for (cap, multiscale) in [(low, false), (high, true)] {
+            let (job, _) = plan
+                .tile_job(
+                    interior,
+                    &engine,
+                    false,
+                    TileAdmission::Bounded {
+                        max_render_bytes: cap,
+                        may_share_negative: true,
+                    },
+                )
+                .unwrap();
+            let ScanSource::Negative(negative) = job.source else {
+                panic!("camera-only preview")
+            };
+            let camera = negative.camera.unwrap();
+            assert_eq!(camera.is_multiscale(), multiscale, "scratch cap {cap}");
+            if !multiscale {
+                assert_eq!(camera.local_pad_px(), plan.camera_exact_pad());
+            }
+        }
+        let run = |cap, cache: &PreviewCache| {
+            let bytes = u64::from(region.width * region.height) * 4;
+            pipeline
+                .render(
+                    ViewportRegions {
+                        requests: &requests,
+                        cache: Some(cache),
+                    },
+                    RenderContext {
+                        cancelled: &cancelled,
+                        memory_headroom: Some(2 * (info.resident_input_bytes + bytes + cap)),
+                    },
+                )
+                .unwrap()
+        };
+        let exact_cache = PreviewCache::default();
+        let multiscale_cache = PreviewCache::default();
+        let exact = run(low, &exact_cache);
+        let multiscale = run(high, &multiscale_cache);
+        for (a, b, cache, expected_a, expected_b) in [
+            (low, high, &exact_cache, &exact, &multiscale),
+            (high, low, &multiscale_cache, &multiscale, &exact),
+        ] {
+            reads.store(0, Ordering::Relaxed);
+            assert_eq!(&run(a, cache), expected_a);
+            assert_eq!(
+                reads.load(Ordering::Relaxed),
+                0,
+                "same mode reuses densities"
+            );
+            assert_eq!(&run(b, cache), expected_b);
+            assert!(
+                reads.load(Ordering::Relaxed) > 0,
+                "different mode must redevelop even if quantization hides the difference"
+            );
+        }
+    });
+}
+
+#[test]
 fn bypass_and_direct_scan_ignore_inactive_optical_stages() {
     let grid = preview_input();
     let scratch = tempfile::tempdir().unwrap();
     let resources = ExportResources {
-        available_memory_bytes: 8 << 30,
+        memory_headroom: Some(8 << 30),
         scratch_dir: scratch.path(),
     };
     let cancel = AtomicBool::new(false);

@@ -1,7 +1,7 @@
 use super::*;
 use super::{
     plan::{ScanSource, TileJob},
-    progress::{Progress, Work},
+    progress::{Progress, Stage},
 };
 use std::{
     fs::File,
@@ -135,16 +135,24 @@ impl PrintExposureScratch<'_> {
         for job in jobs {
             check_cancelled(cancelled)?;
             let negative = job.prepare.expect("scratch jobs have a preparation stage");
-            let mut densities = Arc::unwrap_or_clone(
-                input
-                    .develop_tile_negative(plan, negative, engine, cancelled, None, Some(progress))
-                    .map_err(|_| RenderError::Cancelled)?,
-            );
+            let mut densities = Arc::unwrap_or_clone(input.develop_tile_negative(
+                plan,
+                negative,
+                engine,
+                cancelled,
+                None,
+                Some(progress),
+            )?);
             engine
                 .map_print_linear_exposure_in_place(&mut densities, cancelled)
-                .ok_or(RenderError::Cancelled)?;
+                .ok_or_else(|| DiffusionError::missing_result(cancelled))?;
             scratch.write_tile(negative.interior, &densities, cancelled)?;
-            Work::ScratchWrite.tick(progress, 0);
+            Stage::ScratchWrite.rows(
+                progress,
+                negative.interior.width,
+                negative.interior.height,
+                0,
+            );
         }
         Ok(scratch)
     }
@@ -161,21 +169,22 @@ impl PrintExposureScratch<'_> {
             unreachable!("expected a scratch job")
         };
         let cancelled = progress.cancelled;
-        let print_raw = Work::Enlarger(window.steps())
-            .run(Some(progress), |on_step| {
-                window.execute_windowed(self, None, Some(cache), cancelled, on_step)
+        let rect = job.scan_rect;
+        let print_raw = Stage::Enlarger
+            .run(rect, Some(progress), |report| {
+                window.execute_windowed(self, None, Some(cache), cancelled, report)
             })
             .map_err(|error| match error {
                 DiffusionError::SourceIo(error) => Self::io_error(self.directory, error),
-                _ => RenderError::Cancelled,
+                other => other.into(),
             })?;
-        let rect = job.scan_rect;
-        let glare = Work::Glare
+        let glare = Stage::Glare
             .once(
+                rect,
                 Some(progress),
                 plan.grid.print_glare(engine, rect, cancelled),
             )
-            .ok_or(RenderError::Cancelled)?;
+            .ok_or_else(|| DiffusionError::missing_result(cancelled))?;
         Ok(SpatialTile {
             rect,
             stage: SpatialTileStage::PrintRaw(print_raw),

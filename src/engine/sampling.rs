@@ -22,6 +22,21 @@ pub(super) fn average(
     sum.map(|value| value / count)
 }
 
+#[inline]
+pub(super) fn proportional_bin(
+    [x, y]: [u32; 2],
+    [width, height]: [u32; 2],
+    [source_width, source_height]: [u32; 2],
+    sample: impl Fn(u32, u32) -> Channels,
+) -> [f32; 3] {
+    let boundary = |i, size, target| (u64::from(i) * u64::from(size) / u64::from(target)) as u32;
+    let left = boundary(x, source_width, width);
+    let right = boundary(x + 1, source_width, width);
+    let top = boundary(y, source_height, height);
+    let bottom = boundary(y + 1, source_height, height);
+    average(left..right, top..bottom, sample).map(|value| value as f32)
+}
+
 /// Integer-bin reduction shared by the preview pipeline and unprocessed photo reads.
 /// Every bin is accumulated in f64 and stored with the original f32 rounding.
 pub(crate) fn downsample_linear(
@@ -31,7 +46,6 @@ pub(crate) fn downsample_linear(
     sample: impl Fn(u32, u32) -> Channels + Sync,
 ) -> Option<Rgb32FImage> {
     check_cancelled(cancelled).ok()?;
-    let boundary = |i, size, target| (u64::from(i) * u64::from(size) / u64::from(target)) as u32;
     let mut pixels = Rgb32FImage::new(width, height);
     let samples: &mut [f32] = pixels.as_mut();
     samples
@@ -40,13 +54,13 @@ pub(crate) fn downsample_linear(
         .try_for_each(|(y, row)| {
             check_cancelled(cancelled)?;
             let y = y as u32;
-            let top = boundary(y, source_height, height);
-            let bottom = boundary(y + 1, source_height, height);
             for (x, pixel) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                let x = x as u32;
-                let left = boundary(x, source_width, width);
-                let right = boundary(x + 1, source_width, width);
-                *pixel = average(left..right, top..bottom, &sample).map(|value| value as f32);
+                *pixel = proportional_bin(
+                    [x as u32, y],
+                    [width, height],
+                    [source_width, source_height],
+                    &sample,
+                );
             }
             Ok::<_, ()>(())
         })

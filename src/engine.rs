@@ -896,17 +896,6 @@ struct SpectralBand {
     weights: Channels,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PostCameraStage {
-    HalationAndScatter,
-    Develop,
-    Grain,
-}
-
-impl PostCameraStage {
-    const ALL: [Self; 3] = [Self::HalationAndScatter, Self::Develop, Self::Grain];
-}
-
 /// Source coordinates of a developed buffer's top-left sample and grid spacing.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SpatialOrigin {
@@ -1260,76 +1249,15 @@ impl Engine {
             .saturating_add(grain_pad)
     }
 
-    /// Develop row-major linear sRGB pixels at the given physical pixel size.
-    #[cfg(test)]
-    pub fn develop_negative_buffer(
-        &self,
-        linear_srgb: &[[f64; 3]],
-        width: usize,
-        height: usize,
-        pixel_size_um: f64,
-    ) -> Vec<[f64; 3]> {
-        self.develop_negative_buffer_at(
-            linear_srgb,
-            width,
-            height,
-            pixel_size_um,
-            SpatialOrigin::default(),
-        )
-    }
-
-    /// Develop row-major linear sRGB pixels on a named source sampling grid.
-    #[cfg(test)]
-    pub fn develop_negative_buffer_at(
-        &self,
-        linear_srgb: &[[f64; 3]],
-        width: usize,
-        height: usize,
-        pixel_size_um: f64,
-        origin: SpatialOrigin,
-    ) -> Vec<[f64; 3]> {
-        let mut pixels = linear_srgb.to_vec();
-        self.develop_negative_in_place_cancellable(
-            &mut pixels,
-            width,
-            height,
-            pixel_size_um,
-            origin,
-            &AtomicBool::new(false),
-        )
-        .expect("negative development without cancellation");
-        pixels
-    }
-
-    fn develop_negative_in_place_cancellable(
-        &self,
-        pixels: &mut [Channels],
-        width: usize,
-        height: usize,
-        pixel_size_um: f64,
-        origin: SpatialOrigin,
-        cancelled: &AtomicBool,
-    ) -> Option<()> {
-        self.develop_negative_in_place_with_budget(
-            pixels,
-            width,
-            height,
-            pixel_size_um,
-            origin,
-            diffusion::DiffusionBudget::EXPORT_TILE,
-            cancelled,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
-    fn develop_negative_in_place_with_budget(
+    fn develop_negative_in_place_with_camera(
         &self,
         pixels: &mut [Channels],
         width: usize,
         height: usize,
         pixel_size_um: f64,
         origin: SpatialOrigin,
-        diffusion_budget: diffusion::DiffusionBudget,
+        camera: Option<diffusion::InPlaceDiffusionPlan>,
         cancelled: &AtomicBool,
     ) -> Option<()> {
         check_cancelled(cancelled).ok()?;
@@ -1339,17 +1267,8 @@ impl Engine {
         }
         self.map_film_raw_exposure_in_place(pixels, cancelled)?;
         assert!(pixel_size_um.is_finite() && pixel_size_um > 0.0);
-        if self.spatial.has_active_camera_diffusion() {
-            let dims = [width as u32, height as u32];
-            diffusion::DiffusionPlan::for_in_place(
-                self.spatial.camera_diffusion,
-                pixel_size_um,
-                dims,
-                dims,
-                diffusion::BoundaryReflect::ALL,
-                diffusion_budget,
-            )
-            .execute_in_place(pixels, cancelled, &mut || {})?;
+        if let Some(camera) = camera {
+            camera.execute_in_place(pixels, cancelled, &mut |_| {})?;
         }
         spatial::apply_cancellable(
             pixels,
@@ -1432,7 +1351,7 @@ impl Engine {
                 diffusion::BoundaryReflect::for_tile([rx, ry, rw, rh], full_dims),
                 diffusion::DiffusionBudget::EXPORT_TILE,
             )
-            .execute_in_place(&mut pixels, cancelled, &mut || {})?;
+            .execute_in_place(&mut pixels, cancelled, &mut |_| {})?;
             let keep = self.post_camera_spatial_padding_px(pixel_size_um);
             let nx = ix.saturating_sub(keep).max(rx);
             let ny = iy.saturating_sub(keep).max(ry);
@@ -1502,7 +1421,7 @@ impl Engine {
         pixel_size_um: f64,
         grid_origin: SpatialOrigin,
         cancelled: &AtomicBool,
-        on_step: &mut dyn FnMut(PostCameraStage),
+        report: &mut dyn FnMut(f64),
     ) -> Option<Vec<Channels>> {
         check_cancelled(cancelled).ok()?;
         let [mut rx, mut ry, mut rw, mut rh] = padded;
@@ -1556,7 +1475,9 @@ impl Engine {
             pixel_size_um,
             cancelled,
         )?;
-        on_step(PostCameraStage::HalationAndScatter);
+        if self.spatial.has_active_halation() || self.spatial.has_active_scatter() {
+            report(0.35);
+        }
 
         // Stage 2: log exposure + DIR coupler development (point-wise or diffused).
         if self.spatial.has_active_dir_diffusion() {
@@ -1579,7 +1500,7 @@ impl Engine {
                 self.negative_density(self.film_raw_to_log(pixel))
             })?;
         }
-        on_step(PostCameraStage::Develop);
+        report(0.70);
 
         // Stage 3: film grain & dye clouds.
         if let Some(grain) = &self.grain {
@@ -1597,8 +1518,8 @@ impl Engine {
                 self.effect_seed(),
                 cancelled,
             )?;
+            report(0.95);
         }
-        on_step(PostCameraStage::Grain);
 
         // Final crop to the requested interior rectangle.
         shrink(pixels, &mut rx, &mut ry, &mut rw, &mut rh, 0)
@@ -1674,16 +1595,14 @@ impl Engine {
 
     /// Expose a developed negative tile through the enlarger, apply enlarger diffusion
     /// on the linear paper irradiance before log10/paper development, and crop to `interior`.
-    #[allow(clippy::too_many_arguments)]
-    fn expose_and_diffuse_print_cancellable_with_budget(
+    fn expose_and_diffuse_print_cancellable_with_plan(
         &self,
         densities: &[Channels],
         padded: [u32; 4],
         interior: [u32; 4],
-        full_dims: [u32; 2],
-        pixel_size_um: f64,
-        budget: diffusion::DiffusionBudget,
+        enlarger: diffusion::InPlaceDiffusionPlan,
         cancelled: &AtomicBool,
+        report: &mut dyn FnMut(f64),
     ) -> Option<Vec<Channels>> {
         check_cancelled(cancelled).ok()?;
         let OutputStage::Print { printer, .. } = &self.output else {
@@ -1706,15 +1625,10 @@ impl Engine {
                 Ok::<_, ()>(())
             })
             .ok()?;
-        diffusion::DiffusionPlan::for_in_place(
-            self.active_enlarger_diffusion(),
-            pixel_size_um,
-            full_dims,
-            [rw, rh],
-            diffusion::BoundaryReflect::for_tile(padded, full_dims),
-            budget,
-        )
-        .execute_in_place(&mut raw, cancelled, &mut || {})?;
+        report(0.1);
+        enlarger.execute_in_place(&mut raw, cancelled, &mut |fraction| {
+            report(0.1 + 0.85 * fraction)
+        })?;
         if padded == interior {
             return Some(raw);
         }
@@ -1725,28 +1639,6 @@ impl Engine {
             (iy - ry) as usize,
             iw as usize,
             ih as usize,
-            cancelled,
-        )
-    }
-
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    fn expose_and_diffuse_print_cancellable(
-        &self,
-        densities: &[Channels],
-        padded: [u32; 4],
-        interior: [u32; 4],
-        full_dims: [u32; 2],
-        pixel_size_um: f64,
-        cancelled: &AtomicBool,
-    ) -> Option<Vec<Channels>> {
-        self.expose_and_diffuse_print_cancellable_with_budget(
-            densities,
-            padded,
-            interior,
-            full_dims,
-            pixel_size_um,
-            diffusion::DiffusionBudget::EXPORT_TILE,
             cancelled,
         )
     }
@@ -1772,16 +1664,31 @@ impl Engine {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn expose_and_diffuse_print_owned_cancellable(
+    fn materialized_enlarger(
+        &self,
+        padded: [u32; 4],
+        full_dims: [u32; 2],
+        pixel_size_um: f64,
+        budget: diffusion::DiffusionBudget,
+    ) -> diffusion::InPlaceDiffusionPlan {
+        diffusion::DiffusionPlan::for_in_place(
+            self.active_enlarger_diffusion(),
+            pixel_size_um,
+            full_dims,
+            [padded[2], padded[3]],
+            diffusion::BoundaryReflect::for_tile(padded, full_dims),
+            budget,
+        )
+    }
+
+    fn expose_and_diffuse_print_owned_with_plan(
         &self,
         densities: std::sync::Arc<Vec<Channels>>,
         padded: [u32; 4],
         interior: [u32; 4],
-        full_dims: [u32; 2],
-        pixel_size_um: f64,
-        budget: diffusion::DiffusionBudget,
+        enlarger: diffusion::InPlaceDiffusionPlan,
         cancelled: &AtomicBool,
+        report: &mut dyn FnMut(f64),
     ) -> Option<Vec<Channels>> {
         match std::sync::Arc::try_unwrap(densities) {
             Ok(mut raw) => {
@@ -1790,15 +1697,10 @@ impl Engine {
                 let [ix, iy, iw, ih] = interior;
                 assert_eq!((rw as usize).checked_mul(rh as usize), Some(raw.len()));
                 self.map_print_linear_exposure_in_place(&mut raw, cancelled)?;
-                diffusion::DiffusionPlan::for_in_place(
-                    self.active_enlarger_diffusion(),
-                    pixel_size_um,
-                    full_dims,
-                    [rw, rh],
-                    diffusion::BoundaryReflect::for_tile(padded, full_dims),
-                    budget,
-                )
-                .execute_in_place(&mut raw, cancelled, &mut || {})?;
+                report(0.1);
+                enlarger.execute_in_place(&mut raw, cancelled, &mut |fraction| {
+                    report(0.1 + 0.85 * fraction)
+                })?;
                 if padded == interior {
                     return Some(raw);
                 }
@@ -1812,14 +1714,8 @@ impl Engine {
                     cancelled,
                 )
             }
-            Err(shared) => self.expose_and_diffuse_print_cancellable_with_budget(
-                &shared,
-                padded,
-                interior,
-                full_dims,
-                pixel_size_um,
-                budget,
-                cancelled,
+            Err(shared) => self.expose_and_diffuse_print_cancellable_with_plan(
+                &shared, padded, interior, enlarger, cancelled, report,
             ),
         }
     }

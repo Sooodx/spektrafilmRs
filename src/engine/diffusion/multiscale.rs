@@ -383,16 +383,6 @@ impl MultiscaleSplit {
             .into_iter()
             .all(|dims| compact_grid_bytes(dims) <= MAX_STAGE_ENTRY_BYTES)
     }
-
-    pub(super) fn progress_steps(self, out_h: usize) -> u64 {
-        if out_h == 0 {
-            return 0;
-        }
-        if self.near_mask == 0 || self.near_radius_px == 0 {
-            return 1;
-        }
-        1 + super::direct_fft_progress_steps(out_h + 2 * self.near_radius_px as usize, out_h)
-    }
 }
 
 /// Pack an `f64` `L1` linear buffer into a compact `BasePyramid` with per-channel safe `f32` scaling.
@@ -679,7 +669,7 @@ fn convolve_full_subset_core(
             row[buf_w..].fill(0.0);
         },
         |c, col_major| psf.convolve(c, col_major, cancelled),
-        &mut || {},
+        &mut |_| {},
     )
     .ok_or(DiffusionError::Cancelled)?;
 
@@ -989,7 +979,7 @@ pub(super) fn execute_multiscale_windowed<S: DiffusionSource>(
     far_ctx: &FarFieldContext<'_>,
     [cold_peak, near_peak]: [u64; 2],
     cancelled: &AtomicBool,
-    on_step: &mut dyn FnMut(),
+    report: &mut dyn FnMut(f64),
 ) -> Result<Vec<Channels>, DiffusionError> {
     let [ox, oy, ow, oh] = out_rect;
     let (ow_u, oh_u) = (ow as usize, oh as usize);
@@ -1032,7 +1022,7 @@ pub(super) fn execute_multiscale_windowed<S: DiffusionSource>(
                 }
                 Ok::<_, DiffusionError>(())
             })?;
-        on_step();
+        report(1.0);
         check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
         return Ok(out);
     }
@@ -1048,7 +1038,7 @@ pub(super) fn execute_multiscale_windowed<S: DiffusionSource>(
     let near_sum = near_kernel
         .discrete_sum::<3>(cancelled)
         .ok_or(DiffusionError::Cancelled)?;
-    on_step();
+    report(0.1);
     let total_sum: [f64; 3] = std::array::from_fn(|c| near_sum[c] + far_buf.far_sum[c]);
     let inv_total: [f64; 3] = total_sum.map(|s| if s > 0.0 { 1.0 / s } else { 1.0 });
     let far_weight: [f64; 3] = std::array::from_fn(|c| far_buf.far_sum[c] * inv_total[c]);
@@ -1097,7 +1087,7 @@ pub(super) fn execute_multiscale_windowed<S: DiffusionSource>(
             }
             Ok::<_, DiffusionError>(())
         })?;
-    on_step();
+    report(0.25);
 
     let plan = FftPlan2d::<f32>::new(buf_w, buf_h);
     let mut psf = SubsetPsf::new(&near_kernel, &plan);
@@ -1126,7 +1116,7 @@ pub(super) fn execute_multiscale_windowed<S: DiffusionSource>(
             row[buf_w..].fill(0.0);
         },
         |c, col_major| psf.convolve(c, col_major, cancelled),
-        on_step,
+        &mut |fraction| report(0.25 + 0.75 * fraction),
     )
     .ok_or(DiffusionError::Cancelled)?;
     Ok(out)
@@ -1134,6 +1124,7 @@ pub(super) fn execute_multiscale_windowed<S: DiffusionSource>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{test_window, test_window_with_coarse_transform};
     use super::*;
     use crate::engine::diffusion::{
         BoundaryReflect, DiffusionBudget, DiffusionMode, DiffusionPlan, DiffusionSpec,
@@ -1239,13 +1230,13 @@ mod tests {
                         stride: 1,
                     },
                 };
-                let plan = DiffusionPlan::for_window(spec);
+                let plan = test_window(spec);
                 assert_eq!(plan.is_multiscale(), multiscale);
                 let bytes = plan.windowed_scratch_bytes(0, false);
                 assert!(bytes <= DiffusionBudget::PREVIEW.scratch_bytes);
                 if multiscale {
                     assert!(bytes >= min_cold_mib << 20);
-                    let too_small = DiffusionPlan::for_window(DiffusionSpec {
+                    let too_small = test_window(DiffusionSpec {
                         budget: DiffusionBudget {
                             scratch_bytes: bytes - 1,
                             ..spec.budget
@@ -1253,18 +1244,67 @@ mod tests {
                         ..spec
                     });
                     assert!(!too_small.is_multiscale());
-                    let coarse = DiffusionPlan::for_window_with_coarse_transform(spec, 210 << 20);
+                    let coarse = test_window_with_coarse_transform(spec, 210 << 20);
                     assert_eq!(coarse.is_multiscale(), native_dims[0] == 6000);
                 } else {
                     assert!(plan.uses_ols());
                 }
-                let export = DiffusionPlan::for_window(DiffusionSpec {
+                let export = test_window(DiffusionSpec {
                     budget: DiffusionBudget::EXPORT_TILE,
                     ..spec
                 });
                 assert!(!export.is_multiscale());
             }
         });
+    }
+
+    #[test]
+    fn preflight_charges_the_actual_near_source_and_nested_quota() {
+        use crate::engine::diffusion::{DiffusionSupport, NearSourceScratch, WindowDiffusionPlan};
+
+        let dims = [512, 384];
+        let settings = cinebloom();
+        let spec = DiffusionSpec {
+            settings,
+            pixel_um: 4.5,
+            full_dims: dims,
+            out_rect: [0, 0, 80, 48],
+            budget: DiffusionBudget::PREVIEW,
+            mode: DiffusionMode::MultiscalePreview {
+                native_dims: dims,
+                native_pixel_um: 4.5,
+                stride: 1,
+            },
+        };
+        let support = DiffusionSupport::new(settings, spec.pixel_um, dims, spec.mode);
+        let pad = support.near_pad().unwrap();
+        let near = |scratch| {
+            WindowDiffusionPlan::admit_multiscale(spec, support, 0, |rect| {
+                assert_eq!(
+                    [rect.x, rect.y, rect.width, rect.height],
+                    [0, 0, 80 + pad, 48 + pad]
+                );
+                Ok(scratch)
+            })
+            .unwrap()
+        };
+        assert!(near(NearSourceScratch::default()).is_some());
+        let limit = spec.budget.scratch_bytes;
+        assert!(
+            near(NearSourceScratch {
+                fill_bytes: limit,
+                nested_quota_bytes: 0
+            })
+            .is_none()
+        );
+        assert!(
+            near(NearSourceScratch {
+                fill_bytes: 0,
+                nested_quota_bytes: limit
+            })
+            .is_none()
+        );
+        assert!(WindowDiffusionPlan::admit_exact(spec, support, Some(1), |_| Ok(0)).is_ok());
     }
 
     #[test]
@@ -1353,8 +1393,8 @@ mod tests {
             },
             budget: DiffusionBudget::PREVIEW,
         };
-        assert!(DiffusionPlan::for_window(spec).is_multiscale());
-        let low = DiffusionPlan::for_window(DiffusionSpec {
+        assert!(test_window(spec).is_multiscale());
+        let low = test_window(DiffusionSpec {
             budget: DiffusionBudget {
                 scratch_bytes: 32 << 20,
                 ..spec.budget
@@ -1376,7 +1416,7 @@ mod tests {
                 Some(ctx),
                 None,
                 &AtomicBool::new(false),
-                &mut || {},
+                &mut |_| {},
             )
             .unwrap();
         assert!(out.iter().all(|p| {
@@ -1387,7 +1427,7 @@ mod tests {
     }
 
     #[test]
-    fn multiscale_rejects_missing_context_or_wrong_plan_and_checks_final_tick() {
+    fn multiscale_rejects_missing_or_mismatched_context_and_checks_final_tick() {
         let dims = [321, 319];
         let pixels = vec![[-0.4, 0.1, 0.0]; 321 * 319];
         let source = GridSource {
@@ -1407,7 +1447,7 @@ mod tests {
                 spatial_scale: if pure_far { 4.0 } else { 1.0 },
                 ..cinebloom()
             };
-            let plan = DiffusionPlan::for_window(DiffusionSpec {
+            let plan = test_window(DiffusionSpec {
                 settings,
                 pixel_um,
                 full_dims: dims,
@@ -1424,34 +1464,32 @@ mod tests {
             let cancelled = AtomicBool::new(false);
             let mut ticks = 0;
             assert!(matches!(
-                plan.execute_windowed(&source, None, None, &cancelled, &mut || ticks += 1),
+                plan.execute_windowed(&source, None, None, &cancelled, &mut |_| ticks += 1),
                 Err(DiffusionError::InvalidPlan)
             ));
             assert_eq!(ticks, 0);
-            let wrong = DiffusionPlan::for_in_place(
-                settings,
-                pixel_um,
-                dims,
-                dims,
-                BoundaryReflect::ALL,
-                DiffusionBudget::EXPORT_TILE,
-            );
+            // An in-place plan cannot call the window executor. A mismatched
+            // native source remains a runtime error within the window mode.
+            let wrong = FarFieldContext {
+                source_id: test_source_id([320, 319]),
+                ..ctx()
+            };
             assert!(matches!(
-                wrong.execute_windowed(&source, Some(ctx()), None, &cancelled, &mut || {}),
+                plan.execute_windowed(&source, Some(wrong), None, &cancelled, &mut |_| {}),
                 Err(DiffusionError::InvalidPlan)
             ));
 
-            let result = plan.execute_windowed(&source, Some(ctx()), None, &cancelled, &mut || {
-                ticks += 1;
-                if ticks == plan.steps() {
-                    cancelled.store(true, Ordering::Relaxed);
-                }
-            });
+            let result =
+                plan.execute_windowed(&source, Some(ctx()), None, &cancelled, &mut |fraction| {
+                    if fraction == 1.0 {
+                        cancelled.store(true, Ordering::Relaxed);
+                    }
+                });
             assert!(matches!(result, Err(DiffusionError::Cancelled)));
-            assert_eq!(ticks, plan.steps());
+            assert!(cancelled.load(Ordering::Relaxed));
             cancelled.store(false, Ordering::Relaxed);
             let signed = plan
-                .execute_windowed(&source, Some(ctx()), None, &cancelled, &mut || {})
+                .execute_windowed(&source, Some(ctx()), None, &cancelled, &mut |_| {})
                 .unwrap();
             assert!(signed.iter().all(|p| {
                 p.iter()
@@ -1522,11 +1560,11 @@ mod tests {
                 BoundaryReflect::ALL,
                 DiffusionBudget::full_frame(super::super::PrecisionPolicy::ExactF64),
             )
-            .execute_in_place(&mut exact, &cancelled, &mut || {})
+            .execute_in_place(&mut exact, &cancelled, &mut |_| {})
             .unwrap();
             for [x, y, ww, hh] in [[0, 0, 16, 16], [gw - 16, gh - 16, 16, 16]] {
                 let run = |rect| {
-                    let plan = DiffusionPlan::for_window(DiffusionSpec {
+                    let plan = test_window(DiffusionSpec {
                         settings,
                         pixel_um,
                         full_dims: grid_dims,
@@ -1548,7 +1586,7 @@ mod tests {
                         }),
                         None,
                         &cancelled,
-                        &mut || {},
+                        &mut |_| {},
                     )
                     .unwrap()
                 };
@@ -1607,7 +1645,7 @@ mod tests {
                     source_id: test_source_id(dims),
                     coarse_input: CoarseInput::NativeLinear(&sample_native),
                 };
-                let mut ticks = 0_u64;
+                let mut progress = Vec::new();
                 let out = execute_multiscale_windowed(
                     [0, 0, 96, 80],
                     settings,
@@ -1621,10 +1659,10 @@ mod tests {
                         split.near_peak_bytes([96, 80], gdims, 0),
                     ],
                     &cancelled,
-                    &mut || ticks += 1,
+                    &mut |fraction| progress.push(fraction),
                 )
                 .unwrap();
-                assert_eq!(ticks, split.progress_steps(80));
+                super::super::assert_normalized_progress(&progress);
                 let max_err = out
                     .iter()
                     .flat_map(|p| p.iter().zip(uniform).map(|(a, b)| (a - b).abs()))
@@ -1680,7 +1718,7 @@ mod tests {
                 source_id: test_source_id(dims),
                 coarse_input: CoarseInput::NativeLinear(&sample_native),
             };
-            let full_plan = DiffusionPlan::for_window(DiffusionSpec {
+            let full_plan = test_window(DiffusionSpec {
                 settings,
                 pixel_um: native_pixel_um,
                 full_dims: dims,
@@ -1692,13 +1730,13 @@ mod tests {
                 },
                 budget: DiffusionBudget::PREVIEW,
             });
-            let mut full_ticks = 0_u64;
+            let mut progress = Vec::new();
             let multi_full = full_plan
-                .execute_windowed(&source, Some(ctx), None, &cancelled, &mut || {
-                    full_ticks += 1;
+                .execute_windowed(&source, Some(ctx), None, &cancelled, &mut |fraction| {
+                    progress.push(fraction)
                 })
                 .unwrap();
-            assert_eq!(full_ticks, full_plan.steps());
+            super::super::assert_normalized_progress(&progress);
 
             // Verify zero seam between tiled windows and full-frame multiscale output.
             for rect in [
@@ -1712,7 +1750,7 @@ mod tests {
                     source_id: test_source_id(dims),
                     coarse_input: CoarseInput::NativeLinear(&sample_native),
                 };
-                let tile_plan = DiffusionPlan::for_window(DiffusionSpec {
+                let tile_plan = test_window(DiffusionSpec {
                     settings,
                     pixel_um: native_pixel_um,
                     full_dims: dims,
@@ -1724,13 +1762,13 @@ mod tests {
                     },
                     budget: DiffusionBudget::PREVIEW,
                 });
-                let mut tile_ticks = 0_u64;
+                let mut progress = Vec::new();
                 let tile = tile_plan
-                    .execute_windowed(&source, Some(ctx), None, &cancelled, &mut || {
-                        tile_ticks += 1;
+                    .execute_windowed(&source, Some(ctx), None, &cancelled, &mut |fraction| {
+                        progress.push(fraction)
                     })
                     .unwrap();
-                assert_eq!(tile_ticks, tile_plan.steps());
+                super::super::assert_normalized_progress(&progress);
                 let [ox, oy, ow, oh] = rect;
                 let mut seam_err = 0.0_f64;
                 for dy in 0..oh {
@@ -1758,7 +1796,7 @@ mod tests {
                 BoundaryReflect::ALL,
                 DiffusionBudget::EXPORT_TILE,
             )
-            .execute_in_place(&mut exact, &cancelled, &mut || {})
+            .execute_in_place(&mut exact, &cancelled, &mut |_| {})
             .unwrap();
             let mut sq_err = 0.0_f64;
             let mut count = 0.0_f64;
@@ -1799,7 +1837,7 @@ mod tests {
                 source_id: test_source_id(dims),
                 coarse_input: CoarseInput::NativeLinear(&sample_native),
             };
-            DiffusionPlan::for_window(DiffusionSpec {
+            test_window(DiffusionSpec {
                 settings,
                 pixel_um: native_pixel_um * f64::from(stride),
                 full_dims: gdims,
@@ -1811,7 +1849,7 @@ mod tests {
                 },
                 budget: DiffusionBudget::PREVIEW,
             })
-            .execute_windowed(&source, Some(ctx), None, &cancelled, &mut || {})
+            .execute_windowed(&source, Some(ctx), None, &cancelled, &mut |_| {})
             .unwrap()
         };
 

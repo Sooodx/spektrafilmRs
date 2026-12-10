@@ -183,7 +183,7 @@ pub(super) fn f32_channel_scales(
 }
 
 /// Shared by the strip driver and its progress estimator.
-pub(super) fn strip_capacity(buf_h: usize, out_h: usize, strip_rows: usize) -> usize {
+fn strip_capacity(buf_h: usize, out_h: usize, strip_rows: usize) -> usize {
     strip_rows.min(buf_h.max(out_h)).max(1)
 }
 
@@ -476,7 +476,7 @@ impl<T: FftScalar> FftPlan2d<T> {
         cancelled: &AtomicBool,
         fill_row: impl Fn(usize, usize, &[Channels], &mut [T]) + Sync,
         mut convolve_channel: impl FnMut(usize, &mut [Complex<T>]) -> Option<()>,
-        on_step: &mut dyn FnMut(),
+        report: &mut dyn FnMut(f64),
     ) -> Option<()> {
         debug_assert!(geom.buf_w <= self.nx && geom.buf_h <= self.ny);
         debug_assert!(geom.pad_left + geom.out_w <= geom.buf_w);
@@ -505,11 +505,11 @@ impl<T: FftScalar> FftPlan2d<T> {
                     geom.buf_h,
                     cancelled,
                 )?;
-                on_step();
+                report((c as f64 + 0.35 * (y0 + strip_h) as f64 / geom.buf_h as f64) / 3.0);
             }
 
             convolve_channel(c, &mut col_major)?;
-            on_step();
+            report((c as f64 + 0.75) / 3.0);
 
             for y0 in (0..geom.out_h).step_by(strip_cap) {
                 let strip_h = (geom.out_h - y0).min(strip_cap);
@@ -525,7 +525,7 @@ impl<T: FftScalar> FftPlan2d<T> {
                 )?;
                 let dst_rows = &mut out[y0 * geom.out_w..(y0 + strip_h) * geom.out_w];
                 self.real_rows_inverse(strip, dst_rows, &geom, c, writeback, cancelled)?;
-                on_step();
+                report((c as f64 + 0.75 + 0.25 * (y0 + strip_h) as f64 / geom.out_h as f64) / 3.0);
             }
         }
 
@@ -666,7 +666,7 @@ fn transpose_cols_to_strip<T: FftScalar>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::Cell, sync::atomic::Ordering::Relaxed};
+    use std::sync::atomic::Ordering::Relaxed;
 
     #[test]
     fn strips_store_and_blend_in_place_with_partial_strips() {
@@ -702,13 +702,9 @@ mod tests {
             }
         };
         let cancelled = AtomicBool::new(false);
-        let ticks = Cell::new(0);
-        // Forward and inverse each take three strips; use a spectral identity kernel.
+        let mut progress = Vec::new();
         let psf = vec![1.0; plan.ny * plan.half_w];
-        let convolve = |c, cols: &mut [Complex<f64>]| {
-            assert_eq!(ticks.get(), 7 * c + 3);
-            plan.convolve_columns(cols, &psf, &cancelled)
-        };
+        let convolve = |_, cols: &mut [Complex<f64>]| plan.convolve_columns(cols, &psf, &cancelled);
         plan.convolve_strips(
             geometry(),
             &mut stored,
@@ -716,12 +712,13 @@ mod tests {
             &cancelled,
             |c, y, _, row| fill(c, y, &src, row),
             convolve,
-            &mut || ticks.set(ticks.get() + 1),
+            &mut |fraction| progress.push(fraction),
         )
         .unwrap();
-        assert_eq!(ticks.get(), 21);
+        super::super::assert_normalized_progress(&progress);
+        assert_eq!(progress.last(), Some(&1.0));
 
-        ticks.set(0);
+        progress.clear();
         let result = plan.convolve_strips(
             geometry(),
             &mut blended,
@@ -729,18 +726,18 @@ mod tests {
             &cancelled,
             fill,
             convolve,
-            &mut || {
-                ticks.set(ticks.get() + 1);
-                if ticks.get() == 21 {
+            &mut |fraction| {
+                progress.push(fraction);
+                if fraction == 1.0 {
                     cancelled.store(true, Relaxed);
                 }
             },
         );
         assert!(
             result.is_none(),
-            "cancellation on the last tick must propagate"
+            "cancellation on the final milestone must propagate"
         );
-        assert_eq!(ticks.get(), 21);
+        assert_eq!(progress.last(), Some(&1.0));
         for ((src, stored), blended) in src.iter().zip(stored).zip(blended) {
             for c in 0..3 {
                 assert!((stored[c] - gains[c] * src[c]).abs() < 1e-12);

@@ -97,6 +97,7 @@ pub(super) struct DetailNegativeKey {
     pub grid: SampleGrid,
     pub view_tag: u16,
     pub enlarger_rect: CropRect,
+    pub camera_multiscale: bool,
     pub pixel_um_bits: u64,
     pub negative: NegativeKey,
 }

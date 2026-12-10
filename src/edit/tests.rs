@@ -1315,12 +1315,51 @@ fn grain_settings_round_trip_and_seed_belongs_to_the_edit_record() {
     assert_eq!(stored["effect_seed"], json!(u64::MAX));
     let reloaded = EditRecord::read(&record_path).unwrap().parameters;
     assert_eq!(reloaded, recipe.parameters);
+    use crate::engine::{
+        Engine, OutputColorSpace, SpatialOrigin,
+        render::{Export, ExportResources, ExportTarget, GridInfo, PixelGrid},
+    };
+    struct GrayPatch;
+    impl PixelGrid for GrayPatch {
+        fn info(&self) -> GridInfo {
+            GridInfo {
+                dims: [16, 12],
+                pixel_um: 8.0,
+                origin: SpatialOrigin::default(),
+                view_tag: 0,
+                resident_input_bytes: 0,
+            }
+        }
+        fn sample(&self, _: u32, _: u32) -> [f64; 3] {
+            [0.18; 3]
+        }
+    }
     let render = |parameters: EditParameters| {
-        crate::engine::Engine::new_with_seed(parameters.settings, parameters.effect_seed)
+        let engine = Engine::new_with_seed(parameters.settings, parameters.effect_seed).unwrap();
+        Export::bind(&engine, GrayPatch)
             .unwrap()
-            .develop_negative_buffer(&[[0.18; 3]; 4], 2, 2, 8.0)
+            .render(
+                ExportTarget::linear_rgb32f(OutputColorSpace::Srgb),
+                ExportResources {
+                    memory_headroom: Some(0),
+                    scratch_dir: directory.path(),
+                },
+                &std::sync::atomic::AtomicBool::new(false),
+                &|_| {},
+            )
+            .unwrap()
     };
     assert_eq!(render(reloaded), render(recipe.parameters));
+    // Glare also uses the seed. Turn it off to prove this patch actually sees grain.
+    let mut grain_only = reloaded;
+    grain_only.settings.spatial.print_glare_enabled = false;
+    assert_ne!(
+        render(grain_only),
+        render(EditParameters {
+            effect_seed: 42,
+            ..grain_only
+        })
+    );
 
     let mut stored: Value = serde_json::from_slice(&fs::read(&preset_path).unwrap()).unwrap();
     assert!(stored.get("effect_seed").is_none());

@@ -1,23 +1,17 @@
 use super::*;
 use super::{
     plan::{ExportPlan, Finish, FullFramePlan, TiledPlan},
-    progress::{Progress, ROWS_PER_GROUP, Work},
+    progress::{Progress, ROWS_PER_GROUP, Stage},
     scratch::PrintExposureScratch,
     tile::post_camera,
 };
 use std::sync::atomic::AtomicU32;
 
-pub(crate) struct Export<'e, G> {
-    engine: &'e Engine,
-    input: Input<G>,
-}
+pub(crate) struct Export<'e, G>(SpatialRender<G, &'e Engine>);
 
 impl<'e, G: PixelGrid> Export<'e, G> {
     pub(crate) fn bind(engine: &'e Engine, grid: G) -> Result<Self, RenderError> {
-        Ok(Self {
-            engine,
-            input: Input::bind(grid)?,
-        })
+        SpatialRender::bind(engine, grid).map(Self)
     }
 
     /// Render directly into the target buffer. Reports are serialized, and 1000
@@ -29,22 +23,51 @@ impl<'e, G: PixelGrid> Export<'e, G> {
         cancelled: &AtomicBool,
         report: &(dyn Fn(ProgressUpdate) + Sync),
     ) -> Result<Raster<Q::Pixel>, RenderError> {
-        check_cancelled(cancelled)?;
-        let info = self.input.info;
+        self.0.render(
+            Frame {
+                target,
+                scratch_dir: resources.scratch_dir,
+                report,
+            },
+            RenderContext {
+                cancelled,
+                memory_headroom: resources.memory_headroom,
+            },
+        )
+    }
+}
+
+impl<Q: PixelMap> RenderRequest<&Engine> for Frame<'_, Q> {
+    type Output = Raster<Q::Pixel>;
+
+    fn run<G: PixelGrid>(
+        self,
+        pipeline: &SpatialRender<G, &Engine>,
+        context: RenderContext<'_>,
+    ) -> Result<Self::Output, RenderError> {
+        let info = pipeline.input.info;
         let [w, h] = info.dims;
         let bytes = output_bytes::<Q::Pixel>(w, h)?;
         let plan = ExportPlan::new(
-            self.engine,
-            self.input.sampling(1),
+            pipeline.engine,
+            pipeline.input.sampling(1),
             info,
-            resources.available_memory_bytes,
+            || context.observed_headroom(),
             bytes as u64,
-            cancelled,
+            context.cancelled,
         )?;
-        self.execute(target, plan, resources.scratch_dir, cancelled, report)
+        pipeline.execute_frame(
+            self.target,
+            plan,
+            self.scratch_dir,
+            context.cancelled,
+            self.report,
+        )
     }
+}
 
-    pub(super) fn execute<Q: PixelMap>(
+impl<G: PixelGrid> SpatialRender<G, &Engine> {
+    fn execute_frame<Q: PixelMap>(
         &self,
         target: ExportTarget<Q>,
         plan: ExportPlan,
@@ -53,7 +76,7 @@ impl<'e, G: PixelGrid> Export<'e, G> {
         report: &(dyn Fn(ProgressUpdate) + Sync),
     ) -> Result<Raster<Q::Pixel>, RenderError> {
         let [width, height] = self.input.info.dims;
-        let progress = Progress::start(plan.steps(), cancelled, report)?;
+        let progress = Progress::start(plan.weight(), cancelled, report)?;
         let mut output = ImageBuffer::new(width, height);
         let frame = FrameOutput {
             engine: self.engine,
@@ -68,7 +91,7 @@ impl<'e, G: PixelGrid> Export<'e, G> {
                 frame.pointwise(&self.input, output.as_mut())?;
             }
             ExportPlan::FullFrame(spatial, plan) => {
-                frame.full_frame(&self.input, spatial, plan, output.as_mut())?;
+                frame.full_frame(&self.input, spatial, &plan, output.as_mut())?;
             }
             ExportPlan::Tiled(spatial, plan) => {
                 frame.tiled(&self.input, spatial, plan, scratch_dir, output.as_mut())?;
@@ -99,9 +122,8 @@ impl<Q: PixelMap> FrameOutput<'_, Q> {
         input: &Input<impl PixelGrid>,
         output: &mut [Subpixel<Q>],
     ) -> Result<(), RenderError> {
-        let [width, height] = input.info.dims;
+        let width = input.info.dims[0];
         let channels = usize::from(Q::Pixel::CHANNEL_COUNT);
-        let work = Work::Pointwise(height);
         output
             .par_chunks_exact_mut(width as usize * channels)
             .enumerate()
@@ -117,7 +139,7 @@ impl<Q: PixelMap> FrameOutput<'_, Q> {
                         dst,
                     );
                 }
-                work.tick(self.progress, 1);
+                Stage::Pointwise.rows(self.progress, width, 1, 1);
                 Ok::<_, ()>(())
             })?;
         Ok(())
@@ -127,16 +149,15 @@ impl<Q: PixelMap> FrameOutput<'_, Q> {
         &self,
         input: &Input<impl PixelGrid>,
         plan: SpatialTilePlan,
-        full: FullFramePlan,
+        full: &FullFramePlan,
         output: &mut [Subpixel<Q>],
     ) -> Result<(), RenderError> {
-        let dims @ [width, height] = plan.dims();
         let rect = full.finish.interior;
+        let width = rect.width;
         let engine = self.engine;
         let progress = self.progress;
         let cancelled = progress.cancelled;
         let mut raw = vec![[0.0; 3]; rect.pixels() as usize];
-        let work = Work::Sample(height);
         raw.par_chunks_mut(width as usize * ROWS_PER_GROUP)
             .enumerate()
             .try_for_each(|(group, pixels)| {
@@ -152,59 +173,45 @@ impl<Q: PixelMap> FrameOutput<'_, Q> {
                         };
                     }
                 }
-                work.tick(progress, 0);
+                Stage::Sample.rows(progress, width, (pixels.len() / width as usize) as u32, 0);
                 Ok::<_, ()>(())
             })?;
-        if let Some(work) = full.camera {
-            let cam_plan = DiffusionPlan::for_in_place(
-                engine.active_camera_diffusion(),
-                plan.pixel_um,
-                dims,
-                dims,
-                diffusion::BoundaryReflect::ALL,
-                DiffusionBudget::full_frame(PrecisionPolicy::ExactF64),
-            );
-            work.run(Some(progress), |tick| {
-                cam_plan
-                    .execute_in_place(&mut raw, cancelled, tick)
-                    .ok_or(RenderError::Cancelled)
+        if let Some(camera) = full.camera {
+            Stage::Camera.run(rect, Some(progress), |report| {
+                camera
+                    .execute_in_place(&mut raw, cancelled, report)
+                    .ok_or_else(|| DiffusionError::missing_result(cancelled))
             })?;
         }
         if full.post_camera {
-            raw = post_camera(engine, raw, rect, rect, plan, cancelled, Some(progress))
-                .ok_or(RenderError::Cancelled)?;
+            raw = Stage::Film.run(rect, Some(progress), |report| {
+                post_camera(engine, raw, rect, rect, plan, cancelled, report)
+                    .ok_or_else(|| DiffusionError::missing_result(cancelled))
+            })?;
         }
-        let stage = if let Some(work) = full.enlarger {
-            Work::PrintExposure
+        let stage = if let Some(enlarger) = full.enlarger {
+            Stage::PrintExposure
                 .once(
+                    rect,
                     Some(progress),
                     engine.map_print_linear_exposure_in_place(&mut raw, cancelled),
                 )
-                .ok_or(RenderError::Cancelled)?;
-            let enl_plan = DiffusionPlan::for_in_place(
-                engine.active_enlarger_diffusion(),
-                plan.pixel_um,
-                dims,
-                dims,
-                diffusion::BoundaryReflect::ALL,
-                DiffusionBudget::full_frame(PrecisionPolicy::ExactF64),
-            );
-            work.run(Some(progress), |tick| {
-                enl_plan
-                    .execute_in_place(&mut raw, cancelled, tick)
-                    .ok_or(RenderError::Cancelled)
+                .ok_or_else(|| DiffusionError::missing_result(cancelled))?;
+            Stage::Enlarger.run(rect, Some(progress), |report| {
+                enlarger
+                    .execute_in_place(&mut raw, cancelled, report)
+                    .ok_or_else(|| DiffusionError::missing_result(cancelled))
             })?;
             SpatialTileStage::PrintRaw(raw)
         } else {
             SpatialTileStage::Negative(Arc::new(raw))
         };
-        let glare = Work::Glare
-            .once(
-                Some(progress),
-                plan.grid.print_glare(engine, rect, cancelled),
-            )
-            .ok_or(RenderError::Cancelled)?;
-        let tile = SpatialTile { rect, stage, glare };
+        let tile = SpatialTile {
+            rect,
+            stage,
+            glare: None,
+        }
+        .with_glare(plan.grid, engine, cancelled, Some(progress))?;
         let channels = usize::from(Q::Pixel::CHANNEL_COUNT);
         let mut rows: Vec<_> = output.chunks_exact_mut(width as usize * channels).collect();
         self.encode(full.finish, tile, &mut rows, true)
@@ -265,18 +272,16 @@ impl<Q: PixelMap> FrameOutput<'_, Q> {
             let tile = if let Some(scratch) = &print_scratch {
                 scratch.diffuse_tile(spatial, job, self.engine, progress, &mut caches.print_raw)?
             } else {
-                input
-                    .develop_spatial_tile(
-                        spatial,
-                        job.scan_rect,
-                        job.source,
-                        self.engine,
-                        cancelled,
-                        None,
-                        caches,
-                        Some(progress),
-                    )
-                    .map_err(|_| RenderError::Cancelled)?
+                input.develop_spatial_tile(
+                    spatial,
+                    job.scan_rect,
+                    &job.source,
+                    self.engine,
+                    cancelled,
+                    None,
+                    caches,
+                    Some(progress),
+                )?
             };
             self.encode(job.finish, tile, rows, tiles_per_band == 1)?;
             let rect = job.finish.interior;
@@ -314,32 +319,17 @@ impl<Q: PixelMap> FrameOutput<'_, Q> {
         rows: &mut [&mut [Subpixel<Q>]],
         full_width: bool,
     ) -> Result<(), RenderError> {
-        enum ExportTile {
-            Unsharpened(SpatialTile),
-            Sharpened(Vec<Channels>),
-        }
-        let Finish { interior, unsharp } = finish;
+        let interior = finish.interior;
         let progress = self.progress;
         let cancelled = progress.cancelled;
-        let tile = if let Some(mask) = unsharp {
-            let pixels = Work::Sharpen
-                .once(
-                    Some(progress),
-                    tile.sharpen(
-                        interior,
-                        mask,
-                        self.engine,
-                        Some(&self.transform),
-                        cancelled,
-                    ),
-                )
-                .ok_or(RenderError::Cancelled)?;
-            ExportTile::Sharpened(pixels)
-        } else {
-            ExportTile::Unsharpened(tile)
-        };
+        let tile = tile.prepare_output(
+            finish,
+            self.engine,
+            Some(&self.transform),
+            cancelled,
+            Some(progress),
+        )?;
         let channels = usize::from(Q::Pixel::CHANNEL_COUNT);
-        let work = Work::Encode(interior.height);
         rows.par_chunks_mut(ROWS_PER_GROUP)
             .enumerate()
             .try_for_each(|(group, rows)| {
@@ -350,18 +340,16 @@ impl<Q: PixelMap> FrameOutput<'_, Q> {
                     for (x, dst) in (interior.x..interior.x + interior.width)
                         .zip(row.chunks_exact_mut(channels))
                     {
-                        let rgb = match &tile {
-                            ExportTile::Sharpened(pixels) => self
-                                .transform
-                                .encode_rgb(pixels[interior.pixel_index(x, y)]),
-                            ExportTile::Unsharpened(tile) => {
-                                tile.export_pixel(self.engine, &self.transform, x, y)
-                            }
-                        };
-                        self.write(rgb, dst);
+                        self.write(tile.pixel(self.engine, Some(&self.transform), x, y), dst);
                     }
                 }
-                work.tick(progress, if full_width { rows.len() as u32 } else { 0 });
+                let written = rows.len() as u32;
+                Stage::Raster.rows(
+                    progress,
+                    interior.width,
+                    written,
+                    if full_width { written } else { 0 },
+                );
                 Ok::<_, ()>(())
             })?;
         Ok(())

@@ -1,5 +1,4 @@
 use super::*;
-use std::sync::atomic::{AtomicU32, AtomicU64};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ProgressUpdate {
@@ -7,24 +6,29 @@ pub(crate) struct ProgressUpdate {
     pub rows_completed: u32,
 }
 
-/// Reporting is synchronous and serialized, even if work finishes out of order.
+pub(super) type Weight = u128;
+
+/// Reporting is synchronous and serialized, even if operations finish out of order.
 /// The callback may cancel the render, but must not wait for another callback.
 pub(super) struct Progress<'a> {
     pub cancelled: &'a AtomicBool,
     report: &'a (dyn Fn(ProgressUpdate) + Sync),
-    total: u64,
-    done: AtomicU64,
-    rows: AtomicU32,
-    last: Mutex<ProgressUpdate>,
+    total: Weight,
+    state: Mutex<State>,
+}
+
+struct State {
+    credited: Weight,
+    rows: u32,
+    last: ProgressUpdate,
 }
 
 impl<'a> Progress<'a> {
     pub(super) fn start(
-        total: u64,
+        total: Weight,
         cancelled: &'a AtomicBool,
         report: &'a (dyn Fn(ProgressUpdate) + Sync),
     ) -> Result<Self, RenderError> {
-        debug_assert!(total > 0);
         check_cancelled(cancelled)?;
         let initial = ProgressUpdate {
             per_mille: 0,
@@ -33,118 +37,158 @@ impl<'a> Progress<'a> {
         report(initial);
         check_cancelled(cancelled)?;
         Ok(Self {
-            total,
+            total: total.max(1),
             cancelled,
             report,
-            done: 0.into(),
-            rows: 0.into(),
-            last: Mutex::new(initial),
+            state: Mutex::new(State {
+                credited: 0,
+                rows: 0,
+                last: initial,
+            }),
         })
     }
 
-    fn advance(&self, steps: u64, rows: u32) {
-        self.done.fetch_add(steps, Ordering::Relaxed);
-        if rows > 0 {
-            self.rows.fetch_add(rows, Ordering::Relaxed);
+    fn credit(&self, weight: Weight, rows: u32) {
+        let mut state = self.state.lock().unwrap();
+        if self.cancelled.load(Ordering::Relaxed) {
+            return;
         }
-        let mut last = self.last.lock().unwrap();
-        let done = self.done.load(Ordering::Relaxed);
-        debug_assert!(done <= self.total);
+        state.credited += weight;
+        state.rows += rows;
         let update = ProgressUpdate {
-            per_mille: ((999 * u128::from(done) / u128::from(self.total)) as u16)
-                .max(u16::from(done > 0))
-                .max(last.per_mille),
-            rows_completed: self.rows.load(Ordering::Relaxed).max(last.rows_completed),
+            per_mille: ((999 * state.credited.min(self.total) / self.total) as u16)
+                .max(u16::from(state.credited > 0)),
+            rows_completed: state.rows,
         };
-        if update != *last && !self.cancelled.load(Ordering::Relaxed) {
-            *last = update;
+        if update != state.last {
+            state.last = update;
             (self.report)(update);
         }
     }
 
     pub(super) fn finish(&self, height: u32) -> Result<(), RenderError> {
-        debug_assert_eq!(self.done.load(Ordering::Relaxed), self.total);
-        debug_assert_eq!(self.rows.load(Ordering::Relaxed), height);
         check_cancelled(self.cancelled)?;
+        #[cfg(debug_assertions)]
+        {
+            // All raster writers have joined. Check the totals without coupling
+            // stage weights to the number or timing of intermediate reports.
+            let state = self.state.lock().unwrap();
+            debug_assert_eq!(state.credited, self.total, "frame progress weight");
+            debug_assert_eq!(state.rows, height, "frame progress rows");
+        }
         (self.report)(ProgressUpdate {
             per_mille: 1000,
             rows_completed: height,
         });
         Ok(())
     }
+
+    pub(super) fn complete_rows(&self, rows: u32) {
+        self.credit(0, rows);
+    }
 }
 
 pub(super) const ROWS_PER_GROUP: usize = 64;
 
-/// The same stage describes the planned work and meters its successful execution.
+/// Relative cost per processed pixel, not a promise about callback count or elapsed time.
+/// Admitted rectangles account for halos and for clipped edge tiles.
 #[derive(Clone, Copy)]
-pub(super) enum Work {
-    Pointwise(u32),
-    Sample(u32),
-    Camera(u64),
+pub(super) enum Stage {
+    Pointwise,
+    Sample,
+    Camera,
     Film,
-    PostCamera,
     MaterializedEnlarger,
     ScratchWrite,
     PrintExposure,
-    Enlarger(u64),
+    Enlarger,
     Glare,
     Sharpen,
-    Encode(u32),
+    Raster,
 }
 
-impl Work {
-    pub(super) fn steps(self) -> u64 {
-        match self {
-            Self::Pointwise(rows) => u64::from(rows),
-            Self::Sample(rows) | Self::Encode(rows) => {
-                u64::from(rows.div_ceil(ROWS_PER_GROUP as u32))
+impl Stage {
+    pub(super) fn weight(self, rect: CropRect) -> Weight {
+        u128::from(rect.pixels())
+            * match self {
+                Self::Camera | Self::Enlarger => 8,
+                Self::MaterializedEnlarger => 9,
+                Self::Pointwise | Self::Sharpen => 4,
+                Self::Film | Self::Raster => 3,
+                Self::ScratchWrite => 2,
+                Self::Sample | Self::PrintExposure | Self::Glare => 1,
             }
-            Self::Camera(steps) | Self::Enlarger(steps) => steps,
-            Self::PostCamera => super::super::PostCameraStage::ALL.len() as u64,
-            Self::Film
-            | Self::MaterializedEnlarger
-            | Self::ScratchWrite
-            | Self::PrintExposure
-            | Self::Glare
-            | Self::Sharpen => 1,
-        }
     }
 
-    pub(super) fn tick(self, progress: &Progress<'_>, rows: u32) {
-        progress.advance(1, rows);
+    pub(super) fn rows(self, progress: &Progress<'_>, width: u32, rows: u32, completed: u32) {
+        progress.credit(self.weight(CropRect::full(width, rows)), completed);
     }
 
-    pub(super) fn once<T>(self, progress: Option<&Progress<'_>>, result: Option<T>) -> Option<T> {
-        let value = result?;
-        if let Some(progress) = progress {
-            debug_assert_eq!(self.steps(), 1);
-            self.tick(progress, 0);
-        }
-        Some(value)
+    pub(super) fn once<T>(
+        self,
+        rect: CropRect,
+        progress: Option<&Progress<'_>>,
+        result: Option<T>,
+    ) -> Option<T> {
+        self.run(rect, progress, |_| result.ok_or(())).ok()
     }
 
     pub(super) fn run<T, E>(
         self,
+        rect: CropRect,
         progress: Option<&Progress<'_>>,
-        run: impl FnOnce(&mut dyn FnMut()) -> Result<T, E>,
+        run: impl FnOnce(&mut dyn FnMut(f64)) -> Result<T, E>,
     ) -> Result<T, E> {
-        if let Some(progress) = progress {
-            let mut emitted = 0;
-            let value = run(&mut || {
-                emitted += 1;
-                self.tick(progress, 0);
-            })?;
-            debug_assert_eq!(emitted, self.steps());
-            Ok(value)
-        } else {
-            run(&mut || {})
-        }
+        measure(progress, self.weight(rect), run)
     }
 }
 
-impl Progress<'_> {
-    pub(super) fn complete_rows(&self, rows: u32) {
-        self.advance(0, rows);
+/// Credit only this operation's new high-water mark. Success credits its exact remaining
+/// share once, even if the operation was a cache hit or had no intermediate milestones.
+pub(super) fn measure<T, E>(
+    progress: Option<&Progress<'_>>,
+    weight: Weight,
+    run: impl FnOnce(&mut dyn FnMut(f64)) -> Result<T, E>,
+) -> Result<T, E> {
+    let Some(progress) = progress else {
+        return run(&mut |_| {});
+    };
+    let mut credited = 0;
+    let value = run(&mut |fraction| {
+        // Leave the final unit for successful completion, not an inner milestone.
+        let next =
+            ((weight as f64 * fraction.clamp(0.0, 1.0)) as Weight).min(weight.saturating_sub(1));
+        if next > credited {
+            progress.credit(next - credited, 0);
+            credited = next;
+        }
+    })?;
+    progress.credit(weight - credited, 0);
+    Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn operation_completion_credits_only_its_unreported_share() {
+        let cancelled = AtomicBool::new(false);
+        let updates = Mutex::new(Vec::new());
+        let report = |update: ProgressUpdate| updates.lock().unwrap().push(update.per_mille);
+        let progress = Progress::start(100, &cancelled, &report).unwrap();
+        measure(Some(&progress), 60, |outer| {
+            outer(0.5);
+            measure(Some(&progress), 20, |_| Ok(()))?; // No intermediate milestones (e.g. a cache hit).
+            outer(0.25); // Ignore a late, lower estimate for this operation.
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        let failed = measure(Some(&progress), 20, |report| {
+            report(0.5);
+            Err::<(), _>(())
+        });
+        assert!(failed.is_err());
+        assert_eq!(*updates.lock().unwrap(), [0, 299, 499, 799, 899]);
     }
 }

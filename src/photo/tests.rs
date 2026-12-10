@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::render::cgroup_available_memory_from;
 use crate::engine::{OutputPath, ScannerSettings, Settings, SpatialSettings, encode_srgb};
 use image::{
     ExtendedColorType,
@@ -651,7 +652,7 @@ pub(super) fn render_target<Q: crate::engine::render::PixelMap>(
         .render(
             target,
             ExportResources {
-                available_memory_bytes: 0,
+                memory_headroom: Some(0),
                 scratch_dir: dir.path(),
             },
             &AtomicBool::new(false),

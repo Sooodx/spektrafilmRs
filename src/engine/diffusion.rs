@@ -19,11 +19,12 @@ use std::{
 };
 
 use super::{
-    Channels, DiffusionFilterFamily, DiffusionFilterSettings, SpatialOrigin, check_cancelled,
+    Channels, CropRect, DiffusionFilterFamily, DiffusionFilterSettings, SpatialOrigin,
+    check_cancelled,
 };
 use fft::{
     Complex, FftPlan2d, FftScalar, StripGeometry, StripWriteback, f32_channel_scales,
-    f32_safe_scale, next_smooth_2357, next_smooth_even, strip_capacity,
+    f32_safe_scale, next_smooth_2357, next_smooth_even,
 };
 pub(super) use multiscale::{
     CoarseInput, DiffusionCache, DiffusionSourceId, DiffusionStageKey, FarFieldContext, L1_FACTOR,
@@ -111,7 +112,7 @@ pub(super) struct DiffusionSpec {
 pub(super) enum DiffusionError {
     Cancelled,
     F32Range,
-    /// This window's scratch requirement exceeds its per-plan budget.
+    /// No candidate fits this window's static admission limit.
     WindowTooLarge,
     /// A shared quota reservation failed; a smaller output window may not help.
     OutOfBudget,
@@ -162,11 +163,6 @@ pub(super) trait DiffusionSource: Sync {
     /// disk scratch reads) and benefits from internal block caching during OLS.
     fn is_expensive(&self) -> bool {
         false
-    }
-
-    /// Extra memory used by the source while filling a rectangle (excluding `dst`).
-    fn fill_scratch_bytes(&self, _dims: [u32; 2]) -> u64 {
-        0
     }
 
     /// Maximum adjacent horizontal blocks to coalesce on a cache miss when `is_expensive()`.
@@ -1429,12 +1425,6 @@ fn direct_fft_working_bytes(
     col_major + psf_bytes + thread_scratch + plan_bytes + source_indices
 }
 
-fn direct_fft_progress_steps(buf_h: usize, out_h: usize) -> u64 {
-    let strip_cap = strip_capacity(buf_h, out_h, STRIP_ROWS);
-    // PSF preparation, then forward strips, columns and inverse strips per channel.
-    1 + 3 * (buf_h.div_ceil(strip_cap) + 1 + out_h.div_ceil(strip_cap)) as u64
-}
-
 pub(super) fn sample_cache_bytes(full_dims: [u32; 2], blocks: u64) -> u64 {
     let frame_blocks = full_dims.map(|dim| u64::from(dim.div_ceil(SAMPLE_BLOCK_SIDE)));
     blocks.min(frame_blocks[0] * frame_blocks[1])
@@ -1445,11 +1435,88 @@ pub(super) fn sample_cache_bytes(full_dims: [u32; 2], blocks: u64) -> u64 {
         * size_of::<Channels>() as u64
 }
 
+/// Grid-level optical support, independent of the output rectangle and FFT allocation.
 #[derive(Clone, Copy, Debug)]
-enum PlanKind {
-    Window,
-    InPlace { reflect: BoundaryReflect },
+pub(super) struct DiffusionSupport {
+    exact_radius: u32,
+    split: Option<multiscale::MultiscaleSplit>,
 }
+
+impl DiffusionSupport {
+    pub(super) fn new(
+        settings: DiffusionFilterSettings,
+        pixel_um: f64,
+        full_dims: [u32; 2],
+        mode: DiffusionMode,
+    ) -> Self {
+        let exact_radius = radius_px(settings, pixel_um, full_dims);
+        let split = match mode {
+            DiffusionMode::MultiscalePreview {
+                native_dims,
+                native_pixel_um,
+                stride,
+            } if exact_radius > 0
+                && stride > 0
+                && native_dims.map(|d| d.div_ceil(stride)) == full_dims
+                && native_pixel_um * f64::from(stride) == pixel_um =>
+            {
+                multiscale::MultiscaleSplit::plan(settings, native_pixel_um, native_dims, stride)
+                    .filter(|split| split.entries_fit())
+            }
+            _ => None,
+        };
+        Self {
+            exact_radius,
+            split,
+        }
+    }
+
+    pub(super) fn exact_pad(self) -> u32 {
+        self.exact_radius
+    }
+
+    pub(super) fn near_pad(self) -> Option<u32> {
+        self.split.map(|split| split.near_radius_px)
+    }
+
+    /// Cheap scheduling hint, not admission for any actual source or output window.
+    pub(super) fn scheduler_pad(
+        self,
+        grid_dims: [u32; 2],
+        budget: DiffusionBudget,
+        coarse_transform_bytes: u64,
+    ) -> u32 {
+        self.split
+            .filter(|split| {
+                budget.precision.is_f32()
+                    && !grid_dims.contains(&0)
+                    && split.peak_bytes(
+                        split.cold_peak_bytes(coarse_transform_bytes),
+                        split.near_peak_bytes([1, 1], grid_dims, 0),
+                    ) <= multiscale_scratch_limit(budget)
+            })
+            .map_or(self.exact_radius, |split| split.near_radius_px)
+    }
+}
+
+fn multiscale_scratch_limit(budget: DiffusionBudget) -> u64 {
+    budget.scratch_bytes.min(PREVIEW_DIRECT_FFT_BUDGET_BYTES)
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct NearSourceScratch {
+    pub fill_bytes: u64,
+    pub nested_quota_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Window;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct InPlace(BoundaryReflect);
+
+pub(super) type WindowDiffusionPlan = DiffusionPlan<Window>;
+pub(super) type InPlaceDiffusionPlan = DiffusionPlan<InPlace>;
 
 #[derive(Clone, Copy, Debug)]
 enum Strategy {
@@ -1463,94 +1530,151 @@ enum Strategy {
     Multiscale {
         split: multiscale::MultiscaleSplit,
         cold_peak: u64,
+        near_peak: u64,
+        nested_quota: u64,
     },
 }
 
 /// Unified single-strategy plan for optical diffusion (windowed pull or in-place).
 /// Resolves Inactive / Direct FFT / Partitioned OLS / Multiscale once at construction
-/// so padding, scratch estimates, progress steps, and execution always agree.
+/// so padding, scratch estimates, and execution use the same strategy.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct DiffusionPlan {
+pub(super) struct DiffusionPlan<M> {
     settings: DiffusionFilterSettings,
     pixel_um: f64,
     full_dims: [u32; 2],
     out_rect: [u32; 4],
     budget: DiffusionBudget,
-    bounded_preview: bool,
-    kind: PlanKind,
+    mode: M,
     strategy: Strategy,
 }
 
-impl DiffusionPlan {
-    const SMALL_EXACT_F64_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
-
-    pub(super) fn for_window(spec: DiffusionSpec) -> Self {
-        Self::for_window_with_coarse_transform(spec, 0)
-    }
-
-    pub(super) fn for_window_with_coarse_transform(spec: DiffusionSpec, coarse_bytes: u64) -> Self {
-        let [_, _, width, height] = spec.out_rect;
-        let mut budget = spec.budget;
-        let strategy = if width == 0 || height == 0 || !spec.settings.is_active() {
-            Strategy::Inactive
-        } else if let Some(multiscale) = Self::resolve_multiscale(spec, coarse_bytes) {
-            multiscale
-        } else {
-            let radius = radius_px(spec.settings, spec.pixel_um, spec.full_dims);
-            if radius == 0 {
-                Strategy::Inactive
-            } else {
-                let r = radius as usize;
-                let buf_w = width as usize + 2 * r;
-                let buf_h = height as usize + 2 * r;
-                let shared = effective_warmth(spec.settings) == 0.0;
-                Self::resolve_exact_strategy(buf_w, buf_h, radius, shared, &mut budget)
-            }
-        };
+impl WindowDiffusionPlan {
+    fn with_strategy(spec: DiffusionSpec, strategy: Strategy) -> Self {
         Self {
             settings: spec.settings,
             pixel_um: spec.pixel_um,
             full_dims: spec.full_dims,
             out_rect: spec.out_rect,
-            budget,
-            bounded_preview: spec.budget.precision.is_f32(),
-            kind: PlanKind::Window,
+            budget: spec.budget,
+            mode: Window,
             strategy,
         }
     }
 
-    fn resolve_multiscale(spec: DiffusionSpec, coarse_bytes: u64) -> Option<Strategy> {
-        let DiffusionMode::MultiscalePreview {
-            native_dims,
-            native_pixel_um,
-            stride,
-        } = spec.mode
-        else {
-            return None;
+    pub(super) fn exact(mut spec: DiffusionSpec, support: DiffusionSupport) -> Self {
+        let [_, _, width, height] = spec.out_rect;
+        let radius = support.exact_pad();
+        let strategy = if width == 0 || height == 0 || radius == 0 {
+            Strategy::Inactive
+        } else {
+            let r = radius as usize;
+            let shared = effective_warmth(spec.settings) == 0.0;
+            Self::resolve_exact_strategy(
+                width as usize + 2 * r,
+                height as usize + 2 * r,
+                radius,
+                shared,
+                &mut spec.budget,
+            )
         };
-        if !spec.budget.precision.is_f32()
-            || stride == 0
-            || native_dims.map(|d| d.div_ceil(stride)) != spec.full_dims
-            || native_pixel_um * f64::from(stride) != spec.pixel_um
-        {
-            return None;
-        }
-        let split =
-            multiscale::MultiscaleSplit::plan(spec.settings, native_pixel_um, native_dims, stride)?;
-        if !split.entries_fit() {
-            return None;
-        }
-        let cold_peak = split.cold_peak_bytes(coarse_bytes);
-        let [_, _, w, h] = spec.out_rect;
-        let near = split.near_peak_bytes([w, h], spec.full_dims, 0);
-        let limit = spec
-            .budget
-            .scratch_bytes
-            .min(PREVIEW_DIRECT_FFT_BUDGET_BYTES);
-        (split.peak_bytes(cold_peak, near) <= limit)
-            .then_some(Strategy::Multiscale { split, cold_peak })
+        Self::with_strategy(spec, strategy)
     }
 
+    /// Admit the multiscale candidate with the actual near pull's source cost.
+    /// `fill` returns scratch charged to this operation and a separate nested
+    /// reservation, which must fit concurrently but is not reserved twice.
+    pub(super) fn admit_multiscale(
+        spec: DiffusionSpec,
+        support: DiffusionSupport,
+        coarse_bytes: u64,
+        fill: impl FnOnce(CropRect) -> Result<NearSourceScratch, DiffusionError>,
+    ) -> Result<Option<Self>, DiffusionError> {
+        let [x, y, w, h] = spec.out_rect;
+        let Some(split) = support.split.filter(|_| {
+            matches!(spec.mode, DiffusionMode::MultiscalePreview { .. })
+                && spec.budget.precision.is_f32()
+                && w > 0
+                && h > 0
+        }) else {
+            return Ok(None);
+        };
+        let cold_peak = split.cold_peak_bytes(coarse_bytes);
+        let limit = multiscale_scratch_limit(spec.budget);
+        if split.peak_bytes(cold_peak, split.near_peak_bytes([w, h], spec.full_dims, 0)) > limit {
+            return Ok(None);
+        }
+        let [fw, fh] = spec.full_dims;
+        let pull = CropRect {
+            x,
+            y,
+            width: w,
+            height: h,
+        }
+        .padded(split.near_radius_px, (fw, fh));
+        let NearSourceScratch {
+            fill_bytes,
+            nested_quota_bytes: nested_quota,
+        } = match fill(pull) {
+            Ok(bytes) => bytes,
+            Err(DiffusionError::WindowTooLarge) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let near_peak = split.near_peak_bytes([w, h], spec.full_dims, fill_bytes);
+        Ok(
+            (split.peak_bytes(cold_peak, near_peak.saturating_add(nested_quota)) <= limit).then(
+                || {
+                    Self::with_strategy(
+                        spec,
+                        Strategy::Multiscale {
+                            split,
+                            cold_peak,
+                            near_peak,
+                            nested_quota,
+                        },
+                    )
+                },
+            ),
+        )
+    }
+
+    /// Exact export's FFT limit chooses the algorithm; bounded preview also
+    /// admits the output and source scratch before any pixels are pulled.
+    pub(super) fn admit_exact(
+        spec: DiffusionSpec,
+        support: DiffusionSupport,
+        blocks: Option<u32>,
+        fill: impl FnOnce([u32; 2]) -> Result<u64, DiffusionError>,
+    ) -> Result<(Self, u64), DiffusionError> {
+        let plan = Self::exact(spec, support);
+        let [_, _, w, h] = spec.out_rect;
+        let pad = plan.local_pad_px().saturating_mul(2);
+        let dims = blocks.map_or([w.saturating_add(pad), h.saturating_add(pad)], |span| {
+            [SAMPLE_BLOCK_SIDE.saturating_mul(span), SAMPLE_BLOCK_SIDE]
+        });
+        let clipped = std::array::from_fn(|i| dims[i].min(spec.full_dims[i]));
+        let scratch = plan.windowed_scratch_bytes(fill(clipped)?, blocks.is_some());
+        let out = u64::from(w) * u64::from(h) * size_of::<Channels>() as u64;
+        let peak = scratch.saturating_add(out);
+        if spec.budget.precision.is_f32() && plan.is_active() && peak > spec.budget.scratch_bytes {
+            // A smaller group can recover a cheap multiscale or direct pass.
+            // Do not force OLS on a large union that would otherwise split.
+            Err(DiffusionError::WindowTooLarge)
+        } else {
+            Ok((plan, peak))
+        }
+    }
+
+    /// Instantiate a smaller pull from an admitted envelope without changing
+    /// its algorithm, precision, or reservation bound.
+    pub(super) fn within(mut self, rect: [u32; 4]) -> Self {
+        assert!(rect[2] <= self.out_rect[2] && rect[3] <= self.out_rect[3]);
+        self.out_rect = rect;
+        self
+    }
+}
+
+impl InPlaceDiffusionPlan {
     pub(super) fn for_in_place(
         settings: DiffusionFilterSettings,
         pixel_um: f64,
@@ -1579,11 +1703,14 @@ impl DiffusionPlan {
             full_dims,
             out_rect: [0, 0, width, height],
             budget,
-            bounded_preview: false,
-            kind: PlanKind::InPlace { reflect },
+            mode: InPlace(reflect),
             strategy,
         }
     }
+}
+
+impl<M> DiffusionPlan<M> {
+    const SMALL_EXACT_F64_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
 
     fn resolve_exact_strategy(
         buf_w: usize,
@@ -1608,11 +1735,11 @@ impl DiffusionPlan {
         }
     }
 
-    pub(super) fn is_active(self) -> bool {
+    pub(super) fn is_active(&self) -> bool {
         !matches!(self.strategy, Strategy::Inactive)
     }
 
-    pub(super) fn is_multiscale(self) -> bool {
+    pub(super) fn is_multiscale(&self) -> bool {
         matches!(self.strategy, Strategy::Multiscale { .. })
     }
 
@@ -1627,56 +1754,14 @@ impl DiffusionPlan {
             Strategy::Multiscale { split, .. } => split.near_radius_px,
         }
     }
+}
 
-    #[cfg(test)]
-    pub(super) fn use_ols_for_test(&mut self) {
-        if let Strategy::DirectFft { radius } = self.strategy {
-            self.strategy = Strategy::PartitionedOls { radius };
-        }
-    }
-
-    pub(super) fn steps(self) -> u64 {
-        let [_, _, width, height] = self.out_rect;
-        if width == 0 || height == 0 {
-            return 0;
-        }
-        let height_u = height as usize;
-        match (self.kind, self.strategy) {
-            (PlanKind::Window, Strategy::Inactive) => 1,
-            (PlanKind::InPlace { .. }, Strategy::Inactive) => 0,
-            (PlanKind::Window, Strategy::DirectFft { radius }) => {
-                1 + direct_fft_progress_steps(height_u + 2 * radius as usize, height_u)
-            }
-            (PlanKind::InPlace { reflect }, Strategy::DirectFft { radius }) => {
-                let [_, buf_h] = reflect.padded_dims([width as usize, height_u], radius as usize);
-                direct_fft_progress_steps(buf_h, height_u)
-            }
-            (PlanKind::Window, Strategy::PartitionedOls { radius }) => {
-                1 + ols::progress_steps(
-                    width,
-                    height,
-                    radius as usize,
-                    ols::DEFAULT_OLS_BLOCK,
-                    effective_warmth(self.settings) == 0.0,
-                    self.budget.precision.is_f32(),
-                )
-            }
-            (PlanKind::InPlace { .. }, Strategy::PartitionedOls { .. }) => 1,
-            (_, Strategy::Multiscale { split, .. }) => split.progress_steps(height_u),
-        }
-    }
-
+impl InPlaceDiffusionPlan {
     /// Estimate peak FFT scratch for an in-place materialized region, including the one
     /// original channel retained while the in-place OLS path writes its results.
     pub(super) fn in_place_scratch_bytes(self) -> u64 {
         let [_, _, width, height] = self.out_rect;
-        let PlanKind::InPlace { reflect } = self.kind else {
-            debug_assert!(
-                false,
-                "in_place_scratch_bytes requires DiffusionPlan::for_in_place"
-            );
-            return 0;
-        };
+        let InPlace(reflect) = self.mode;
         let shared = effective_warmth(self.settings) == 0.0;
         match self.strategy {
             Strategy::Inactive | Strategy::Multiscale { .. } => 0,
@@ -1694,7 +1779,9 @@ impl DiffusionPlan {
             ),
         }
     }
+}
 
+impl WindowDiffusionPlan {
     /// Estimate peak working bytes for a windowed pull diffusion pass.
     pub(super) fn windowed_scratch_bytes(
         self,
@@ -1750,10 +1837,12 @@ impl DiffusionPlan {
                         blocks.max(MAX_CACHED_SAMPLE_BLOCKS as u64),
                     )
             }
-            Strategy::Multiscale { split, cold_peak } => split.peak_bytes(
+            Strategy::Multiscale {
+                split,
                 cold_peak,
-                split.near_peak_bytes([width, height], self.full_dims, window_fill_bytes),
-            ),
+                near_peak,
+                nested_quota,
+            } => split.peak_bytes(cold_peak, near_peak.saturating_add(nested_quota)),
         }
     }
 
@@ -1774,23 +1863,18 @@ impl DiffusionPlan {
         far_field: Option<FarFieldContext<'_>>,
         cache: Option<&mut InternalBlockCache>,
         cancelled: &AtomicBool,
-        on_step: &mut dyn FnMut(),
+        report: &mut dyn FnMut(f64),
     ) -> Result<Vec<Channels>, DiffusionError> {
-        if !matches!(self.kind, PlanKind::Window) {
-            return Err(DiffusionError::InvalidPlan);
-        }
-        if let Strategy::Multiscale { split, cold_peak } = self.strategy {
+        if let Strategy::Multiscale {
+            split,
+            cold_peak,
+            near_peak,
+            ..
+        } = self.strategy
+        {
             let far_ctx = far_field.ok_or(DiffusionError::InvalidPlan)?;
             if far_ctx.source_id.native_dims != split.native_dims {
                 return Err(DiffusionError::InvalidPlan);
-            }
-            let near_dims =
-                split.near_source_dims([self.out_rect[2], self.out_rect[3]], self.full_dims);
-            let fill = source.fill_scratch_bytes(near_dims);
-            let near_peak =
-                split.near_peak_bytes([self.out_rect[2], self.out_rect[3]], self.full_dims, fill);
-            if split.peak_bytes(cold_peak, near_peak) > self.budget.scratch_bytes {
-                return Err(DiffusionError::WindowTooLarge);
             }
             return multiscale::execute_multiscale_windowed(
                 self.out_rect,
@@ -1802,30 +1886,8 @@ impl DiffusionPlan {
                 &far_ctx,
                 [cold_peak, near_peak],
                 cancelled,
-                on_step,
+                report,
             );
-        }
-        if self.bounded_preview && self.is_active() {
-            let [_, _, w, h] = self.out_rect;
-            let expensive = source.is_expensive();
-            let fill_dims = if expensive {
-                [
-                    SAMPLE_BLOCK_SIDE.saturating_mul(source.max_coalesce_blocks()),
-                    SAMPLE_BLOCK_SIDE,
-                ]
-            } else {
-                [
-                    w.saturating_add(2 * self.local_pad_px()),
-                    h.saturating_add(2 * self.local_pad_px()),
-                ]
-            };
-            let clipped = std::array::from_fn(|i| fill_dims[i].min(self.full_dims[i]));
-            let fill = source.fill_scratch_bytes(clipped);
-            let working = self.windowed_scratch_bytes(fill, expensive);
-            let out = u64::from(w) * u64::from(h) * size_of::<Channels>() as u64;
-            if working.saturating_add(out) > self.budget.scratch_bytes {
-                return Err(DiffusionError::WindowTooLarge);
-            }
         }
         let mut local_cache;
         let cache = match cache {
@@ -1837,10 +1899,10 @@ impl DiffusionPlan {
         };
         match self.budget.precision {
             PrecisionPolicy::PreviewF32 => {
-                self.execute_windowed_typed::<f32, S>(source, cache, cancelled, on_step)
+                self.execute_windowed_typed::<f32, S>(source, cache, cancelled, report)
             }
             PrecisionPolicy::ExactF64 => {
-                self.execute_windowed_typed::<f64, S>(source, cache, cancelled, on_step)
+                self.execute_windowed_typed::<f64, S>(source, cache, cancelled, report)
             }
         }
     }
@@ -1850,7 +1912,7 @@ impl DiffusionPlan {
         source: &S,
         cache: &mut InternalBlockCache,
         cancelled: &AtomicBool,
-        on_step: &mut dyn FnMut(),
+        report: &mut dyn FnMut(f64),
     ) -> Result<Vec<Channels>, DiffusionError> {
         check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
         let [ox, oy, ow, oh] = self.out_rect;
@@ -1863,14 +1925,14 @@ impl DiffusionPlan {
         if !self.is_active() {
             let mut out = vec![[0.0; 3]; len];
             source.fill_rect(self.out_rect, &mut out, cancelled)?;
-            on_step();
+            check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
             return Ok(out);
         }
         let Some(kernel) = DiffusionKernel::new(self.settings, self.pixel_um, self.full_dims)
         else {
             let mut out = vec![[0.0; 3]; len];
             source.fill_rect(self.out_rect, &mut out, cancelled)?;
-            on_step();
+            check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
             return Ok(out);
         };
 
@@ -1885,7 +1947,7 @@ impl DiffusionPlan {
             let inv_norm = kernel
                 .normalization::<3>(cancelled)
                 .ok_or(DiffusionError::Cancelled)?;
-            on_step();
+            report(0.1);
             ols::convolve_windowed_ols::<T, S>(
                 &mut out,
                 self.out_rect,
@@ -1896,7 +1958,7 @@ impl DiffusionPlan {
                 source,
                 cache,
                 cancelled,
-                on_step,
+                &mut |fraction| report(0.1 + 0.9 * fraction),
             )?;
             return Ok(out);
         }
@@ -2005,12 +2067,11 @@ impl DiffusionPlan {
                 Ok::<_, DiffusionError>(())
             })?;
 
-        on_step();
+        report(0.15);
         let plan = FftPlan2d::<T>::new(buf_w, buf_h);
         let key = PsfCacheKey::new(settings, pixel_um, full_dims, &plan);
         let mut psf =
             PsfSource::new(&kernel, &plan, key, cancelled).ok_or(DiffusionError::Cancelled)?;
-        on_step();
         let keep = 1.0 - kernel.p_s;
         let scale = ch_scale.map(|s| kernel.p_s * s * plan.inv_scale);
         plan.convolve_strips(
@@ -2035,25 +2096,21 @@ impl DiffusionPlan {
                 row[buf_w..].fill(T::zero_val());
             },
             |c, col_major| psf.convolve(c, &kernel, &plan, col_major, cancelled),
-            on_step,
+            &mut |fraction| report(0.15 + 0.85 * fraction),
         )
         .ok_or(DiffusionError::Cancelled)?;
         Ok(out)
     }
+}
 
+impl InPlaceDiffusionPlan {
     pub(super) fn execute_in_place(
         self,
         pixels: &mut [Channels],
         cancelled: &AtomicBool,
-        on_step: &mut dyn FnMut(),
+        report: &mut dyn FnMut(f64),
     ) -> Option<()> {
-        let PlanKind::InPlace { reflect } = self.kind else {
-            debug_assert!(
-                false,
-                "execute_in_place requires DiffusionPlan::for_in_place"
-            );
-            return None;
-        };
+        let InPlace(reflect) = self.mode;
         let [_, _, width, height] = self.out_rect;
         let (width, height) = (width as usize, height as usize);
         check_cancelled(cancelled).ok()?;
@@ -2068,7 +2125,9 @@ impl DiffusionPlan {
         sanitize_exposure(pixels, cancelled).ok()?;
         if self.uses_ols() {
             let inv_norm = kernel.normalization::<3>(cancelled)?;
-            match self.budget.precision {
+            report(0.1);
+            let mut report_pass = |fraction| report(0.1 + 0.9 * fraction);
+            return match self.budget.precision {
                 PrecisionPolicy::PreviewF32 => ols::apply_in_place_ols::<f32>(
                     pixels,
                     width,
@@ -2078,7 +2137,8 @@ impl DiffusionPlan {
                     reflect,
                     ols::DEFAULT_OLS_BLOCK,
                     cancelled,
-                )?,
+                    &mut report_pass,
+                ),
                 PrecisionPolicy::ExactF64 => ols::apply_in_place_ols::<f64>(
                     pixels,
                     width,
@@ -2088,10 +2148,9 @@ impl DiffusionPlan {
                     reflect,
                     ols::DEFAULT_OLS_BLOCK,
                     cancelled,
-                )?,
-            }
-            on_step();
-            return Some(());
+                    &mut report_pass,
+                ),
+            };
         }
         match self.budget.precision {
             PrecisionPolicy::PreviewF32 => apply_direct_typed::<f32>(
@@ -2103,7 +2162,7 @@ impl DiffusionPlan {
                 self.full_dims,
                 reflect,
                 cancelled,
-                on_step,
+                report,
             ),
             PrecisionPolicy::ExactF64 => apply_direct_typed::<f64>(
                 pixels,
@@ -2114,7 +2173,7 @@ impl DiffusionPlan {
                 self.full_dims,
                 reflect,
                 cancelled,
-                on_step,
+                report,
             ),
         }
     }
@@ -2130,7 +2189,7 @@ fn apply_direct_typed<T: HasPsfCache>(
     full_dims: [u32; 2],
     reflect: BoundaryReflect,
     cancelled: &AtomicBool,
-    on_step: &mut dyn FnMut(),
+    report: &mut dyn FnMut(f64),
 ) -> Option<()> {
     let r = kernel.radius;
     let pad_left = if reflect.left { r } else { 0 };
@@ -2139,7 +2198,6 @@ fn apply_direct_typed<T: HasPsfCache>(
     let plan = FftPlan2d::<T>::new(buf_w, buf_h);
     let key = PsfCacheKey::new(settings, pixel_um, full_dims, &plan);
     let mut psf = PsfSource::new(kernel, &plan, key, cancelled)?;
-    on_step();
     let source_x: Vec<_> = (0..buf_w)
         .map(|x| reflect_index(x as isize - pad_left as isize, width))
         .collect();
@@ -2175,14 +2233,44 @@ fn apply_direct_typed<T: HasPsfCache>(
             row[buf_w..].fill(T::zero_val());
         },
         |c, col_major| psf.convolve(c, kernel, &plan, col_major, cancelled),
-        on_step,
+        report,
     )
+}
+
+#[cfg(test)]
+fn assert_normalized_progress(progress: &[f64]) {
+    assert!(!progress.is_empty());
+    assert!(
+        progress.iter().all(|value| (0.0..=1.0).contains(value)),
+        "{progress:?}"
+    );
+    assert!(
+        progress.windows(2).all(|pair| pair[0] <= pair[1]),
+        "{progress:?}"
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub(super) fn test_window(spec: DiffusionSpec) -> WindowDiffusionPlan {
+        test_window_with_coarse_transform(spec, 0)
+    }
+
+    pub(super) fn test_window_with_coarse_transform(
+        spec: DiffusionSpec,
+        coarse_bytes: u64,
+    ) -> WindowDiffusionPlan {
+        let support =
+            DiffusionSupport::new(spec.settings, spec.pixel_um, spec.full_dims, spec.mode);
+        WindowDiffusionPlan::admit_multiscale(spec, support, coarse_bytes, |_| {
+            Ok(NearSourceScratch::default())
+        })
+        .unwrap()
+        .unwrap_or_else(|| WindowDiffusionPlan::exact(spec, support))
+    }
 
     struct SliceSource<'a> {
         pixels: &'a [Channels],
@@ -2268,7 +2356,7 @@ mod tests {
                     BoundaryReflect::ALL,
                     budget,
                 )
-                .execute_in_place(&mut pixels, &cancelled, &mut || {})
+                .execute_in_place(&mut pixels, &cancelled, &mut |_| {})
                 .unwrap();
                 let max_err = pixels
                     .iter()
@@ -2321,7 +2409,7 @@ mod tests {
                 BoundaryReflect::ALL,
                 DiffusionBudget::EXPORT_TILE,
             )
-            .execute_in_place(&mut exact, &cancelled, &mut || {})
+            .execute_in_place(&mut exact, &cancelled, &mut |_| {})
             .unwrap();
 
             let mut preview = src.clone();
@@ -2333,7 +2421,7 @@ mod tests {
                 BoundaryReflect::ALL,
                 DiffusionBudget::PREVIEW,
             )
-            .execute_in_place(&mut preview, &cancelled, &mut || {})
+            .execute_in_place(&mut preview, &cancelled, &mut |_| {})
             .unwrap();
 
             let max_rel = exact
@@ -2395,7 +2483,7 @@ mod tests {
                     BoundaryReflect::ALL,
                     DiffusionBudget::EXPORT_TILE,
                 )
-                .execute_in_place(&mut fft_out, &cancelled, &mut || {})
+                .execute_in_place(&mut fft_out, &cancelled, &mut |_| {})
                 .unwrap();
 
                 let kernel = DiffusionKernel::new(settings, pixel_um, full_dims).unwrap();
@@ -2792,7 +2880,7 @@ mod tests {
             BoundaryReflect::ALL,
             DiffusionBudget::EXPORT_TILE,
         )
-        .execute_in_place(&mut full, &cancelled, &mut || {})
+        .execute_in_place(&mut full, &cancelled, &mut |_| {})
         .unwrap();
 
         let r = radius_px(settings, pixel_um, full_dims);
@@ -2823,10 +2911,10 @@ mod tests {
                 BoundaryReflect::for_tile([rx, ry, rw, rh], full_dims),
                 DiffusionBudget::EXPORT_TILE,
             )
-            .execute_in_place(&mut tile, &cancelled, &mut || {})
+            .execute_in_place(&mut tile, &cancelled, &mut |_| {})
             .unwrap();
 
-            let plan = DiffusionPlan::for_window(DiffusionSpec {
+            let plan = test_window(DiffusionSpec {
                 settings,
                 pixel_um,
                 full_dims,
@@ -2835,7 +2923,7 @@ mod tests {
                 budget: DiffusionBudget::EXPORT_TILE,
             });
             let windowed = plan
-                .execute_windowed(&source, None, None, &cancelled, &mut || {})
+                .execute_windowed(&source, None, None, &cancelled, &mut |_| {})
                 .unwrap();
 
             let mut max_err = 0.0_f64;
@@ -2916,7 +3004,7 @@ mod tests {
                 BoundaryReflect::ALL,
                 DiffusionBudget::EXPORT_TILE,
             )
-            .execute_in_place(&mut direct, &cancelled, &mut || {})
+            .execute_in_place(&mut direct, &cancelled, &mut |_| {})
             .unwrap();
 
             let mut in_place_ols = src.clone();
@@ -2929,6 +3017,7 @@ mod tests {
                 BoundaryReflect::ALL,
                 16,
                 &cancelled,
+                &mut |_| {},
             )
             .unwrap();
 
@@ -2960,7 +3049,7 @@ mod tests {
                         calls: AtomicUsize::new(0),
                     };
                     let mut ols_f64 = vec![[0.0; 3]; (ow * oh) as usize];
-                    let mut steps_f64 = 0;
+                    let mut progress_f64 = Vec::new();
                     let mut cache = InternalBlockCache::default();
                     ols::convolve_windowed_ols::<f64, _>(
                         &mut ols_f64,
@@ -2972,20 +3061,10 @@ mod tests {
                         &source_f64,
                         &mut cache,
                         &cancelled,
-                        &mut || steps_f64 += 1,
+                        &mut |fraction| progress_f64.push(fraction),
                     )
                     .unwrap();
-                    assert_eq!(
-                        steps_f64,
-                        ols::progress_steps(
-                            ow,
-                            oh,
-                            kernel.radius,
-                            16,
-                            kernel.shared_channels,
-                            false
-                        )
-                    );
+                    assert_normalized_progress(&progress_f64);
 
                     // PreviewF32 3-channel bundled OLS
                     let source_f32 = SliceSource {
@@ -2995,7 +3074,7 @@ mod tests {
                         calls: AtomicUsize::new(0),
                     };
                     let mut ols_f32 = vec![[0.0; 3]; (ow * oh) as usize];
-                    let mut steps_f32 = 0;
+                    let mut progress_f32 = Vec::new();
                     let mut cache32 = InternalBlockCache::default();
                     ols::convolve_windowed_ols::<f32, _>(
                         &mut ols_f32,
@@ -3007,20 +3086,10 @@ mod tests {
                         &source_f32,
                         &mut cache32,
                         &cancelled,
-                        &mut || steps_f32 += 1,
+                        &mut |fraction| progress_f32.push(fraction),
                     )
                     .unwrap();
-                    assert_eq!(
-                        steps_f32,
-                        ols::progress_steps(
-                            ow,
-                            oh,
-                            kernel.radius,
-                            16,
-                            kernel.shared_channels,
-                            true
-                        )
-                    );
+                    assert_normalized_progress(&progress_f32);
                     if !expensive {
                         // Bundled f32 should perform significantly fewer fill_rect calls than 3-pass f64.
                         assert!(
@@ -3249,7 +3318,7 @@ mod tests {
                     &source,
                     &mut InternalBlockCache::default(),
                     &cancelled,
-                    &mut || {},
+                    &mut |_| {},
                 )
                 .unwrap();
                 ols::convolve_windowed_ols::<f32, _>(
@@ -3262,7 +3331,7 @@ mod tests {
                     &source,
                     &mut InternalBlockCache::default(),
                     &cancelled,
-                    &mut || {},
+                    &mut |_| {},
                 )
                 .unwrap();
                 // The exact normalized spatial convolution of this constant halo is the constant.
@@ -3276,65 +3345,6 @@ mod tests {
                     }
                 }
             }
-        }
-    }
-
-    #[test]
-    fn bundled_ols_retries_over_psf_chunks_and_odd_tail_with_exact_progress() {
-        // B=16 and r=19 give 3 PSF columns, split across two p chunks. The 35-row
-        // output takes the two-row group and then the odd single-row tail.
-        let dims = [64, 40];
-        let settings = DiffusionFilterSettings {
-            enabled: true,
-            family: DiffusionFilterFamily::CineBloom,
-            ..DiffusionFilterSettings::default()
-        };
-        let kernel = DiffusionKernel::new(settings, 6.0, dims).unwrap();
-        assert_eq!(kernel.radius, 19);
-        let cancelled = AtomicBool::new(false);
-        let norm = kernel.normalization::<3>(&cancelled).unwrap();
-        let out_rect = [8, 2, 33, 35];
-        let len = 33 * 35;
-        let mut pixels = vec![[1e-12, 0.3, -2e-7]; 64 * 40];
-        pixels[17 * 64 + 24] = [1e40, 3.0, -1e30];
-        for expensive in [false, true] {
-            let source = SliceSource {
-                pixels: &pixels,
-                width: dims[0],
-                expensive,
-                calls: AtomicUsize::new(0),
-            };
-            let mut out = vec![[0.0; 3]; len];
-            let mut exact = out.clone();
-            let mut ticks = 0;
-            ols::convolve_windowed_ols::<f32, _>(
-                &mut out,
-                out_rect,
-                &kernel,
-                norm,
-                dims,
-                16,
-                &source,
-                &mut InternalBlockCache::default(),
-                &cancelled,
-                &mut || ticks += 1,
-            )
-            .unwrap();
-            ols::convolve_windowed_ols::<f64, _>(
-                &mut exact,
-                out_rect,
-                &kernel,
-                norm,
-                dims,
-                16,
-                &source,
-                &mut InternalBlockCache::default(),
-                &cancelled,
-                &mut || {},
-            )
-            .unwrap();
-            assert_eq!(out, exact, "wide-range retry is the sequential f64 result");
-            assert_eq!(ticks, ols::progress_steps(33, 35, 19, 16, false, true));
         }
     }
 
@@ -3371,7 +3381,7 @@ mod tests {
                 BoundaryReflect::ALL,
                 DiffusionBudget::EXPORT_TILE,
             )
-            .execute_in_place(&mut exact, &cancelled, &mut || {})
+            .execute_in_place(&mut exact, &cancelled, &mut |_| {})
             .unwrap();
 
             for expensive in [false, true] {
@@ -3393,7 +3403,7 @@ mod tests {
                     &source,
                     &mut cache,
                     &cancelled,
-                    &mut || {},
+                    &mut |_| {},
                 )
                 .unwrap();
 
@@ -3449,7 +3459,7 @@ mod tests {
 
         // 1. Inactive strategy (disabled filter)
         let inactive = DiffusionFilterSettings::default();
-        let win_inactive = DiffusionPlan::for_window(DiffusionSpec {
+        let win_inactive = test_window(DiffusionSpec {
             settings: inactive,
             pixel_um,
             full_dims: dims,
@@ -3460,11 +3470,13 @@ mod tests {
         assert!(!win_inactive.is_active());
         assert_eq!(win_inactive.local_pad_px(), 0);
         assert_eq!(win_inactive.windowed_scratch_bytes(0, false), 0);
-        let mut ticks = 0_u64;
+        let mut progress = Vec::new();
         let out_inactive = win_inactive
-            .execute_windowed(&source, None, None, &cancelled, &mut || ticks += 1)
+            .execute_windowed(&source, None, None, &cancelled, &mut |fraction| {
+                progress.push(fraction)
+            })
             .unwrap();
-        assert_eq!(ticks, win_inactive.steps());
+        assert!(progress.is_empty());
         assert_eq!(out_inactive, src);
 
         let ip_inactive = DiffusionPlan::for_in_place(
@@ -3478,11 +3490,13 @@ mod tests {
         assert!(!ip_inactive.is_active());
         assert_eq!(ip_inactive.in_place_scratch_bytes(), 0);
         let mut buf = src.clone();
-        let mut ticks = 0_u64;
+        let mut progress = Vec::new();
         ip_inactive
-            .execute_in_place(&mut buf, &cancelled, &mut || ticks += 1)
+            .execute_in_place(&mut buf, &cancelled, &mut |fraction| {
+                progress.push(fraction)
+            })
             .unwrap();
-        assert_eq!(ticks, ip_inactive.steps());
+        assert!(progress.is_empty());
         assert_eq!(buf, src);
 
         // 2. DirectFft vs PartitionedOls (both windowed & in-place)
@@ -3504,11 +3518,13 @@ mod tests {
         assert!(ip_direct.is_active() && !ip_direct.uses_ols() && !ip_direct.is_multiscale());
         assert!(ip_direct.local_pad_px() > 0 && ip_direct.in_place_scratch_bytes() > 0);
         let mut direct_buf = src.clone();
-        let mut ticks = 0_u64;
+        let mut progress = Vec::new();
         ip_direct
-            .execute_in_place(&mut direct_buf, &cancelled, &mut || ticks += 1)
+            .execute_in_place(&mut direct_buf, &cancelled, &mut |fraction| {
+                progress.push(fraction)
+            })
             .unwrap();
-        assert_eq!(ticks, ip_direct.steps());
+        assert_normalized_progress(&progress);
 
         let tight = DiffusionBudget {
             scratch_bytes: 1,
@@ -3519,11 +3535,13 @@ mod tests {
         assert!(ip_ols.is_active() && ip_ols.uses_ols() && !ip_ols.is_multiscale());
         assert!(ip_ols.in_place_scratch_bytes() > 0);
         let mut ols_buf = src.clone();
-        let mut ticks = 0_u64;
+        let mut progress = Vec::new();
         ip_ols
-            .execute_in_place(&mut ols_buf, &cancelled, &mut || ticks += 1)
+            .execute_in_place(&mut ols_buf, &cancelled, &mut |fraction| {
+                progress.push(fraction)
+            })
             .unwrap();
-        assert_eq!(ticks, ip_ols.steps());
+        assert_normalized_progress(&progress);
         let max_ip_err = direct_buf
             .iter()
             .zip(&ols_buf)
@@ -3534,7 +3552,7 @@ mod tests {
             "in-place OLS vs Direct err={max_ip_err:e}"
         );
 
-        let win_ols = DiffusionPlan::for_window(DiffusionSpec {
+        let win_ols = test_window(DiffusionSpec {
             settings: active,
             pixel_um,
             full_dims: dims,
@@ -3544,11 +3562,13 @@ mod tests {
         });
         assert!(win_ols.is_active() && win_ols.uses_ols() && !win_ols.is_multiscale());
         assert!(win_ols.windowed_scratch_bytes(0, false) > 0);
-        let mut ticks = 0_u64;
+        let mut progress = Vec::new();
         let win_ols_out = win_ols
-            .execute_windowed(&source, None, None, &cancelled, &mut || ticks += 1)
+            .execute_windowed(&source, None, None, &cancelled, &mut |fraction| {
+                progress.push(fraction)
+            })
             .unwrap();
-        assert_eq!(ticks, win_ols.steps());
+        assert_normalized_progress(&progress);
         for dy in 0..20 {
             for dx in 0..24 {
                 let got = win_ols_out[(dy * 24 + dx) as usize];
@@ -3580,7 +3600,7 @@ mod tests {
                 halo_warmth: 0.25,
             };
             let ms_pixel_um = if expect_near_pad_zero { 0.8 } else { 4.5 };
-            let ms_plan = DiffusionPlan::for_window(DiffusionSpec {
+            let ms_plan = test_window(DiffusionSpec {
                 settings: ms_settings,
                 pixel_um: ms_pixel_um,
                 full_dims: ms_dims,
@@ -3620,13 +3640,13 @@ mod tests {
                     },
                 },
             };
-            let mut ticks = 0_u64;
+            let mut progress = Vec::new();
             let out = ms_plan
-                .execute_windowed(&ms_source, Some(ctx), None, &cancelled, &mut || {
-                    ticks += 1;
+                .execute_windowed(&ms_source, Some(ctx), None, &cancelled, &mut |fraction| {
+                    progress.push(fraction)
                 })
                 .unwrap();
-            assert_eq!(ticks, ms_plan.steps());
+            assert_normalized_progress(&progress);
             assert!(out.iter().all(|p| p.iter().all(|v| v.is_finite())));
         }
     }

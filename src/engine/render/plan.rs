@@ -12,17 +12,108 @@ pub(super) fn full_frame_scratch_budget(available: u64, live_image_bytes: u64) -
         .min(FULL_FRAME_SCRATCH_BUDGET_BYTES)
 }
 
+pub(super) struct TileGrid {
+    pub full_dims: [u32; 2],
+    pub tile_dims: [u32; 2],
+}
+
+impl TileGrid {
+    pub(super) fn count(&self) -> u64 {
+        let [w, h] = self.full_dims;
+        let [tw, th] = self.tile_dims;
+        u64::from(w.div_ceil(tw)) * u64::from(h.div_ceil(th))
+    }
+
+    pub(super) fn interiors(self) -> impl Iterator<Item = CropRect> {
+        let [w, h] = self.full_dims;
+        let [tw, th] = self.tile_dims;
+        (0..h).step_by(th as usize).flat_map(move |y| {
+            (0..w).step_by(tw as usize).map(move |x| CropRect {
+                x,
+                y,
+                width: tw.min(w - x),
+                height: th.min(h - y),
+            })
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum TileAdmission {
+    Export,
+    Bounded {
+        max_render_bytes: u64,
+        may_share_negative: bool,
+    },
+}
+
+impl TileAdmission {
+    fn fits(self, bytes: u64) -> bool {
+        match self {
+            Self::Export => true,
+            Self::Bounded {
+                max_render_bytes, ..
+            } => bytes <= max_render_bytes,
+        }
+    }
+
+    fn multiscale_spec(self, mut spec: DiffusionSpec) -> DiffusionSpec {
+        if let Self::Bounded {
+            max_render_bytes, ..
+        } = self
+        {
+            spec.budget.scratch_bytes = spec.budget.scratch_bytes.min(max_render_bytes);
+        }
+        spec
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ScanScratch {
+    develop_peak_bytes: u64,
+    retained_bytes: u64,
+}
+
+impl ScanScratch {
+    fn render_peak(self, finish_bytes: u64) -> u64 {
+        self.develop_peak_bytes
+            .max(finish_bytes.saturating_add(self.retained_bytes))
+            .max(1)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct TileScratchPeaks {
+    pub prepare_peak_bytes: u64,
+    pub render_peak_bytes: u64,
+}
+
+impl TileScratchPeaks {
+    pub(super) fn peak_bytes(self) -> u64 {
+        self.prepare_peak_bytes.max(self.render_peak_bytes)
+    }
+
+    fn include(&mut self, other: Self) {
+        self.prepare_peak_bytes = self.prepare_peak_bytes.max(other.prepare_peak_bytes);
+        self.render_peak_bytes = self.render_peak_bytes.max(other.render_peak_bytes);
+    }
+}
+
+pub(super) struct ViewportPaddingHint {
+    pub camera: u32,
+    pub enlarger: u32,
+    pub total: u32,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct SpatialTilePlan {
     pub(super) grid: SampleGrid,
     pub(super) pixel_um: f64,
     pub(super) diffusion_budget: DiffusionBudget,
-    pub(super) diffusion_mode: DiffusionMode,
-    pub(super) camera_pad: u32,
-    camera_active: bool,
+    diffusion_mode: DiffusionMode,
+    camera_support: DiffusionSupport,
+    enlarger_support: DiffusionSupport,
     post_camera_neg_pad: u32,
-    pub(super) enlarger_pad: u32,
-    coarse_enlarger_bytes: u64,
     pub(super) scan_pad: u32,
     pub(super) unsharp: Option<(f64, f64)>,
 }
@@ -36,6 +127,22 @@ impl SpatialTilePlan {
             DiffusionBudget::EXPORT_TILE,
             DiffusionMode::Exact,
         )
+    }
+
+    pub(super) fn for_overview(
+        grid: SampleGrid,
+        pixel_um: f64,
+        scale: f64,
+        engine: &Engine,
+    ) -> Self {
+        let mut plan = Self::new(grid, pixel_um, engine);
+        plan.unsharp = engine
+            .unsharp_mask()
+            .map(|(sigma, amount)| (sigma * scale, amount));
+        plan.scan_pad = plan
+            .unsharp
+            .map_or(0, |(sigma, _)| engine.unsharp_padding_px(sigma));
+        plan
     }
 
     pub(super) fn new_preview(
@@ -70,118 +177,115 @@ impl SpatialTilePlan {
         let unsharp = engine
             .unsharp_mask()
             .map(|(sigma, amount)| (sigma / stride, amount));
-        let camera_stage = DiffusionPlan::for_window(DiffusionSpec {
-            settings: engine.active_camera_diffusion(),
-            pixel_um,
-            full_dims: dims,
-            out_rect: [0, 0, width.min(1), height.min(1)],
-            mode: diffusion_mode,
-            budget: diffusion_budget,
-        });
-        let coarse_enlarger_bytes =
-            if matches!(diffusion_mode, DiffusionMode::MultiscalePreview { .. })
-                && engine.has_active_enlarger_diffusion()
-                && engine.has_active_film_spatial_effects()
-            {
-                engine.coarse_enlarger_scratch(grid.native_dims, full_pixel_um, diffusion_budget)
-            } else {
-                0
-            };
-        let enlarger_stage = DiffusionPlan::for_window_with_coarse_transform(
-            DiffusionSpec {
-                settings: engine.active_enlarger_diffusion(),
-                pixel_um,
-                full_dims: dims,
-                out_rect: [0, 0, width.min(1), height.min(1)],
-                mode: diffusion_mode,
-                budget: diffusion_budget,
-            },
-            coarse_enlarger_bytes,
-        );
+        let support = |filter| DiffusionSupport::new(filter, pixel_um, dims, diffusion_mode);
+        let camera_support = support(engine.active_camera_diffusion());
+        let enlarger_support = support(engine.active_enlarger_diffusion());
         Self {
             grid,
             pixel_um,
             diffusion_budget,
             diffusion_mode,
-            camera_pad: camera_stage.local_pad_px(),
-            camera_active: camera_stage.is_active(),
+            camera_support,
+            enlarger_support,
             post_camera_neg_pad: engine.post_camera_spatial_padding_px(pixel_um),
-            enlarger_pad: enlarger_stage.local_pad_px(),
-            coarse_enlarger_bytes,
             scan_pad: unsharp.map_or(0, |(sigma, _)| engine.unsharp_padding_px(sigma)),
             unsharp,
         }
     }
 
     pub(super) fn print_block_coalesce_span(self, engine: &Engine) -> u32 {
-        engine.print_block_coalesce_span(self.camera_active)
+        engine.print_block_coalesce_span(self.camera_support.exact_pad() > 0)
     }
 
-    fn neg_pad(self) -> u32 {
-        self.camera_pad.saturating_add(self.post_camera_neg_pad)
+    pub(super) fn camera_exact_pad(self) -> u32 {
+        self.camera_support.exact_pad()
+    }
+
+    pub(super) fn enlarger_exact_pad(self) -> u32 {
+        self.enlarger_support.exact_pad()
     }
 
     pub(super) fn local_pad(self) -> u32 {
         self.post_camera_neg_pad.saturating_add(self.scan_pad)
     }
 
-    pub(super) fn total_pad(self) -> u32 {
-        self.neg_pad()
-            .saturating_add(self.enlarger_pad)
-            .saturating_add(self.scan_pad)
+    fn exact_total_pad(self) -> u32 {
+        self.local_pad()
+            .saturating_add(self.camera_exact_pad())
+            .saturating_add(self.enlarger_exact_pad())
     }
 
-    pub(super) fn export_tile_scratch(
+    pub(super) fn viewport_padding_hint(
         self,
         engine: &Engine,
-        [tile_width, tile_height]: [u32; 2],
-        separate_optical_stages: bool,
-        cancelled: &AtomicBool,
-    ) -> Result<(u64, u64), RenderError> {
-        let (width, height) = self.grid.dimensions();
-        let mut peak = (0, 0);
-        // The clipped halos of edge tiles can select a different FFT path.
-        for y in (0..height).step_by(tile_height as usize) {
-            for x in (0..width).step_by(tile_width as usize) {
-                check_cancelled(cancelled)?;
-                let rect = CropRect {
-                    x,
-                    y,
-                    width: tile_width.min(width - x),
-                    height: tile_height.min(height - y),
-                };
-                let (prepare, render) = engine.spatial_tile_scratch_bytes(
-                    rect,
-                    [width, height],
-                    self.pixel_um,
-                    separate_optical_stages,
-                );
-                peak = (peak.0.max(prepare), peak.1.max(render));
-            }
+        scratch_limit: u64,
+    ) -> ViewportPaddingHint {
+        let dims = self.dims();
+        let budget = DiffusionBudget {
+            scratch_bytes: self.diffusion_budget.scratch_bytes.min(scratch_limit),
+            ..self.diffusion_budget
+        };
+        let camera = self.camera_support.scheduler_pad(dims, budget, 0);
+        let coarse_bytes = self
+            .coarse_print_plan(engine)
+            .map_or(0, |plan| plan.scratch);
+        let enlarger = self
+            .enlarger_support
+            .scheduler_pad(dims, budget, coarse_bytes);
+        ViewportPaddingHint {
+            camera,
+            enlarger,
+            total: self
+                .local_pad()
+                .saturating_add(camera)
+                .saturating_add(enlarger),
         }
-        Ok(peak)
     }
 
-    pub(super) fn optical_export_tile_dims(
+    fn coarse_print_plan(self, engine: &Engine) -> Option<CoarsePrintPlan> {
+        let DiffusionMode::MultiscalePreview {
+            native_pixel_um, ..
+        } = self.diffusion_mode
+        else {
+            return None;
+        };
+        // A near support implies the diffusion descriptor already checked the
+        // native L1 and far cache entry sizes, even for a downsampled viewport.
+        (self.enlarger_support.near_pad().is_some() && engine.has_active_film_spatial_effects())
+            .then(|| {
+                engine.coarse_enlarger_plan(
+                    self.grid.native_dims,
+                    native_pixel_um,
+                    self.diffusion_budget,
+                )
+            })
+    }
+
+    fn optical_export_tiles(
         self,
         engine: &Engine,
         separate_optical_stages: bool,
+        full_tile: Option<(TileJob, TileScratchPeaks)>,
         cancelled: &AtomicBool,
-    ) -> Result<[u32; 2], RenderError> {
+    ) -> Result<TiledPlan, RenderError> {
+        check_cancelled(cancelled)?;
         let (width, height) = self.grid.dimensions();
         let preferred = [width.min(OLS_TILE_SIDE), height.min(OLS_TILE_HEIGHT)];
-        let footprint = |dims| {
-            let (prepare, render) =
-                self.export_tile_scratch(engine, dims, separate_optical_stages, cancelled)?;
-            Ok::<_, RenderError>(prepare.max(render))
+        let candidate =
+            |dims| TiledPlan::build(self, engine, dims, separate_optical_stages, cancelled);
+        let (mut best, peaks) = if let Some((job, peaks)) =
+            full_tile.filter(|_| !separate_optical_stages && preferred == [width, height])
+        {
+            (TiledPlan::single(preferred, job, peaks), peaks)
+        } else {
+            candidate(preferred)?
         };
-        let preferred_bytes = footprint(preferred)?;
+        let preferred_bytes = peaks.peak_bytes();
         if preferred_bytes <= TILE_SCRATCH_BUDGET_BYTES {
-            return Ok(preferred);
+            return Ok(best);
         }
 
         // Preserve sample-block alignment for scratch-file reads and writes.
-        let mut best = preferred;
         let key = |bytes: u64, [w, h]: [u32; 2]| {
             let over_budget = bytes > TILE_SCRATCH_BUDGET_BYTES;
             (
@@ -197,12 +301,15 @@ impl SpatialTilePlan {
                     width.min(w * SAMPLE_BLOCK_SIDE),
                     height.min(h * SAMPLE_BLOCK_SIDE),
                 ];
-                let bytes = footprint(dims)?;
+                if dims == preferred {
+                    continue;
+                }
+                let (plan, peaks) = candidate(dims)?;
                 // A single padded tile can exceed the worker budget for very
                 // wide recursive halos. Minimize its working set in that case.
-                let candidate_key = key(bytes, dims);
+                let candidate_key = key(peaks.peak_bytes(), dims);
                 if candidate_key < best_key {
-                    best = dims;
+                    best = plan;
                     best_key = candidate_key;
                 }
             }
@@ -221,12 +328,12 @@ impl Engine {
         }
     }
 
-    fn coarse_enlarger_scratch(
+    fn coarse_enlarger_plan(
         &self,
         native: [u32; 2],
         native_pixel_um: f64,
         budget: DiffusionBudget,
-    ) -> u64 {
+    ) -> CoarsePrintPlan {
         let factor = diffusion::L1_FACTOR;
         let [w, h] = native.map(|dim| dim.div_ceil(factor));
         let dims = [w, h];
@@ -240,126 +347,13 @@ impl Engine {
             diffusion::BoundaryReflect::ALL,
             budget,
         );
-        camera.in_place_scratch_bytes().max(
-            self.film_stage_scratch_bytes(rect)
-                .saturating_sub(raw_bytes),
-        )
-    }
-
-    /// Peak working buffers for scratch-file preparation and for final rendering.
-    /// The two passes run in sequence and have separate sample caches.
-    fn spatial_tile_scratch_bytes(
-        &self,
-        interior: CropRect,
-        full_dims: [u32; 2],
-        pixel_um: f64,
-        separate_optical_stages: bool,
-    ) -> (u64, u64) {
-        let [fw, fh] = full_dims;
-        let scan_pad = self
-            .unsharp_mask()
-            .map_or(0, |(sigma, _)| self.unsharp_padding_px(sigma));
-        let scan_rect = interior.padded(scan_pad, (fw, fh));
-        let scan_bytes = scan_rect.pixels() * size_of::<Channels>() as u64;
-        let post_cam_pad = self.post_camera_spatial_padding_px(pixel_um);
-        let cache_bytes = diffusion::sample_cache_bytes(full_dims, MAX_CACHED_SAMPLE_BLOCKS as u64);
-        let budget = DiffusionBudget::EXPORT_TILE;
-
-        let neg_stage_bytes = |post_cam_rect: CropRect| {
-            let film_bytes = self.film_stage_scratch_bytes(post_cam_rect);
-            if self.spatial.has_active_camera_diffusion() {
-                let cam_plan = DiffusionPlan::for_window(DiffusionSpec {
-                    settings: self.active_camera_diffusion(),
-                    pixel_um,
-                    full_dims,
-                    out_rect: rect_args(post_cam_rect),
-                    mode: DiffusionMode::Exact,
-                    budget,
-                });
-                let cam_bytes = post_cam_rect.pixels() * size_of::<Channels>() as u64
-                    + cam_plan.windowed_scratch_bytes(0, false);
-                film_bytes.max(cam_bytes)
-            } else {
-                film_bytes
-            }
-        };
-
-        let finish = self.spatial_export_finish_bytes(scan_rect, full_dims);
-        if separate_optical_stages {
-            // Scratch I/O uses one packed block alongside the exposure pixels.
-            let block_bytes = diffusion::sample_cache_bytes(full_dims, 1);
-            let prepare = neg_stage_bytes(interior.padded(post_cam_pad, (fw, fh)))
-                .max(interior.pixels() * size_of::<Channels>() as u64 + block_bytes);
-            let enl_plan = DiffusionPlan::for_window(DiffusionSpec {
-                settings: self.active_enlarger_diffusion(),
-                pixel_um,
-                full_dims,
-                out_rect: rect_args(scan_rect),
-                mode: DiffusionMode::Exact,
-                budget,
-            });
-            let render = scan_bytes + enl_plan.windowed_scratch_bytes(block_bytes, true);
-            return (prepare, render.max(finish + cache_bytes));
+        CoarsePrintPlan {
+            camera,
+            scratch: camera.in_place_scratch_bytes().max(
+                self.film_stage_scratch_bytes(rect)
+                    .saturating_sub(raw_bytes),
+            ),
         }
-
-        let (develop, retained) = if self.has_active_enlarger_diffusion() {
-            let enlarger_pad = DiffusionPlan::for_window(DiffusionSpec {
-                settings: self.active_enlarger_diffusion(),
-                pixel_um,
-                full_dims,
-                out_rect: [0, 0, fw, fh],
-                mode: DiffusionMode::Exact,
-                budget,
-            })
-            .local_pad_px();
-            let enlarger_rect = scan_rect.padded(enlarger_pad, (fw, fh));
-            let enlarger_pixels = enlarger_rect.pixels();
-            if enlarger_pixels <= MAX_MATERIALIZED_ENLARGER_PIXELS {
-                let fft = DiffusionPlan::for_in_place(
-                    self.active_enlarger_diffusion(),
-                    pixel_um,
-                    full_dims,
-                    [enlarger_rect.width, enlarger_rect.height],
-                    diffusion::BoundaryReflect::for_tile(rect_args(enlarger_rect), full_dims),
-                    budget,
-                )
-                .in_place_scratch_bytes();
-                let crop_bytes = if enlarger_rect == scan_rect {
-                    0
-                } else {
-                    scan_bytes
-                };
-                let develop = neg_stage_bytes(enlarger_rect.padded(post_cam_pad, (fw, fh)))
-                    .max(enlarger_pixels * size_of::<Channels>() as u64 + fft.max(crop_bytes));
-                (develop, 0)
-            } else {
-                let fill_bytes = if self.has_active_film_spatial_effects() {
-                    let coalesce_blocks =
-                        self.print_block_coalesce_span(self.spatial.has_active_camera_diffusion());
-                    let width = coalesce_blocks * SAMPLE_BLOCK_SIDE;
-                    let double_pad = post_cam_pad.saturating_mul(2);
-                    neg_stage_bytes(CropRect::full(
-                        width.saturating_add(double_pad).min(fw),
-                        SAMPLE_BLOCK_SIDE.saturating_add(double_pad).min(fh),
-                    ))
-                } else {
-                    0
-                };
-                let window = DiffusionPlan::for_window(DiffusionSpec {
-                    settings: self.active_enlarger_diffusion(),
-                    pixel_um,
-                    full_dims,
-                    out_rect: rect_args(scan_rect),
-                    mode: DiffusionMode::Exact,
-                    budget,
-                })
-                .windowed_scratch_bytes(fill_bytes, true);
-                (scan_bytes + window, cache_bytes)
-            }
-        } else {
-            (neg_stage_bytes(scan_rect.padded(post_cam_pad, (fw, fh))), 0)
-        };
-        (0, develop.max(finish + retained).max(1))
     }
 
     fn film_stage_scratch_bytes(&self, rect: CropRect) -> u64 {
@@ -388,51 +382,14 @@ impl Engine {
         scan_bytes + glare_peak.max(unsharp)
     }
 
-    pub(super) fn fits_single_pass_spatial_export(
-        &self,
-        full_dims: [u32; 2],
-        pixel_um: f64,
-        budget_bytes: u64,
-    ) -> bool {
-        let exact_full = |settings| {
-            DiffusionPlan::for_window(DiffusionSpec {
-                settings,
-                pixel_um,
-                full_dims,
-                out_rect: [0, 0, full_dims[0], full_dims[1]],
-                mode: DiffusionMode::Exact,
-                budget: DiffusionBudget::EXPORT_TILE,
-            })
-        };
-        if self.spatial.has_active_camera_diffusion()
-            && exact_full(self.active_camera_diffusion()).uses_ols()
-        {
-            return false;
-        }
-        if self.has_active_enlarger_diffusion()
-            && (u64::from(full_dims[0]) * u64::from(full_dims[1])
-                > MAX_MATERIALIZED_ENLARGER_PIXELS
-                || exact_full(self.active_enlarger_diffusion()).uses_ols())
-        {
-            return false;
-        }
-        self.spatial_tile_scratch_bytes(
-            CropRect::full(full_dims[0], full_dims[1]),
-            full_dims,
-            pixel_um,
-            false,
-        )
-        .1 <= budget_bytes
-    }
-
     /// Use a single exact FFT per optical stage when the frame and working
     /// buffers fit the export budget. The tile path uses a smaller FFT budget.
-    pub(super) fn full_frame_diffusion_export_steps(
+    pub(super) fn full_frame_diffusion_export_plans(
         &self,
         dims: [u32; 2],
         pixel_um: f64,
         budget: u64,
-    ) -> Option<[u64; 2]> {
+    ) -> Option<[InPlaceDiffusionPlan; 2]> {
         let plans = [
             self.active_camera_diffusion(),
             self.active_enlarger_diffusion(),
@@ -447,8 +404,7 @@ impl Engine {
                 DiffusionBudget::full_frame(PrecisionPolicy::ExactF64),
             )
         });
-        let steps = plans.map(DiffusionPlan::steps);
-        if steps == [0, 0] {
+        if !plans.iter().any(|plan| plan.is_active()) {
             return None;
         }
         let pixels = u64::from(dims[0]) * u64::from(dims[1]);
@@ -461,11 +417,11 @@ impl Engine {
         let peak = (pixels * size_of::<Channels>() as u64 + fft)
             .max(self.film_stage_scratch_bytes(rect))
             .max(self.spatial_export_finish_bytes(rect, dims));
-        (peak <= budget).then_some(steps)
+        (peak <= budget).then_some(plans)
     }
 }
 
-use super::progress::Work;
+use super::progress::{Stage, Weight};
 
 // About 108 MiB of f64 RGB. Above this, generate enlarger input in bounded windows.
 const MAX_MATERIALIZED_ENLARGER_PIXELS: u64 = 4_500_000;
@@ -478,34 +434,66 @@ pub(super) fn rect_args(r: CropRect) -> [u32; 4] {
 pub(super) struct NegativePlan {
     pub interior: CropRect,
     pub padded: CropRect,
-    pub camera: Option<DiffusionPlan>,
+    pub camera: Option<WindowDiffusionPlan>,
 }
 
 impl NegativePlan {
-    pub(super) fn steps(self) -> u64 {
-        match self.camera {
-            Some(window) => Work::Camera(window.steps()).steps() + Work::PostCamera.steps(),
-            None => Work::Film.steps(),
-        }
+    fn peak(self, engine: &Engine, nested_quota: bool) -> u64 {
+        let film = engine.film_stage_scratch_bytes(self.padded);
+        self.camera.map_or(film, |camera| {
+            // A nested multiscale camera takes its own quota reservation.
+            if nested_quota && camera.is_multiscale() {
+                film
+            } else if camera.is_multiscale() {
+                film.max(camera.windowed_scratch_bytes(0, false))
+            } else {
+                film.max(rgb_bytes(self.padded) + camera.windowed_scratch_bytes(0, false))
+            }
+        })
+    }
+
+    pub(super) fn camera_weight(self) -> Weight {
+        self.camera.map_or(0, |_| Stage::Camera.weight(self.padded))
+    }
+
+    pub(super) fn weight(self) -> Weight {
+        Stage::Film.weight(self.padded) + self.camera_weight()
     }
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct CoarsePrintPlan {
+    pub camera: InPlaceDiffusionPlan,
+    scratch: u64,
+}
+
+/// On-demand print development uses an admitted camera plan for its largest
+/// pull. Edge pulls reuse that strategy on their smaller clipped geometry.
+#[derive(Clone, Copy)]
+pub(super) struct PrintPullPlan {
+    pub camera: Option<WindowDiffusionPlan>,
+    pub blocks: u32,
+}
+
 pub(super) enum ScanSource {
     Negative(NegativePlan),
-    Materialized(NegativePlan),
-    Windowed(DiffusionPlan),
-    Scratch(DiffusionPlan),
+    Materialized(NegativePlan, InPlaceDiffusionPlan),
+    Windowed {
+        window: WindowDiffusionPlan,
+        pull: PrintPullPlan,
+        coarse: Option<CoarsePrintPlan>,
+    },
+    Scratch(WindowDiffusionPlan),
 }
 
 impl ScanSource {
-    fn steps(self) -> u64 {
+    fn weight(&self, scan_rect: CropRect) -> Weight {
         match self {
-            Self::Negative(negative) => negative.steps(),
-            Self::Materialized(negative) => negative.steps() + Work::MaterializedEnlarger.steps(),
-            Self::Windowed(window) | Self::Scratch(window) => {
-                Work::Enlarger(window.steps()).steps()
+            Self::Negative(negative) => negative.weight(),
+            Self::Materialized(negative, _) => {
+                negative.weight() + Stage::MaterializedEnlarger.weight(negative.interior)
             }
+            Self::Windowed { .. } | Self::Scratch(_) => Stage::Enlarger.weight(scan_rect),
         }
     }
 }
@@ -517,10 +505,76 @@ pub(super) struct Finish {
 }
 
 impl Finish {
-    fn steps(self) -> u64 {
-        Work::Glare.steps()
-            + Work::Encode(self.interior.height).steps()
-            + self.unsharp.map_or(0, |_| Work::Sharpen.steps())
+    fn weight(self) -> Weight {
+        Stage::Raster.weight(self.interior)
+            + self
+                .unsharp
+                .map_or(0, |_| Stage::Sharpen.weight(self.interior))
+    }
+}
+
+/// The original in-place overview algorithms are the preferred exact path.
+/// Oversized working sets use the same exact tile jobs as native exports.
+#[derive(Clone, Copy)]
+pub(super) struct OverviewFrame {
+    pub camera: Option<InPlaceDiffusionPlan>,
+    pub enlarger: Option<InPlaceDiffusionPlan>,
+    pub finish: Finish,
+}
+
+impl OverviewFrame {
+    pub(super) fn admit(
+        spatial: SpatialTilePlan,
+        engine: &Engine,
+        thumbnail: u64,
+        cached_negative: bool,
+        budget: u64,
+    ) -> Option<Self> {
+        let dims @ [w, h] = spatial.dims();
+        let rect = CropRect::full(w, h);
+        let make_plan = |filter| {
+            let plan = DiffusionPlan::for_in_place(
+                filter,
+                spatial.pixel_um,
+                dims,
+                dims,
+                diffusion::BoundaryReflect::ALL,
+                spatial.diffusion_budget,
+            );
+            plan.is_active().then_some(plan)
+        };
+        let camera = make_plan(engine.active_camera_diffusion());
+        let enlarger = engine.has_active_enlarger_diffusion().then(|| {
+            engine.materialized_enlarger(
+                rect_args(rect),
+                dims,
+                spatial.pixel_um,
+                spatial.diffusion_budget,
+            )
+        });
+        let rgb = rgb_bytes(rect);
+        let camera_peak = rgb + camera.map_or(0, InPlaceDiffusionPlan::in_place_scratch_bytes);
+        let film_peak = if engine.has_active_film_spatial_effects() {
+            engine.film_stage_scratch_bytes(rect)
+        } else {
+            rgb
+        };
+        let retained = if cached_negative { rgb } else { 0 };
+        let print_peak = enlarger.map_or(0, |plan| rgb + retained + plan.in_place_scratch_bytes());
+        let finish_peak = engine.spatial_export_finish_bytes(rect, dims) + retained;
+        let peak = camera_peak
+            .max(film_peak)
+            .max(print_peak)
+            .max(finish_peak)
+            .saturating_add(thumbnail);
+        (peak <= budget).then_some(Self {
+            camera,
+            enlarger,
+            finish: Finish {
+                interior: rect,
+                unsharp: spatial.unsharp,
+            },
+        })
     }
 }
 
@@ -532,52 +586,139 @@ pub(super) struct TileJob {
 }
 
 impl TileJob {
-    fn steps(&self) -> u64 {
-        self.prepare
-            .map_or(0, |negative| negative.steps() + Work::ScratchWrite.steps())
-            + self.source.steps()
-            + self.finish.steps()
+    fn weight(&self) -> Weight {
+        self.prepare.map_or(0, |negative| {
+            negative.weight() + Stage::ScratchWrite.weight(negative.interior)
+        }) + self.source.weight(self.scan_rect)
+            + Stage::Glare.weight(self.scan_rect)
+            + self.finish.weight()
     }
 }
 
+fn rgb_bytes(rect: CropRect) -> u64 {
+    rect.pixels() * size_of::<Channels>() as u64
+}
+
 impl SpatialTilePlan {
-    pub(super) fn negative(self, interior: CropRect, engine: &Engine) -> NegativePlan {
+    /// Keep the job even when its peak exceeds the worker budget. Export can still
+    /// select that geometry with a single worker.
+    fn full_tile(
+        self,
+        engine: &Engine,
+    ) -> Result<Option<(TileJob, TileScratchPeaks)>, DiffusionError> {
+        let [width, height] = self.dims();
+        let rect = CropRect::full(width, height);
+        let exact_full =
+            |filter, support| WindowDiffusionPlan::exact(self.spec(rect, filter), support);
+        if exact_full(engine.active_camera_diffusion(), self.camera_support).uses_ols()
+            || (self.enlarger_exact_pad() > 0
+                && (rect.pixels() > MAX_MATERIALIZED_ENLARGER_PIXELS
+                    || exact_full(engine.active_enlarger_diffusion(), self.enlarger_support)
+                        .uses_ols()))
+        {
+            return Ok(None);
+        }
+        match self.tile_job(rect, engine, false, TileAdmission::Export) {
+            Ok(tile) => Ok(Some(tile)),
+            Err(DiffusionError::WindowTooLarge) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn spec(
+        self,
+        rect: CropRect,
+        settings: super::super::DiffusionFilterSettings,
+    ) -> DiffusionSpec {
+        DiffusionSpec {
+            settings,
+            pixel_um: self.pixel_um,
+            full_dims: self.dims(),
+            out_rect: rect_args(rect),
+            mode: self.diffusion_mode,
+            budget: self.diffusion_budget,
+        }
+    }
+
+    fn camera_window(
+        self,
+        padded: CropRect,
+        engine: &Engine,
+        admission: TileAdmission,
+    ) -> Result<Option<WindowDiffusionPlan>, DiffusionError> {
+        let support = self.camera_support;
+        if support.exact_pad() == 0 {
+            return Ok(None);
+        }
+        let spec = self.spec(padded, engine.active_camera_diffusion());
+        if let Some(window) = WindowDiffusionPlan::admit_multiscale(
+            admission.multiscale_spec(spec),
+            support,
+            0,
+            |_| Ok(NearSourceScratch::default()),
+        )? {
+            return Ok(Some(window));
+        }
+        WindowDiffusionPlan::admit_exact(spec, support, None, |_| Ok(0))
+            .map(|(window, _)| Some(window))
+    }
+
+    pub(super) fn negative_with_pull(
+        self,
+        interior: CropRect,
+        pull: PrintPullPlan,
+    ) -> NegativePlan {
         let padded = interior.padded(self.post_camera_neg_pad, self.grid.dimensions());
         NegativePlan {
             interior,
             padded,
-            camera: self.camera_window(padded, engine),
+            camera: pull.camera.map(|camera| camera.within(rect_args(padded))),
         }
     }
 
-    fn camera_window(self, padded: CropRect, engine: &Engine) -> Option<DiffusionPlan> {
-        self.camera_active.then(|| {
-            DiffusionPlan::for_window(DiffusionSpec {
-                settings: engine.active_camera_diffusion(),
-                pixel_um: self.pixel_um,
-                full_dims: self.dims(),
-                out_rect: rect_args(padded),
-                mode: self.diffusion_mode,
-                budget: self.diffusion_budget,
-            })
+    fn negative(
+        self,
+        interior: CropRect,
+        engine: &Engine,
+        admission: TileAdmission,
+    ) -> Result<NegativePlan, DiffusionError> {
+        let padded = interior.padded(self.post_camera_neg_pad, self.grid.dimensions());
+        Ok(NegativePlan {
+            interior,
+            padded,
+            camera: self.camera_window(padded, engine, admission)?,
         })
     }
 
-    pub(super) fn print_window_fill_bytes(self, [w, h]: [u32; 2], engine: &Engine) -> u64 {
+    fn print_pull(
+        self,
+        [w, h]: [u32; 2],
+        engine: &Engine,
+        blocks: u32,
+        admission: TileAdmission,
+    ) -> Result<(PrintPullPlan, u64), DiffusionError> {
         if !engine.has_active_film_spatial_effects() {
-            return 0;
+            return Ok((
+                PrintPullPlan {
+                    camera: None,
+                    blocks,
+                },
+                0,
+            ));
         }
         let [fw, fh] = self.dims();
         let pad = self.post_camera_neg_pad.saturating_mul(2);
         let padded = CropRect::full(w.saturating_add(pad).min(fw), h.saturating_add(pad).min(fh));
-        let film = engine.film_stage_scratch_bytes(padded);
-        // A nested multiscale camera reserves its own window separately in the shared quota.
-        let camera = self
-            .camera_window(padded, engine)
-            .filter(|cam| !cam.is_multiscale());
-        film.max(camera.map_or(0, |cam| {
-            padded.pixels() * size_of::<Channels>() as u64 + cam.windowed_scratch_bytes(0, false)
-        }))
+        let camera = self.camera_window(padded, engine, admission)?;
+        let negative = NegativePlan {
+            interior: CropRect::full(w, h),
+            padded,
+            camera,
+        };
+        Ok((
+            PrintPullPlan { camera, blocks },
+            negative.peak(engine, false),
+        ))
     }
 
     pub(super) fn dims(self) -> [u32; 2] {
@@ -585,58 +726,191 @@ impl SpatialTilePlan {
         [w, h]
     }
 
-    pub(super) fn scan_source(
+    /// Admit the chosen optical/source combination before executing any tile.
+    /// Returns the plan and peak bytes across development and retained cache.
+    fn admit_scan(
         self,
-        scan_rect: CropRect,
+        scan: CropRect,
         engine: &Engine,
         separate: bool,
-    ) -> ScanSource {
-        let enlarger = || {
-            let spec = DiffusionSpec {
-                settings: engine.active_enlarger_diffusion(),
-                pixel_um: self.pixel_um,
-                full_dims: self.dims(),
-                out_rect: rect_args(scan_rect),
-                mode: self.diffusion_mode,
-                budget: self.diffusion_budget,
-            };
-            let plan =
-                DiffusionPlan::for_window_with_coarse_transform(spec, self.coarse_enlarger_bytes);
-            if plan.is_multiscale() {
-                let pad = plan.local_pad_px().saturating_mul(2);
-                let [fw, fh] = self.dims();
-                let halo = [
-                    scan_rect.width.saturating_add(pad).min(fw),
-                    scan_rect.height.saturating_add(pad).min(fh),
-                ];
-                let fill = self.print_window_fill_bytes(halo, engine);
-                if plan.windowed_scratch_bytes(fill, true) > self.diffusion_budget.scratch_bytes {
-                    // Resolve this fallback before any caller reads the plan's pad/steps.
-                    return DiffusionPlan::for_window(DiffusionSpec {
-                        mode: DiffusionMode::Exact,
-                        ..spec
-                    });
-                }
-            }
-            plan
-        };
+        admission: TileAdmission,
+        finish_bytes: u64,
+    ) -> Result<(ScanSource, ScanScratch), DiffusionError> {
+        let support = self.enlarger_support;
+        let spec = self.spec(scan, engine.active_enlarger_diffusion());
+        let cache_bytes =
+            diffusion::sample_cache_bytes(self.dims(), MAX_CACHED_SAMPLE_BLOCKS as u64);
         if separate {
-            ScanSource::Scratch(enlarger())
-        } else if engine.has_active_enlarger_diffusion() {
-            let window = enlarger();
-            if window.is_multiscale() {
-                ScanSource::Windowed(window)
-            } else {
-                let rect = scan_rect.padded(window.local_pad_px(), self.grid.dimensions());
-                if rect.pixels() <= MAX_MATERIALIZED_ENLARGER_PIXELS {
-                    ScanSource::Materialized(self.negative(rect, engine))
-                } else {
-                    ScanSource::Windowed(window)
-                }
-            }
-        } else {
-            ScanSource::Negative(self.negative(scan_rect, engine))
+            let block_bytes = diffusion::sample_cache_bytes(self.dims(), 1);
+            let (window, peak) =
+                WindowDiffusionPlan::admit_exact(spec, support, Some(1), |_| Ok(block_bytes))?;
+            return Ok((
+                ScanSource::Scratch(window),
+                ScanScratch {
+                    develop_peak_bytes: peak,
+                    retained_bytes: cache_bytes,
+                },
+            ));
         }
+        if support.exact_pad() == 0 {
+            let negative = self.negative(scan, engine, admission)?;
+            return Ok((
+                ScanSource::Negative(negative),
+                ScanScratch {
+                    develop_peak_bytes: negative.peak(engine, false),
+                    retained_bytes: 0,
+                },
+            ));
+        }
+        let blocks = self.print_block_coalesce_span(engine);
+        if support.near_pad().is_some() {
+            let coarse = self.coarse_print_plan(engine);
+            let mut pull = None;
+            if let Some(window) = WindowDiffusionPlan::admit_multiscale(
+                admission.multiscale_spec(spec),
+                support,
+                coarse.map_or(0, |plan| plan.scratch),
+                |near| {
+                    let negative = self.negative(near, engine, admission)?;
+                    pull = Some(PrintPullPlan {
+                        camera: negative.camera,
+                        blocks,
+                    });
+                    let nested_quota = negative
+                        .camera
+                        .filter(|camera| camera.is_multiscale())
+                        .map_or(0, |camera| camera.windowed_scratch_bytes(0, false));
+                    let fill = if engine.has_active_film_spatial_effects() {
+                        negative.peak(engine, true)
+                    } else {
+                        0
+                    };
+                    Ok(NearSourceScratch {
+                        fill_bytes: fill,
+                        nested_quota_bytes: nested_quota,
+                    })
+                },
+            )? {
+                let peak = window.windowed_scratch_bytes(0, false);
+                return Ok((
+                    ScanSource::Windowed {
+                        window,
+                        pull: pull.expect("admitted near source"),
+                        coarse,
+                    },
+                    ScanScratch {
+                        develop_peak_bytes: peak,
+                        retained_bytes: 0,
+                    },
+                ));
+            }
+        }
+        let rect = scan.padded(support.exact_pad(), self.grid.dimensions());
+        if rect.pixels() <= MAX_MATERIALIZED_ENLARGER_PIXELS
+            && let Some(candidate) = self.admit_materialized(scan, rect, engine, admission)?
+            && admission.fits(candidate.1.render_peak(finish_bytes))
+        {
+            return Ok(candidate);
+        }
+        let mut pull = None;
+        let (window, peak) =
+            WindowDiffusionPlan::admit_exact(spec, support, Some(blocks), |dims| {
+                let (source, bytes) = self.print_pull(dims, engine, blocks, admission)?;
+                pull = Some(source);
+                Ok(bytes)
+            })?;
+        Ok((
+            ScanSource::Windowed {
+                window,
+                pull: pull.expect("admitted block source"),
+                coarse: None,
+            },
+            ScanScratch {
+                develop_peak_bytes: peak,
+                retained_bytes: cache_bytes,
+            },
+        ))
+    }
+
+    fn admit_materialized(
+        self,
+        scan: CropRect,
+        rect: CropRect,
+        engine: &Engine,
+        admission: TileAdmission,
+    ) -> Result<Option<(ScanSource, ScanScratch)>, DiffusionError> {
+        let negative = match self.negative(rect, engine, admission) {
+            Ok(negative) => negative,
+            Err(DiffusionError::WindowTooLarge) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let enlarger = engine.materialized_enlarger(
+            rect_args(rect),
+            self.dims(),
+            self.pixel_um,
+            self.diffusion_budget,
+        );
+        let crop = if rect == scan { 0 } else { rgb_bytes(scan) };
+        // A shared negative may survive print exposure and overlap the finish stage.
+        let retained_bytes = match admission {
+            TileAdmission::Bounded {
+                may_share_negative: true,
+                ..
+            } => rgb_bytes(rect),
+            _ => 0,
+        };
+        let develop_peak_bytes = negative.peak(engine, false).max(
+            retained_bytes
+                .saturating_add(rgb_bytes(rect))
+                .saturating_add(enlarger.in_place_scratch_bytes().max(crop)),
+        );
+        Ok(Some((
+            ScanSource::Materialized(negative, enlarger),
+            ScanScratch {
+                develop_peak_bytes,
+                retained_bytes,
+            },
+        )))
+    }
+
+    pub(super) fn tile_job(
+        self,
+        interior: CropRect,
+        engine: &Engine,
+        separate: bool,
+        admission: TileAdmission,
+    ) -> Result<(TileJob, TileScratchPeaks), DiffusionError> {
+        let scan_rect = interior.padded(self.scan_pad, self.grid.dimensions());
+        let prepare = separate
+            .then(|| self.negative(interior, engine, admission))
+            .transpose()?;
+        let finish = engine.spatial_export_finish_bytes(scan_rect, self.dims());
+        let (source, scratch) = self.admit_scan(scan_rect, engine, separate, admission, finish)?;
+        let render_peak_bytes = scratch.render_peak(finish);
+        if !admission.fits(render_peak_bytes) {
+            return Err(DiffusionError::WindowTooLarge);
+        }
+        let prepare_bytes = prepare.map_or(0, |negative| {
+            negative
+                .peak(engine, false)
+                .max(rgb_bytes(interior) + diffusion::sample_cache_bytes(self.dims(), 1))
+        });
+        let job = TileJob {
+            prepare,
+            scan_rect,
+            source,
+            finish: Finish {
+                interior,
+                unsharp: self.unsharp,
+            },
+        };
+        Ok((
+            job,
+            TileScratchPeaks {
+                prepare_peak_bytes: prepare_bytes,
+                render_peak_bytes,
+            },
+        ))
     }
 }
 
@@ -648,65 +922,70 @@ pub(super) struct TiledPlan {
 }
 
 impl TiledPlan {
-    pub(super) fn new(
+    fn single(tile_dims: [u32; 2], job: TileJob, peaks: TileScratchPeaks) -> Self {
+        Self::with_jobs(tile_dims, false, vec![job], peaks)
+    }
+
+    fn with_jobs(
+        tile_dims: [u32; 2],
+        separate: bool,
+        jobs: Vec<TileJob>,
+        peaks: TileScratchPeaks,
+    ) -> Self {
+        // The scratch preparation pass is serial; only the render peak limits concurrency.
+        Self {
+            tile_dims,
+            separate,
+            workers: (TILE_SCRATCH_BUDGET_BYTES / peaks.render_peak_bytes).max(1) as usize,
+            jobs,
+        }
+    }
+
+    fn build(
         spatial: SpatialTilePlan,
         engine: &Engine,
         tile_dims: [u32; 2],
         separate: bool,
         cancelled: &AtomicBool,
-    ) -> Result<Self, RenderError> {
-        let [w, h] = spatial.dims();
-        let [tw, th] = tile_dims;
-        let mut jobs = Vec::new();
-        for y in (0..h).step_by(th as usize) {
-            for x in (0..w).step_by(tw as usize) {
-                check_cancelled(cancelled)?;
-                let interior = CropRect {
-                    x,
-                    y,
-                    width: tw.min(w - x),
-                    height: th.min(h - y),
-                };
-                let scan_rect = interior.padded(spatial.scan_pad, (w, h));
-                jobs.push(TileJob {
-                    prepare: separate.then(|| spatial.negative(interior, engine)),
-                    scan_rect,
-                    source: spatial.scan_source(scan_rect, engine, separate),
-                    finish: Finish {
-                        interior,
-                        unsharp: spatial.unsharp,
-                    },
-                });
-            }
-        }
-        // Developed pixels, DIR silver densities and filter scratch all limit concurrency.
-        let (_, bytes) = spatial.export_tile_scratch(engine, tile_dims, separate, cancelled)?;
-        Ok(Self {
+    ) -> Result<(Self, TileScratchPeaks), RenderError> {
+        check_cancelled(cancelled)?;
+        let grid = TileGrid {
+            full_dims: spatial.dims(),
             tile_dims,
-            separate,
-            workers: (TILE_SCRATCH_BUDGET_BYTES / bytes).max(1) as usize,
-            jobs,
-        })
+        };
+        let mut jobs = Vec::new();
+        let mut peaks = TileScratchPeaks {
+            render_peak_bytes: 1,
+            ..Default::default()
+        };
+        for interior in grid.interiors() {
+            check_cancelled(cancelled)?;
+            let (job, job_peaks) =
+                spatial.tile_job(interior, engine, separate, TileAdmission::Export)?;
+            peaks.include(job_peaks);
+            jobs.push(job);
+        }
+        Ok((Self::with_jobs(tile_dims, separate, jobs, peaks), peaks))
     }
 }
 
 pub(super) struct FullFramePlan {
-    pub camera: Option<Work>,
-    pub enlarger: Option<Work>,
+    pub camera: Option<InPlaceDiffusionPlan>,
+    pub enlarger: Option<InPlaceDiffusionPlan>,
     pub post_camera: bool,
     pub finish: Finish,
 }
 
 impl FullFramePlan {
-    pub(super) fn new(
+    fn new(
         spatial: SpatialTilePlan,
         engine: &Engine,
-        [camera, enlarger]: [u64; 2],
+        [camera, enlarger]: [InPlaceDiffusionPlan; 2],
     ) -> Self {
         let [w, h] = spatial.dims();
         Self {
-            camera: (camera > 0).then_some(Work::Camera(camera)),
-            enlarger: (enlarger > 0).then_some(Work::Enlarger(enlarger)),
+            camera: camera.is_active().then_some(camera),
+            enlarger: enlarger.is_active().then_some(enlarger),
             post_camera: engine.has_active_film_spatial_effects(),
             finish: Finish {
                 interior: CropRect::full(w, h),
@@ -715,15 +994,17 @@ impl FullFramePlan {
         }
     }
 
-    fn steps(&self) -> u64 {
-        Work::Sample(self.finish.interior.height).steps()
-            + self.finish.steps()
-            + self.camera.map_or(0, Work::steps)
-            + self
-                .enlarger
-                .map_or(0, |work| work.steps() + Work::PrintExposure.steps())
+    fn weight(&self) -> Weight {
+        let rect = self.finish.interior;
+        Stage::Sample.weight(rect)
+            + Stage::Glare.weight(rect)
+            + self.finish.weight()
+            + self.camera.map_or(0, |_| Stage::Camera.weight(rect))
+            + self.enlarger.map_or(0, |_| {
+                Stage::Enlarger.weight(rect) + Stage::PrintExposure.weight(rect)
+            })
             + if self.post_camera {
-                Work::PostCamera.steps()
+                Stage::Film.weight(rect)
             } else {
                 0
             }
@@ -731,8 +1012,8 @@ impl FullFramePlan {
 }
 
 pub(super) enum ExportPlan {
-    Pointwise(u32),
-    FullFrame(SpatialTilePlan, FullFramePlan),
+    Pointwise(CropRect),
+    FullFrame(SpatialTilePlan, Box<FullFramePlan>),
     Tiled(SpatialTilePlan, TiledPlan),
 }
 
@@ -741,46 +1022,51 @@ impl ExportPlan {
         engine: &Engine,
         grid: SampleGrid,
         info: GridInfo,
-        available: u64,
+        observe_headroom: impl FnOnce() -> Option<u64>,
         output_bytes: u64,
         cancelled: &AtomicBool,
     ) -> Result<Self, RenderError> {
         check_cancelled(cancelled)?;
         if !engine.has_spatial_effects() && engine.unsharp_mask().is_none() {
-            return Ok(Self::Pointwise(info.dims[1]));
+            return Ok(Self::Pointwise(CropRect::full(info.dims[0], info.dims[1])));
         }
-        output_bytes_for_spatial(info.dims)?;
+        validate_spatial_extent(info.dims)?;
         let plan = SpatialTilePlan::new(grid, info.pixel_um, engine);
         let [width, height] = info.dims;
-        let diffusion_pad = plan.camera_pad.max(plan.enlarger_pad);
-        let single_pass_fits = engine.fits_single_pass_spatial_export(
-            info.dims,
-            plan.pixel_um,
-            TILE_SCRATCH_BUDGET_BYTES,
-        );
+        let diffusion_pad = plan.camera_exact_pad().max(plan.enlarger_exact_pad());
+        let full_tile = plan.full_tile(engine)?;
+        check_cancelled(cancelled)?;
+        let single_pass_fits = full_tile
+            .as_ref()
+            .is_some_and(|(_, peaks)| peaks.render_peak_bytes <= TILE_SCRATCH_BUDGET_BYTES);
         if !single_pass_fits && diffusion_pad > 0 {
             let budget = full_frame_scratch_budget(
-                available,
+                observe_headroom().unwrap_or(0),
                 info.resident_input_bytes.saturating_add(output_bytes),
             );
-            if let Some(steps) =
-                engine.full_frame_diffusion_export_steps(info.dims, plan.pixel_um, budget)
+            if let Some(diffusion) =
+                engine.full_frame_diffusion_export_plans(info.dims, plan.pixel_um, budget)
             {
                 return Ok(Self::FullFrame(
                     plan,
-                    FullFramePlan::new(plan, engine, steps),
+                    Box::new(FullFramePlan::new(plan, engine, diffusion)),
                 ));
             }
         }
-        let separate = !single_pass_fits && plan.camera_pad > 0 && plan.enlarger_pad > 0;
+        let separate =
+            !single_pass_fits && plan.camera_exact_pad() > 0 && plan.enlarger_exact_pad() > 0;
+        if diffusion_pad > 0 && !single_pass_fits {
+            return Ok(Self::Tiled(
+                plan,
+                plan.optical_export_tiles(engine, separate, full_tile, cancelled)?,
+            ));
+        }
         let local_pad = plan.local_pad();
-        let tile_dims = if diffusion_pad > 0 && !single_pass_fits {
-            plan.optical_export_tile_dims(engine, separate, cancelled)?
-        } else if !single_pass_fits && local_pad >= 256 && width <= 8192 {
+        let tile_dims = if !single_pass_fits && local_pad >= 256 && width <= 8192 {
             // Wide IIR halos without optical diffusion avoid horizontal halo duplication.
             [width, height.min(1024)]
         } else {
-            let base = (plan.total_pad().saturating_mul(2)).clamp(512, 2048);
+            let base = (plan.exact_total_pad().saturating_mul(2)).clamp(512, 2048);
             info.dims.map(|size| {
                 if size <= base
                     || local_pad >= size.saturating_sub(base)
@@ -792,26 +1078,343 @@ impl ExportPlan {
                 }
             })
         };
-        Ok(Self::Tiled(
-            plan,
-            TiledPlan::new(plan, engine, tile_dims, separate, cancelled)?,
-        ))
+        let tiled = if let Some((job, peaks)) = full_tile.filter(|_| tile_dims == info.dims) {
+            TiledPlan::single(tile_dims, job, peaks)
+        } else {
+            TiledPlan::build(plan, engine, tile_dims, false, cancelled)?.0
+        };
+        Ok(Self::Tiled(plan, tiled))
     }
 
-    pub(super) fn steps(&self) -> u64 {
+    pub(super) fn weight(&self) -> Weight {
         match self {
-            Self::Pointwise(height) => Work::Pointwise(*height).steps(),
-            Self::FullFrame(_, plan) => plan.steps(),
-            Self::Tiled(_, plan) => plan.jobs.iter().map(TileJob::steps).sum(),
+            Self::Pointwise(rect) => Stage::Pointwise.weight(*rect),
+            Self::FullFrame(_, plan) => plan.weight(),
+            Self::Tiled(_, plan) => plan.jobs.iter().map(TileJob::weight).sum(),
         }
     }
 }
 
-fn output_bytes_for_spatial([w, h]: [u32; 2]) -> Result<(), RenderError> {
+pub(super) fn validate_spatial_extent([w, h]: [u32; 2]) -> Result<(), RenderError> {
     // Budget calculations sum several f64 planes plus temporary FFT storage.
     // Validate arithmetic even for synthetic grids that have no resident allocation.
     if CropRect::full(w, h).pixels() > (isize::MAX as u64) / 128 {
         return Err(RenderError::OutputTooLarge);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{
+        DiffusionFilterFamily, DiffusionFilterSettings, Settings, SpatialSettings,
+    };
+
+    #[test]
+    fn high_megapixel_spatial_tile_scratch_stays_within_export_budget() {
+        use crate::engine::ScannerSettings;
+        let cancelled = AtomicBool::new(false);
+
+        const BUDGET: u64 = TILE_SCRATCH_BUDGET_BYTES;
+        let cinebloom_warm = DiffusionFilterSettings {
+            enabled: true,
+            family: DiffusionFilterFamily::CineBloom,
+            strength: 1.0,
+            spatial_scale: 1.5,
+            halo_warmth: 0.5,
+        };
+        let cinebloom_cool = DiffusionFilterSettings {
+            halo_warmth: -0.4,
+            ..cinebloom_warm
+        };
+
+        let configs = [
+            SpatialSettings {
+                camera_diffusion: cinebloom_warm,
+                ..SpatialSettings::default()
+            },
+            SpatialSettings {
+                enlarger_diffusion: cinebloom_cool,
+                ..SpatialSettings::default()
+            },
+            SpatialSettings {
+                camera_diffusion: cinebloom_warm,
+                enlarger_diffusion: cinebloom_cool,
+                grain_enabled: true,
+                print_glare_enabled: true,
+                ..SpatialSettings::default()
+            },
+        ];
+
+        for spatial in configs {
+            let engine = Engine::new(Settings {
+                spatial,
+                scanner: ScannerSettings {
+                    unsharp_enabled: true,
+                    unsharp_sigma: 1.8,
+                    unsharp_amount: 0.8,
+                    ..ScannerSettings::default()
+                },
+                ..Settings::default()
+            })
+            .unwrap();
+
+            // 24 MP, 60 MP, and 100 MP exports use OLS-aligned tiles within the 256 MiB scratch budget.
+            for [w, h] in [[6000, 4000], [9504, 6336], [11648, 8736]] {
+                let pixel_um = 36_000.0 / f64::from(w);
+                let plan = SpatialTilePlan::new(
+                    SampleGrid {
+                        native_dims: [w, h],
+                        origin: SpatialOrigin::default(),
+                        stride: 1,
+                    },
+                    pixel_um,
+                    &engine,
+                );
+                assert!(
+                    plan.full_tile(&engine)
+                        .unwrap()
+                        .is_none_or(|(_, peaks)| { peaks.render_peak_bytes > BUDGET })
+                );
+                let separate = plan.camera_exact_pad() > 0 && plan.enlarger_exact_pad() > 0;
+                let tile_dims = plan
+                    .optical_export_tiles(&engine, separate, None, &cancelled)
+                    .unwrap()
+                    .tile_dims;
+                assert!(tile_dims[0] <= OLS_TILE_SIDE);
+                assert!(tile_dims[1] <= OLS_TILE_HEIGHT);
+                assert!(
+                    tile_dims
+                        .into_iter()
+                        .all(|dim| dim.is_multiple_of(SAMPLE_BLOCK_SIDE))
+                );
+                let (_, peaks) =
+                    TiledPlan::build(plan, &engine, tile_dims, separate, &cancelled).unwrap();
+                let (prepare, render) = (peaks.prepare_peak_bytes, peaks.render_peak_bytes);
+                assert_eq!(prepare > 0, separate);
+                assert!(
+                    prepare.max(render) <= BUDGET,
+                    "{w}x{h}, {tile_dims:?}: prepare={prepare}, render={render}, budget={BUDGET}"
+                );
+                println!("{w}x{h}, {tile_dims:?}: prepare={prepare}, render={render}");
+            }
+        }
+
+        // A machine's live buffers reduce its available FFT budget. Known
+        // headroom permits the 24 MP direct path. Low or unknown memory keeps the
+        // same image on the bounded tile path.
+        let dims = [6000, 4000];
+        let engine = Engine::new(Settings {
+            spatial: SpatialSettings {
+                camera_diffusion: cinebloom_warm,
+                enlarger_diffusion: cinebloom_cool,
+                ..SpatialSettings::default()
+            },
+            ..Settings::default()
+        })
+        .unwrap();
+        let gib = 1024_u64.pow(3);
+        let info = GridInfo {
+            dims,
+            pixel_um: 6.0,
+            origin: SpatialOrigin::default(),
+            view_tag: 0,
+            resident_input_bytes: u64::from(dims[0]) * u64::from(dims[1]) * 12,
+        };
+        let grid = SampleGrid {
+            native_dims: dims,
+            origin: info.origin,
+            stride: 1,
+        };
+        let output_bytes = u64::from(dims[0]) * u64::from(dims[1]) * 6;
+        for (available, expect_full_frame) in [(0, false), (2 * gib, false), (8 * gib, true)] {
+            let budget =
+                full_frame_scratch_budget(available, info.resident_input_bytes + output_bytes);
+            assert!(budget <= FULL_FRAME_SCRATCH_BUDGET_BYTES);
+            assert_eq!(
+                engine
+                    .full_frame_diffusion_export_plans(dims, 6.0, budget)
+                    .is_some(),
+                expect_full_frame,
+            );
+            match ExportPlan::new(
+                &engine,
+                grid,
+                info,
+                || Some(available),
+                output_bytes,
+                &cancelled,
+            )
+            .unwrap()
+            {
+                ExportPlan::FullFrame(..) => assert!(expect_full_frame),
+                ExportPlan::Tiled(_, tiled) => assert!(!expect_full_frame && tiled.separate),
+                ExportPlan::Pointwise(_) => panic!("active spatial effects"),
+            }
+        }
+
+        // The camera prepass owns the wider halo when both optical stages use scratch.
+        let all_stages = Engine::new(Settings {
+            spatial: SpatialSettings {
+                camera_diffusion: cinebloom_warm,
+                enlarger_diffusion: cinebloom_cool,
+                halation_enabled: true,
+                scatter_enabled: true,
+                dir_diffusion_enabled: true,
+                grain_enabled: true,
+                print_glare_enabled: true,
+                ..SpatialSettings::default()
+            },
+            ..Settings::default()
+        })
+        .unwrap();
+        let plan = SpatialTilePlan::new(
+            SampleGrid {
+                native_dims: [6000, 4000],
+                origin: SpatialOrigin::default(),
+                stride: 1,
+            },
+            6.0,
+            &all_stages,
+        );
+        let preferred = [OLS_TILE_SIDE, OLS_TILE_HEIGHT];
+        let (_, preferred_peaks) =
+            TiledPlan::build(plan, &all_stages, preferred, true, &cancelled).unwrap();
+        let preferred_prepare = preferred_peaks.prepare_peak_bytes;
+        let tile_dims = plan
+            .optical_export_tiles(&all_stages, true, None, &cancelled)
+            .unwrap()
+            .tile_dims;
+        let (_, peaks) = TiledPlan::build(plan, &all_stages, tile_dims, true, &cancelled).unwrap();
+        let (prepare, render) = (peaks.prepare_peak_bytes, peaks.render_peak_bytes);
+        assert!(preferred_prepare > BUDGET);
+        assert!(prepare < preferred_prepare);
+        assert!(render <= BUDGET);
+        assert!(prepare < 900 * 1024 * 1024, "prepare={prepare}");
+        println!("6000x4000, all stages, {tile_dims:?}: prepare={prepare}, render={render}");
+
+        let wide_iir = Engine::new(Settings {
+            spatial: SpatialSettings {
+                camera_diffusion: DiffusionFilterSettings::default(),
+                enlarger_diffusion: DiffusionFilterSettings::default(),
+                ..all_stages.spatial
+            },
+            ..Settings::default()
+        })
+        .unwrap();
+        let ExportPlan::Tiled(spatial, bands) =
+            ExportPlan::new(&wide_iir, grid, info, || Some(0), output_bytes, &cancelled).unwrap()
+        else {
+            panic!("wide recursive film halos use tiled export");
+        };
+        assert!(spatial.local_pad() >= 256);
+        assert!(!bands.separate);
+        assert_eq!(bands.tile_dims, [6000, 1024]);
+        assert_eq!(bands.workers, 1);
+
+        let moderate = Engine::new(Settings {
+            spatial: SpatialSettings {
+                camera_diffusion: DiffusionFilterSettings {
+                    enabled: true,
+                    family: DiffusionFilterFamily::CineBloom,
+                    strength: 0.75,
+                    spatial_scale: 1.0,
+                    halo_warmth: 0.0,
+                },
+                ..SpatialSettings::default()
+            },
+            ..Settings::default()
+        })
+        .unwrap();
+        let info = GridInfo {
+            dims: [1900, 1333],
+            pixel_um: 18.0,
+            ..info
+        };
+        let grid = SampleGrid {
+            native_dims: info.dims,
+            ..grid
+        };
+        let ExportPlan::Tiled(_, tiled) = ExportPlan::new(
+            &moderate,
+            grid,
+            info,
+            || panic!("a fitting tile needs no full-frame memory probe"),
+            1900 * 1333 * 6,
+            &cancelled,
+        )
+        .unwrap() else {
+            panic!("moderate-resolution diffusion uses windowed export");
+        };
+        assert!(!tiled.separate);
+        assert_eq!(tiled.tile_dims, info.dims);
+        assert_eq!(tiled.jobs.len(), 1);
+        assert_eq!(tiled.jobs[0].finish.interior, CropRect::full(1900, 1333));
+    }
+
+    #[test]
+    fn tile_grid_covers_clipped_edges_in_row_major_order() {
+        let grid = TileGrid {
+            full_dims: [5, 3],
+            tile_dims: [3, 2],
+        };
+        assert_eq!(grid.count(), 4);
+        assert_eq!(
+            grid.interiors().map(rect_args).collect::<Vec<_>>(),
+            [[0, 0, 3, 2], [3, 0, 2, 2], [0, 2, 3, 1], [3, 2, 2, 1],]
+        );
+    }
+
+    #[test]
+    fn enlarger_hint_accounts_for_the_coarse_film_transform() {
+        let filter = DiffusionFilterSettings {
+            enabled: true,
+            family: DiffusionFilterFamily::CineBloom,
+            strength: 0.75,
+            spatial_scale: 3.0,
+            halo_warmth: 0.25,
+        };
+        let engine = Engine::new(Settings {
+            spatial: SpatialSettings {
+                camera_diffusion: filter,
+                enlarger_diffusion: filter,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        let dims = [512, 384];
+        let plan = SpatialTilePlan::new_preview(
+            SampleGrid {
+                native_dims: dims,
+                origin: SpatialOrigin::default(),
+                stride: 1,
+            },
+            0.6,
+            &engine,
+            true,
+        );
+        let support = plan.enlarger_support;
+        let near = support.near_pad().unwrap();
+        assert!(near < support.exact_pad());
+        let (mut low, mut high) = (0, TILE_SCRATCH_BUDGET_BYTES);
+        while low < high {
+            let mid = (low + high) / 2;
+            let budget = DiffusionBudget {
+                scratch_bytes: mid,
+                ..DiffusionBudget::PREVIEW
+            };
+            if support.scheduler_pad(dims, budget, 0) == near {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        let hint = plan.viewport_padding_hint(&engine, low);
+        assert_eq!(hint.camera, near);
+        assert_eq!(hint.enlarger, support.exact_pad());
+        let roomy = plan.viewport_padding_hint(&engine, TILE_SCRATCH_BUDGET_BYTES);
+        assert_eq!(roomy.enlarger, near);
+    }
 }

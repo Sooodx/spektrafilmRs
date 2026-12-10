@@ -1148,6 +1148,38 @@ fn catalog_halation_priors_match_film_metadata() {
     }
 }
 
+// These physical-stage tests inspect densities and preview-linear RGB, not a
+// quantized raster. Build the reflected camera plan and call the primitive directly.
+fn develop_test_frame(
+    engine: &Engine,
+    pixels: &mut [Channels],
+    [width, height]: [usize; 2],
+    pixel_um: f64,
+    cancelled: &AtomicBool,
+) {
+    use super::diffusion::{BoundaryReflect, DiffusionBudget, DiffusionPlan};
+    let dims = [width as u32, height as u32];
+    let camera = DiffusionPlan::for_in_place(
+        engine.active_camera_diffusion(),
+        pixel_um,
+        dims,
+        dims,
+        BoundaryReflect::ALL,
+        DiffusionBudget::EXPORT_TILE,
+    );
+    engine
+        .develop_negative_in_place_with_camera(
+            pixels,
+            width,
+            height,
+            pixel_um,
+            SpatialOrigin::default(),
+            Some(camera),
+            cancelled,
+        )
+        .unwrap();
+}
+
 #[test]
 fn diffusion_filters_match_python_camera_and_enlarger_stages() {
     use super::{DiffusionFilterFamily, DiffusionFilterSettings};
@@ -1245,28 +1277,31 @@ fn diffusion_filters_match_python_camera_and_enlarger_stages() {
             .unwrap();
             let pixel_um = format_mm * 1000.0 / WIDTH.max(HEIGHT) as f64;
             let mut densities = scene.clone();
-            engine
-                .develop_negative_in_place_cancellable(
-                    &mut densities,
-                    WIDTH,
-                    HEIGHT,
-                    pixel_um,
-                    SpatialOrigin::default(),
-                    &cancelled,
-                )
-                .unwrap();
+            develop_test_frame(
+                &engine,
+                &mut densities,
+                [WIDTH, HEIGHT],
+                pixel_um,
+                &cancelled,
+            );
             output_buf = if engine.has_active_enlarger_diffusion() {
-                let raw = engine
-                    .expose_and_diffuse_print_cancellable(
-                        &densities,
-                        [0, 0, WIDTH as u32, HEIGHT as u32],
-                        [0, 0, WIDTH as u32, HEIGHT as u32],
-                        [WIDTH as u32, HEIGHT as u32],
-                        pixel_um,
-                        &cancelled,
-                    )
+                use super::diffusion::{BoundaryReflect, DiffusionBudget, DiffusionPlan};
+                let dims = [WIDTH as u32, HEIGHT as u32];
+                engine
+                    .map_print_linear_exposure_in_place(&mut densities, &cancelled)
                     .unwrap();
-                raw.into_iter()
+                DiffusionPlan::for_in_place(
+                    engine.active_enlarger_diffusion(),
+                    pixel_um,
+                    dims,
+                    dims,
+                    BoundaryReflect::ALL,
+                    DiffusionBudget::EXPORT_TILE,
+                )
+                .execute_in_place(&mut densities, &cancelled, &mut |_| {})
+                .unwrap();
+                densities
+                    .into_iter()
                     .map(|p| engine.linear_output_from_print_raw(p, None))
                     .collect()
             } else {
@@ -1379,10 +1414,10 @@ fn auto_exposure_scales_scene_input_without_print_compensation_cancellation() {
     };
     let ref_spatial = Engine::new_with_exposure(spatial_settings, 7, 0.0).unwrap();
     let lifted_spatial = Engine::new_with_exposure(spatial_settings, 7, shift_ev).unwrap();
-    let bright_buf = vec![scene; 16];
-    let dark_buf = vec![dark_scene; 16];
-    let expected_neg = ref_spatial.develop_negative_buffer(&bright_buf, 4, 4, 20.0);
-    let actual_neg = lifted_spatial.develop_negative_buffer(&dark_buf, 4, 4, 20.0);
+    let cancelled = AtomicBool::new(false);
+    let mut actual_neg = [dark_scene; 16];
+    develop_test_frame(&lifted_spatial, &mut actual_neg, [4, 4], 20.0, &cancelled);
+    let expected_neg = [ref_spatial.develop_negative(scene); 16];
     for (a, e) in actual_neg.iter().zip(&expected_neg) {
         for c in 0..3 {
             assert!((a[c] - e[c]).abs() < 1e-12);
@@ -1390,13 +1425,13 @@ fn auto_exposure_scales_scene_input_without_print_compensation_cancellation() {
     }
     let tile_neg = lifted_spatial
         .develop_negative_tile_cancellable(
-            dark_buf,
+            vec![dark_scene; 16],
             [0, 0, 4, 4],
             [0, 0, 4, 4],
             [4, 4],
             20.0,
             SpatialOrigin::default(),
-            &std::sync::atomic::AtomicBool::new(false),
+            &cancelled,
         )
         .unwrap();
     for (a, e) in tile_neg.iter().zip(&expected_neg) {
@@ -1499,8 +1534,14 @@ fn extreme_finite_highlights_reach_maximum_film_density() {
             auto_ev,
         )
         .unwrap();
-        let patch = vec![scene; 16];
-        let developed = spatial_engine.develop_negative_buffer(&patch, 4, 4, 20.0);
+        let mut developed = [scene; 16];
+        develop_test_frame(
+            &spatial_engine,
+            &mut developed,
+            [4, 4],
+            20.0,
+            &AtomicBool::new(false),
+        );
         assert!(
             developed.iter().flatten().all(|v| v.is_finite()),
             "non-finite spatial output for camera_ev={camera_ev}, auto_ev={auto_ev}: {developed:?}"

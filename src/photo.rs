@@ -224,92 +224,6 @@ impl ExportFormat {
     }
 }
 
-fn available_export_memory() -> u64 {
-    let mut system = sysinfo::System::new();
-    system.refresh_memory_specifics(sysinfo::MemoryRefreshKind::new().with_ram());
-    let available = system.available_memory();
-    #[cfg(target_os = "linux")]
-    let available = linux_cgroup_available_memory(available).unwrap_or(0);
-    available
-}
-
-#[cfg(target_os = "linux")]
-fn linux_cgroup_available_memory(available: u64) -> Option<u64> {
-    let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    cgroup_available_memory_from(
-        available,
-        &groups,
-        Path::new("/sys/fs/cgroup"),
-        Path::new("/sys/fs/cgroup/memory"),
-    )
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn cgroup_available_memory_from(
-    mut available: u64,
-    proc_cgroup: &str,
-    v2_root: &Path,
-    v1_memory_root: &Path,
-) -> Option<u64> {
-    // A host's MemAvailable can exceed the process's cgroup limit. Check its
-    // group and ancestors for v2 and for the memory controller on v1.
-    for line in proc_cgroup.lines() {
-        let mut fields = line.splitn(3, ':');
-        fields.next()?;
-        let controllers = fields.next()?;
-        let path = Path::new(fields.next()?);
-        let (root, limit_name, used_name, reclaimable_key) = if controllers.is_empty() {
-            (v2_root, "memory.max", "memory.current", "inactive_file")
-        } else if controllers.split(',').any(|name| name == "memory") {
-            (
-                v1_memory_root,
-                "memory.limit_in_bytes",
-                "memory.usage_in_bytes",
-                "total_inactive_file",
-            )
-        } else {
-            continue;
-        };
-        let group = root.join(path.strip_prefix("/").ok()?);
-        for dir in group.ancestors().take_while(|dir| dir.starts_with(root)) {
-            let limit = match std::fs::read_to_string(dir.join(limit_name)) {
-                Ok(limit) if limit.trim() == "max" => continue,
-                Ok(limit) => limit.trim().parse::<u64>().ok()?,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(_) => return None,
-            };
-            let used = std::fs::read_to_string(dir.join(used_name))
-                .ok()?
-                .trim()
-                .parse::<u64>()
-                .ok()?;
-            if limit.saturating_sub(used) < available {
-                let reclaimable = read_cgroup_stat_value(&dir.join("memory.stat"), reclaimable_key);
-                let working_set = used.saturating_sub(reclaimable);
-                available = available.min(limit.saturating_sub(working_set));
-            }
-        }
-    }
-    Some(available)
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn read_cgroup_stat_value(path: &Path, key: &str) -> u64 {
-    let Ok(stat) = std::fs::read_to_string(path) else {
-        return 0;
-    };
-    for line in stat.lines() {
-        let mut parts = line.split_whitespace();
-        if parts.next() == Some(key) {
-            return parts
-                .next()
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(0);
-        }
-    }
-    0
-}
-
 const EXPORT_WRITING: u8 = 0;
 const EXPORT_CANCELLED: u8 = 1;
 const EXPORT_COMMITTING: u8 = 2;
@@ -1153,7 +1067,7 @@ impl Photo {
         let export = Export::bind(engine, self.grid(rotation, rect, Some(engine)))
             .map_err(photo_render_error)?;
         let resources = ExportResources {
-            available_memory_bytes: available_export_memory(),
+            memory_headroom: None,
             scratch_dir: directory,
         };
         let report = |update| progress.report_render(update);
@@ -1261,7 +1175,10 @@ fn photo_render_error(error: RenderError) -> String {
         RenderError::Cancelled => CANCELLED.to_owned(),
         RenderError::InvalidInput(message) => message.to_owned(),
         RenderError::MissingEngine => "未设置渲染引擎".into(),
-        RenderError::PreviewFailed => "细节预览渲染失败".into(),
+        RenderError::RenderFailed => "渲染失败".into(),
+        RenderError::WindowTooLarge => "渲染区域超出内存预算".into(),
+        RenderError::OutOfBudget => "渲染可用内存配额不足".into(),
+        RenderError::SourceIo(source) => format!("无法读取渲染源：{source}"),
         RenderError::OutputTooLarge => "导出图像尺寸过大".into(),
         RenderError::ScratchIo { directory, source } => format!(
             "无法在「{}」读写扩散临时文件，请检查目录权限和磁盘空间：{source}",
