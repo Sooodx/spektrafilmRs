@@ -4965,6 +4965,7 @@ dependencies = [
  "cc",
  "cosmic-text",
  "exr",
+ "futures-channel",
  "gpui",
  "image",
  "moxcms",

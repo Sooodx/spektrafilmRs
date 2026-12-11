@@ -4,6 +4,8 @@ mod filmstrip;
 mod layout;
 mod load;
 mod modals;
+mod preview;
+mod preview_adapter;
 
 use crate::{
     batch::{BatchProgress, BatchReport},
@@ -36,15 +38,13 @@ use layout::{
 };
 use load::{LoadInput, LoadOutcome, LoadQueue, LoadRequest, LoadedPhoto};
 use modals::{ActiveModal, BatchExportDialogState, ContactSheetDialogState};
+use preview::{PreviewEvent, PreviewScheduler, ViewMode};
 use std::{
     cell::Cell,
     collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::Instant,
 };
 
@@ -70,7 +70,6 @@ pub(crate) struct Darkroom {
     canvas: CanvasState,
     rotation: Rotation,
     crop: Option<CropRect>,
-    cropped_original: Option<Arc<RenderImage>>,
     crop_editor: Option<CropEditor>,
     presets_expanded: bool,
     print_advanced_expanded: bool,
@@ -94,7 +93,9 @@ pub(crate) struct Darkroom {
     display_profile: Option<Arc<DisplayProfile>>,
     display_profile_loading: bool,
     display_profile_error: Option<String>,
-    display_profile_revision: u64,
+    display_profile_request: u64,
+    // Only successful activation or removal invalidates rendered display pixels.
+    active_display_epoch: u64,
     dialog_open: bool,
 
     loads: LoadQueue,
@@ -103,12 +104,7 @@ pub(crate) struct Darkroom {
     missing_edit: Option<EditRecord>,
     custom_white_balance: (u16, i16),
 
-    processed: Option<Arc<RenderImage>>,
-    preview_revision: u64,
-    preview_pending: bool,
-    preview_running: bool,
-    preview_cancel: Option<Arc<AtomicBool>>,
-    preview_error: Option<String>,
+    preview: PreviewScheduler<Arc<RenderImage>>,
 
     export: ExportState,
     edit_save: EditSaveState,
@@ -118,12 +114,6 @@ pub(crate) struct Darkroom {
 enum OpenSelection {
     File,
     Relocate(Box<EditParameters>),
-}
-
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
-enum ViewMode {
-    Original,
-    Processed,
 }
 
 enum ExportState {
@@ -176,7 +166,7 @@ impl Darkroom {
         window.focus(&focus);
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
-                this.set_compare_held(false, cx);
+                this.set_compare_held(false, window, cx);
                 this.commit_edit_gesture(cx);
                 if this.stop_canvas_drag() {
                     cx.notify();
@@ -185,7 +175,16 @@ impl Darkroom {
         })
         .detach();
 
+        let view = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = view.update(cx, |this, cx| {
+                this.dispatch_preview(PreviewEvent::Shutdown, window, cx)
+            });
+            true
+        });
         cx.on_release(|this, _| {
+            // Programmatic teardown may bypass the close hook; the atlas is gone.
+            drop(this.preview.advance(PreviewEvent::Shutdown));
             // The last click may still be in the metadata debounce when the window closes.
             for pending in this.metadata_saves.values() {
                 let _ = pending.save();
@@ -212,7 +211,6 @@ impl Darkroom {
             canvas: CanvasState::default(),
             rotation: Rotation::None,
             crop: None,
-            cropped_original: None,
             crop_editor: None,
             presets_expanded: false,
             print_advanced_expanded: false,
@@ -236,19 +234,15 @@ impl Darkroom {
             display_profile: None,
             display_profile_loading: false,
             display_profile_error: None,
-            display_profile_revision: 0,
+            display_profile_request: 0,
+            active_display_epoch: 0,
             dialog_open: false,
             loads: LoadQueue::default(),
             load_running: false,
             load_error: None,
             missing_edit: None,
             custom_white_balance: DEFAULT_CUSTOM_WHITE_BALANCE,
-            processed: None,
-            preview_revision: 0,
-            preview_pending: false,
-            preview_running: false,
-            preview_cancel: None,
-            preview_error: None,
+            preview: PreviewScheduler::default(),
             export: ExportState::Idle,
             edit_save: EditSaveState::Idle,
             preset: PresetState::Idle,
@@ -336,6 +330,7 @@ impl Darkroom {
                                 this.commit_edit_gesture(cx);
                                 this.loads.relocate(path, *parameters, Instant::now());
                                 this.start_load(window, cx);
+                                this.reconcile_preview(window, cx);
                             }
                             (_, Ok(None)) => {}
                             (_, Err(error)) => this.load_error = Some(error),
@@ -414,7 +409,7 @@ impl Darkroom {
             self.select_roll_frame(index, window, cx);
             return;
         }
-        self.close_roll(window, cx);
+        self.detach_roll(window);
         self.missing_edit = None;
         self.queue_open(path, encoding, window, cx);
     }
@@ -434,6 +429,7 @@ impl Darkroom {
         self.loads.open(path, encoding, Instant::now());
         self.load_error = None;
         self.start_load(window, cx);
+        self.reconcile_preview(window, cx);
         cx.notify();
     }
 
@@ -559,25 +555,16 @@ impl Darkroom {
         let reframe =
             old_active_rotation != self.active_rotation() || old_active_crop != self.active_crop();
         if reframe {
-            self.refresh_cropped_original(window, cx);
-            self.invalidate_crop_view(window);
+            self.canvas.reset_framing();
         }
-
         self.remember_custom_white_balance(parameters.input);
         let input_changed = self.queue_edit_input(parameters.input);
-        let settings_changed = self.settings != parameters.settings;
-        let seed_changed = self.effect_seed != parameters.effect_seed;
         self.effect_seed = parameters.effect_seed;
         self.set_settings(parameters.settings, window);
-        if reframe || settings_changed || seed_changed {
-            self.request_preview(window, cx);
-        }
-        if reframe {
-            self.update_canvas(window, cx);
-        }
         if input_changed {
-            self.refresh_edit_input(window, cx);
+            self.start_edit_input_load(window, cx);
         }
+        self.reconcile_preview(window, cx);
         cx.notify();
     }
 
@@ -597,10 +584,6 @@ impl Darkroom {
             self.active_crop()
                 .unwrap_or_else(|| loaded.photo.rotated_full_rect(self.active_rotation())),
         )
-    }
-
-    fn needs_transformed_original(&self) -> bool {
-        self.active_crop().is_some() || self.active_rotation() != Rotation::None
     }
 
     fn toggle_presets_expanded(&mut self, cx: &mut Context<Self>) {
@@ -676,11 +659,7 @@ impl Darkroom {
             settings.auto_exposure.method = method;
             self.set_settings(settings, window);
             self.record_history();
-            if self.settings.auto_exposure.enabled {
-                self.request_preview(window, cx);
-            } else {
-                cx.notify();
-            }
+            self.reconcile_preview(window, cx);
         }
     }
 
@@ -705,7 +684,7 @@ impl Darkroom {
             self.refresh_metered_ev();
         }
         self.record_history();
-        self.request_preview(window, cx);
+        self.reconcile_preview(window, cx);
     }
 
     fn can_edit_crop(&self) -> bool {
@@ -726,11 +705,6 @@ impl Darkroom {
         self.crop_editor = Some(CropEditor::new(rect, self.rotation));
         self.canvas.reset_framing();
         window.focus(&self.focus);
-        if self.crop.is_some() {
-            self.refresh_cropped_original(window, cx);
-            self.invalidate_crop_view(window);
-            self.request_preview(window, cx);
-        }
         self.update_canvas(window, cx);
     }
 
@@ -747,9 +721,7 @@ impl Darkroom {
         } else {
             editor.rotate_ccw([width, height]);
         }
-        self.refresh_cropped_original(window, cx);
-        self.invalidate_crop_view(window);
-        self.request_preview(window, cx);
+        self.canvas.reset_framing();
         self.update_canvas(window, cx);
     }
 
@@ -787,9 +759,7 @@ impl Darkroom {
                 let rotation_changed = editor.rotation != Rotation::None;
                 editor.reset(loaded.photo.rotated_full_rect(Rotation::None));
                 if rotation_changed {
-                    self.refresh_cropped_original(window, cx);
-                    self.invalidate_crop_view(window);
-                    self.request_preview(window, cx);
+                    self.canvas.reset_framing();
                     self.update_canvas(window, cx);
                 } else {
                     cx.notify();
@@ -820,76 +790,18 @@ impl Darkroom {
         }
         let view_changed = old_active_rotation != next_rotation || old_active_crop != next_crop;
         if view_changed {
-            self.refresh_cropped_original(window, cx);
-            self.invalidate_crop_view(window);
-            self.request_preview(window, cx);
+            self.canvas.reset_framing();
         }
         self.update_canvas(window, cx);
-    }
-
-    fn invalidate_crop_view(&mut self, window: &mut Window) {
-        self.canvas.reset_framing();
-        self.canvas.invalidate(true, window);
-        if let Some(old) = self.processed.take() {
-            let _ = window.drop_image(old);
-        }
-    }
-
-    fn refresh_cropped_original(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(old) = self.cropped_original.take() {
-            let _ = window.drop_image(old);
-        }
-        let rotation = self.active_rotation();
-        let crop = self.active_crop();
-        if crop.is_none() && rotation == Rotation::None {
-            return;
-        }
-        let Some(loaded) = &self.photo else {
-            return;
-        };
-        let photo = loaded.photo.clone();
-        let revision = loaded.revision;
-        let display_profile = self.display_profile.clone();
-        let profile_revision = self.display_profile_revision;
-        let job = cx.background_executor().spawn(async move {
-            photo
-                .preview_cancellable(
-                    PREVIEW_MAX_SIDE,
-                    rotation,
-                    crop,
-                    None,
-                    &AtomicBool::new(false),
-                )
-                .map(|image| render_image(image, display_profile.as_deref()))
-        });
-        cx.spawn_in(window, async move |view, cx| {
-            let overview = job.await;
-            let _ = cx.update(|window, cx| {
-                view.update(cx, |this, cx| {
-                    if this.active_rotation() == rotation
-                        && this.active_crop() == crop
-                        && this.display_profile_revision == profile_revision
-                        && this
-                            .photo
-                            .as_ref()
-                            .is_some_and(|loaded| loaded.revision == revision)
-                        && this.cropped_original.is_none()
-                    {
-                        this.cropped_original = overview;
-                        this.start_preview(window, cx);
-                        cx.notify();
-                    }
-                })
-            });
-        })
-        .detach();
     }
 
     fn select_edit_input(&mut self, input: EditInput, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_edit_gesture(cx);
         if self.queue_edit_input(input) {
             self.record_history();
-            self.refresh_edit_input(window, cx);
+            self.start_edit_input_load(window, cx);
+            self.reconcile_preview(window, cx);
+            cx.notify();
         }
     }
 
@@ -913,12 +825,9 @@ impl Darkroom {
         changed
     }
 
-    fn refresh_edit_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_edit_input_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.load_error = None;
         self.start_load(window, cx);
-        self.start_preview(window, cx);
-        self.start_detail(window, cx);
-        cx.notify();
     }
 
     fn start_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -965,7 +874,7 @@ impl Darkroom {
                     let result = result.and_then(|outcome| {
                         // Same-photo reloads retain draft and history coordinates.
                         if request.input.is_photo_edit()
-                            && let LoadOutcome::Photo(next, _) = &outcome
+                            && let LoadOutcome::Photo(next, _, _) = &outcome
                             && this.photo.as_ref().is_some_and(|current| {
                                 current.photo.rotated_full_rect(Rotation::None)
                                     != next.photo.rotated_full_rect(Rotation::None)
@@ -975,13 +884,14 @@ impl Darkroom {
                         }
                         Ok(outcome)
                     });
-                    match result {
-                        Ok(LoadOutcome::Photo(photo, parameters)) => {
+                    let decoded_original = match result {
+                        Ok(LoadOutcome::Photo(photo, parameters, original)) => {
                             this.apply_photo(photo, request.input, parameters, window, cx);
+                            Some(original)
                         }
                         Ok(LoadOutcome::MissingSource(record)) => {
                             this.missing_edit = Some(record);
-                            this.start_preview(window, cx);
+                            None
                         }
                         Err(error) => {
                             if matches!(
@@ -991,11 +901,14 @@ impl Darkroom {
                                 this.reconcile_applied_input();
                             }
                             this.load_error = Some(error);
-                            this.start_preview(window, cx);
+                            None
                         }
-                    }
+                    };
+                    // A WB/encoding decode can immediately queue the next roll frame.
+                    // Reconcile only after both the source commit and that load gate settle.
                     this.complete_deferred_switch(window, cx);
-                    this.update_canvas(window, cx);
+                    this.reconcile_preview_with_decode(decoded_original, window, cx);
+                    cx.notify();
                 })
             });
         })
@@ -1004,7 +917,7 @@ impl Darkroom {
 
     fn apply_photo(
         &mut self,
-        mut photo: LoadedPhoto,
+        photo: LoadedPhoto,
         request: LoadInput,
         parameters: Option<EditParameters>,
         window: &mut Window,
@@ -1061,23 +974,11 @@ impl Darkroom {
                 effect_seed: self.effect_seed,
             });
         }
-        if self.display_profile.is_some() {
-            photo.original =
-                render_image(photo.original_srgb.clone(), self.display_profile.as_deref());
-        }
-        self.canvas.invalidate(true, window);
-        if let Some(old) = self.photo.replace(photo) {
-            let _ = window.drop_image(old.original);
-        }
+        self.photo = Some(photo);
         if roll_frame {
             self.restore_roll_frame_history(restored);
         }
         self.refresh_metered_ev();
-        self.refresh_cropped_original(window, cx);
-        if let Some(old) = self.processed.take() {
-            let _ = window.drop_image(old);
-        }
-        self.request_preview(window, cx);
     }
 
     fn select_material(
@@ -1101,7 +1002,7 @@ impl Darkroom {
         if settings != self.settings {
             self.set_settings(settings, window);
             self.record_history();
-            self.request_preview(window, cx);
+            self.reconcile_preview(window, cx);
         }
     }
 
@@ -1138,7 +1039,7 @@ impl Darkroom {
             };
             self.set_settings(settings, window);
             self.record_history();
-            self.request_preview(window, cx);
+            self.reconcile_preview(window, cx);
         }
     }
 
@@ -1195,7 +1096,7 @@ impl Darkroom {
         if self.settings != settings {
             self.set_settings(settings, window);
             self.record_history();
-            self.request_preview(window, cx);
+            self.reconcile_preview(window, cx);
         }
     }
 
@@ -1206,7 +1107,7 @@ impl Darkroom {
         self.commit_edit_gesture(cx);
         self.settings.print_exposure_compensation = !self.settings.print_exposure_compensation;
         self.record_history();
-        self.request_preview(window, cx);
+        self.reconcile_preview(window, cx);
     }
 
     fn toggle_spatial_bypass(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1215,7 +1116,7 @@ impl Darkroom {
         settings.spatial.bypass = !settings.spatial.bypass;
         self.set_settings(settings, window);
         self.record_history();
-        self.request_preview(window, cx);
+        self.reconcile_preview(window, cx);
     }
 
     fn select_film_format(&mut self, mm: f64, window: &mut Window, cx: &mut Context<Self>) {
@@ -1227,7 +1128,7 @@ impl Darkroom {
         settings.spatial.film_format_mm = mm;
         self.set_settings(settings, window);
         self.record_history();
-        self.request_preview(window, cx);
+        self.reconcile_preview(window, cx);
     }
 
     fn toggle_camera_diffusion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1239,7 +1140,7 @@ impl Darkroom {
         settings.spatial.camera_diffusion.enabled = !settings.spatial.camera_diffusion.enabled;
         self.set_settings(settings, window);
         self.record_history();
-        self.request_preview(window, cx);
+        self.reconcile_preview(window, cx);
     }
 
     fn select_camera_diffusion_family(
@@ -1259,7 +1160,7 @@ impl Darkroom {
         settings.spatial.camera_diffusion.family = family;
         self.set_settings(settings, window);
         self.record_history();
-        self.request_preview(window, cx);
+        self.reconcile_preview(window, cx);
     }
 
     fn toggle_halation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1271,7 +1172,7 @@ impl Darkroom {
         settings.spatial.halation_enabled = !settings.spatial.halation_enabled;
         self.set_settings(settings, window);
         self.record_history();
-        self.request_preview(window, cx);
+        self.reconcile_preview(window, cx);
     }
 
     fn toggle_scatter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1283,7 +1184,7 @@ impl Darkroom {
         settings.spatial.scatter_enabled = !settings.spatial.scatter_enabled;
         self.set_settings(settings, window);
         self.record_history();
-        self.request_preview(window, cx);
+        self.reconcile_preview(window, cx);
     }
 
     fn toggle_dir_diffusion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1295,7 +1196,7 @@ impl Darkroom {
         settings.spatial.dir_diffusion_enabled = !settings.spatial.dir_diffusion_enabled;
         self.set_settings(settings, window);
         self.record_history();
-        self.request_preview(window, cx);
+        self.reconcile_preview(window, cx);
     }
 
     fn toggle_grain(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1307,7 +1208,7 @@ impl Darkroom {
         settings.spatial.grain_enabled = !settings.spatial.grain_enabled;
         self.set_settings(settings, window);
         self.record_history();
-        self.request_preview(window, cx);
+        self.reconcile_preview(window, cx);
     }
 
     fn toggle_grain_sublayers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1319,7 +1220,7 @@ impl Darkroom {
         settings.spatial.grain_sublayers = !settings.spatial.grain_sublayers;
         self.set_settings(settings, window);
         self.record_history();
-        self.request_preview(window, cx);
+        self.reconcile_preview(window, cx);
     }
 
     fn toggle_enlarger_diffusion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1331,7 +1232,7 @@ impl Darkroom {
         settings.spatial.enlarger_diffusion.enabled = !settings.spatial.enlarger_diffusion.enabled;
         self.set_settings(settings, window);
         self.record_history();
-        self.request_preview(window, cx);
+        self.reconcile_preview(window, cx);
     }
 
     fn select_enlarger_diffusion_family(
@@ -1352,7 +1253,7 @@ impl Darkroom {
         settings.spatial.enlarger_diffusion.family = family;
         self.set_settings(settings, window);
         self.record_history();
-        self.request_preview(window, cx);
+        self.reconcile_preview(window, cx);
     }
 
     fn toggle_print_glare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1364,7 +1265,7 @@ impl Darkroom {
         settings.spatial.print_glare_enabled = !settings.spatial.print_glare_enabled;
         self.set_settings(settings, window);
         self.record_history();
-        self.request_preview(window, cx);
+        self.reconcile_preview(window, cx);
     }
 
     fn randomize_effect_seed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1374,7 +1275,7 @@ impl Darkroom {
         self.commit_edit_gesture(cx);
         self.effect_seed = next_effect_seed(self.effect_seed);
         self.record_history();
-        self.request_preview(window, cx);
+        self.reconcile_preview(window, cx);
     }
 
     fn toggle_white_correction(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1389,7 +1290,7 @@ impl Darkroom {
         settings.scanner.white_correction = !settings.scanner.white_correction;
         self.set_settings(settings, window);
         self.record_history();
-        self.request_preview(window, cx);
+        self.reconcile_preview(window, cx);
     }
 
     fn toggle_black_correction(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1404,7 +1305,7 @@ impl Darkroom {
         settings.scanner.black_correction = !settings.scanner.black_correction;
         self.set_settings(settings, window);
         self.record_history();
-        self.request_preview(window, cx);
+        self.reconcile_preview(window, cx);
     }
 
     fn toggle_unsharp_mask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1413,111 +1314,13 @@ impl Darkroom {
         settings.scanner.unsharp_enabled = !settings.scanner.unsharp_enabled;
         self.set_settings(settings, window);
         self.record_history();
-        self.request_preview(window, cx);
+        self.reconcile_preview(window, cx);
     }
 
-    fn request_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.preview_revision += 1;
-        self.preview_error = None;
-        if let Some(cancelled) = &self.preview_cancel {
-            cancelled.store(true, Ordering::Relaxed);
-        }
-        self.canvas.invalidate(false, window);
-        self.preview_pending = self.photo.is_some();
-        self.start_preview(window, cx);
-        cx.notify();
-    }
-
-    fn start_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rotation = self.active_rotation();
-        let crop = self.active_crop();
-        if self.preview_running
-            || !self.preview_pending
-            || self.loads.pending().is_some()
-            || (self.needs_transformed_original() && self.cropped_original.is_none())
-        {
-            return;
-        }
-        let Some(loaded) = &self.photo else {
-            return;
-        };
-
-        self.preview_pending = false;
-        self.preview_running = true;
-        let cancelled = Arc::new(AtomicBool::new(false));
-        self.preview_cancel = Some(cancelled.clone());
-        let revision = self.preview_revision;
-        let photo = loaded.photo.clone();
-        let settings = self.settings;
-        let effect_seed = self.effect_seed;
-        let auto_exposure_ev = self.effective_auto_exposure_ev();
-        let display_profile = self.display_profile.clone();
-        let thumb_target = self.preview_thumb_target(&loaded.path);
-        let make_thumb = thumb_target.is_some();
-        let cached = self
-            .canvas
-            .cached_engine(settings, effect_seed, auto_exposure_ev);
-        let job = cx.background_executor().spawn(async move {
-            let engine = match cached {
-                Some(engine) => engine,
-                None => Arc::new(Engine::new_with_exposure(
-                    settings,
-                    effect_seed,
-                    auto_exposure_ev,
-                )?),
-            };
-            let image = photo
-                .preview_cancellable(PREVIEW_MAX_SIDE, rotation, crop, Some(&engine), &cancelled)
-                .map(|image| {
-                    let thumb = make_thumb
-                        .then(|| filmstrip::preview_thumbnail(&image, display_profile.as_deref()));
-                    (render_image(image, display_profile.as_deref()), thumb)
-                });
-            Ok::<_, String>((engine, image))
-        });
-        cx.spawn_in(window, async move |view, cx| {
-            let result = job.await;
-            let _ = cx.update(|window, cx| {
-                view.update(cx, |this, cx| {
-                    this.preview_running = false;
-                    this.preview_cancel = None;
-                    // Edits that arrive during a render replace its queued successor.
-                    if revision == this.preview_revision {
-                        match result {
-                            Ok((engine, image)) => {
-                                this.canvas.cache_engine(
-                                    settings,
-                                    effect_seed,
-                                    auto_exposure_ev,
-                                    engine,
-                                );
-                                if let Some((image, thumb)) = image {
-                                    if let Some(old) = this.processed.replace(image) {
-                                        let _ = window.drop_image(old);
-                                    }
-                                    if let (Some(target), Some(thumb)) = (thumb_target, thumb) {
-                                        this.store_preview_thumb(target, thumb, window);
-                                    }
-                                }
-                            }
-                            Err(error) => {
-                                this.preview_error = Some(format!("预览失败：{error}"));
-                            }
-                        }
-                    }
-                    this.start_preview(window, cx);
-                    this.start_detail(window, cx);
-                    cx.notify();
-                })
-            });
-        })
-        .detach();
-    }
-
-    fn set_compare_held(&mut self, held: bool, cx: &mut Context<Self>) {
+    fn set_compare_held(&mut self, held: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.compare_held != held {
             self.compare_held = held;
-            cx.notify();
+            self.reconcile_preview(window, cx);
         }
     }
 
@@ -1795,12 +1598,12 @@ impl Darkroom {
                             let input_changed = this.queue_edit_input(target.input);
                             if this.settings != target.settings {
                                 this.set_settings(target.settings, window);
-                                this.request_preview(window, cx);
                             }
                             this.record_history();
                             if input_changed {
-                                this.refresh_edit_input(window, cx);
+                                this.start_edit_input_load(window, cx);
                             }
+                            this.reconcile_preview(window, cx);
                             this.preset = PresetState::Applied {
                                 name,
                                 ignored_raw_wb,
@@ -1915,7 +1718,8 @@ impl Darkroom {
         self.display_profile_error = None;
         cx.notify();
 
-        let revision = self.display_profile_revision;
+        self.display_profile_request += 1;
+        let revision = self.display_profile_request;
         let selection = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1931,7 +1735,7 @@ impl Darkroom {
             let _ = cx.update(|window, cx| {
                 view.update(cx, |this, cx| {
                     this.dialog_open = false;
-                    if this.display_profile_revision == revision {
+                    if this.display_profile_request == revision {
                         match result {
                             Ok(Some(path)) => {
                                 if !is_icc_profile_path(&path) {
@@ -1953,7 +1757,7 @@ impl Darkroom {
     }
 
     fn load_display_profile(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let revision = self.display_profile_revision;
+        let revision = self.display_profile_request;
         self.display_profile_loading = true;
         self.display_profile_error = None;
         cx.notify();
@@ -1965,7 +1769,7 @@ impl Darkroom {
             let result = job.await;
             let _ = cx.update(|window, cx| {
                 view.update(cx, |this, cx| {
-                    if this.display_profile_revision != revision {
+                    if this.display_profile_request != revision {
                         return;
                     }
                     this.display_profile_loading = false;
@@ -1973,8 +1777,8 @@ impl Darkroom {
                         Ok(profile) => {
                             this.display_profile = Some(profile);
                             this.display_profile_error = None;
-                            this.display_profile_revision += 1;
-                            this.refresh_display_profile(window, cx);
+                            this.active_display_epoch += 1;
+                            this.reconcile_preview(window, cx);
                         }
                         Err(error) => {
                             this.display_profile_error = Some(error);
@@ -1995,52 +1799,26 @@ impl Darkroom {
         let had_error = self.display_profile_error.take().is_some();
         let was_loading = std::mem::replace(&mut self.display_profile_loading, false);
         if had_profile || had_error || was_loading {
-            self.display_profile_revision += 1;
+            self.display_profile_request += 1;
             if had_profile {
-                self.refresh_display_profile(window, cx);
-            } else {
-                cx.notify();
+                self.active_display_epoch += 1;
+                self.reconcile_preview(window, cx);
             }
+            cx.notify();
         }
-    }
-
-    fn refresh_display_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(loaded) = &mut self.photo {
-            let next = render_image(
-                loaded.original_srgb.clone(),
-                self.display_profile.as_deref(),
-            );
-            let old = std::mem::replace(&mut loaded.original, next);
-            let _ = window.drop_image(old);
-        }
-        self.refresh_cropped_original(window, cx);
-        self.canvas.invalidate(true, window);
-        self.request_preview(window, cx);
-        self.start_detail(window, cx);
     }
 }
 
 pub(super) fn render_image(
-    image: RgbaImage,
-    display_profile: Option<&DisplayProfile>,
-) -> Arc<RenderImage> {
-    render_prepared_image(prepare_render_image(image, display_profile))
-}
-
-fn prepare_render_image(
     mut image: RgbaImage,
     display_profile: Option<&DisplayProfile>,
-) -> RgbaImage {
+) -> Arc<RenderImage> {
     if let Some(profile) = display_profile {
         profile.apply_rgba(&mut image);
     }
     for pixel in image.pixels_mut() {
         pixel.0.swap(0, 2);
     }
-    image
-}
-
-fn render_prepared_image(image: RgbaImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new(vec![Frame::new(image)]))
 }
 

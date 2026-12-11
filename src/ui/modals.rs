@@ -391,11 +391,12 @@ impl Darkroom {
         cx: &mut Context<Self>,
     ) {
         self.commit_edit_gesture(cx);
-        self.set_compare_held(false, cx);
+        self.compare_held = false;
         self.canvas.stop_drag();
         self.modal_revision += 1;
         self.active_modal = modal;
         window.focus(&self.focus);
+        self.reconcile_preview(window, cx);
         cx.notify();
     }
 
@@ -837,10 +838,10 @@ impl Darkroom {
         if self.export.is_running() {
             return;
         }
-        self.canvas.cancel_running();
         self.export = state;
         self.export_revision += 1;
         let revision = self.export_revision;
+        self.reconcile_preview(window, cx);
         let job = cx.background_executor().spawn(async move { work() });
         cx.notify();
         cx.spawn_in(window, async move |view, cx| {
@@ -869,8 +870,7 @@ impl Darkroom {
                 view.update(cx, |this, cx| {
                     if this.export_revision == revision {
                         this.export = result;
-                        this.start_preview(window, cx);
-                        this.start_detail(window, cx);
+                        this.reconcile_preview(window, cx);
                         cx.notify();
                     }
                 })

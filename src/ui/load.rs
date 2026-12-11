@@ -123,17 +123,16 @@ impl LoadRequest {
                 (photo, path, parameters.input, Some(parameters))
             }
         };
-        let original_srgb = photo.preview(PREVIEW_MAX_SIDE, None);
-        let original = render_image(original_srgb.clone(), None);
+        let original_srgb = Arc::new(photo.preview(PREVIEW_MAX_SIDE, None));
+        let original = render_image((*original_srgb).clone(), None);
         let loaded = LoadedPhoto {
             revision: self.revision,
             path,
             input,
             photo: Arc::new(photo),
             original_srgb,
-            original,
         };
-        Ok(LoadOutcome::Photo(loaded, parameters))
+        Ok(LoadOutcome::Photo(loaded, parameters, original))
     }
 }
 
@@ -141,13 +140,12 @@ pub(super) struct LoadedPhoto {
     pub(super) revision: u64,
     pub(super) path: PathBuf,
     pub(super) photo: Arc<Photo>,
-    pub(super) original_srgb: RgbaImage,
-    pub(super) original: Arc<RenderImage>,
+    pub(super) original_srgb: Arc<RgbaImage>,
     pub(super) input: EditInput,
 }
 
 pub(super) enum LoadOutcome {
-    Photo(LoadedPhoto, Option<EditParameters>),
+    Photo(LoadedPhoto, Option<EditParameters>, Arc<RenderImage>),
     MissingSource(EditRecord),
 }
 
@@ -399,7 +397,7 @@ mod tests {
             if unreadable {
                 std::fs::write(&sidecar, b"invalid JSON").unwrap();
             }
-            let LoadOutcome::Photo(loaded, None) = load(None) else {
+            let LoadOutcome::Photo(loaded, None, _) = load(None) else {
                 panic!("unusable sidecars should fall back to the original");
             };
             assert_eq!(loaded.path, path);
@@ -414,14 +412,14 @@ mod tests {
         .write(&sidecar, true)
         .unwrap();
         assert!(
-            matches!(load(None), LoadOutcome::Photo(_, Some(applied)) if applied == parameters)
+            matches!(load(None), LoadOutcome::Photo(_, Some(applied), _) if applied == parameters)
         );
         let saved = EditParameters {
             effect_seed: 42,
             ..parameters
         };
         assert!(
-            matches!(load(Some(saved)), LoadOutcome::Photo(_, Some(applied)) if applied == saved)
+            matches!(load(Some(saved)), LoadOutcome::Photo(_, Some(applied), _) if applied == saved)
         );
     }
 
@@ -516,7 +514,7 @@ mod tests {
                 }
                 .decode();
                 match (result, expected) {
-                    (Ok(LoadOutcome::Photo(_, Some(parameters))), Ok(crop)) => {
+                    (Ok(LoadOutcome::Photo(_, Some(parameters), _)), Ok(crop)) => {
                         assert_eq!(parameters.crop, crop)
                     }
                     (Err(error), Err(())) => {
@@ -581,7 +579,7 @@ mod tests {
 
         loads.relocate(moved.clone(), record.parameters, now);
         let request = loads.finish(loads.revision()).unwrap();
-        let LoadOutcome::Photo(loaded, Some(parameters)) = request.decode().unwrap() else {
+        let LoadOutcome::Photo(loaded, Some(parameters), _) = request.decode().unwrap() else {
             panic!("expected the relocated photo and recipe");
         };
         assert_eq!(loaded.path, moved);
@@ -722,7 +720,7 @@ mod tests {
         assert!(
             matches!(request.input, LoadInput::InputEncoding(encoding) if encoding == selected)
         );
-        let LoadOutcome::Photo(loaded, None) = request.decode().unwrap() else {
+        let LoadOutcome::Photo(loaded, None, _) = request.decode().unwrap() else {
             panic!("expected the newly interpreted photo");
         };
         assert_eq!(loaded.path, path);

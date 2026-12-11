@@ -643,7 +643,7 @@ impl Darkroom {
                 {
                     window.focus(&self.focus);
                 }
-                self.request_preview(window, cx);
+                self.reconcile_preview(window, cx);
             }
             return;
         }
@@ -660,7 +660,9 @@ impl Darkroom {
             _ => return,
         }
         if self.queue_edit_input(EditInput::Raw(RawWhiteBalance::Custom { kelvin, tint })) {
-            self.refresh_edit_input(window, cx);
+            self.start_edit_input_load(window, cx);
+            self.reconcile_preview(window, cx);
+            cx.notify();
         }
     }
 }

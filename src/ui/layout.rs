@@ -14,6 +14,9 @@ use super::{
     crop::{CropAspect, CropEditor},
     file_name,
     load::LoadInput,
+    preview::{
+        BaseKind, DetailProgress, DetailStatus, Failure, OverviewStatus, PreviewPresentation,
+    },
     white_balance_label,
 };
 use crate::{
@@ -62,6 +65,66 @@ const ACCENT_HOVER: u32 = 0xe6f5be;
 pub(super) const SELECTED: u32 = 0x38412a;
 const SELECTED_LINE: u32 = 0x64754a;
 pub(super) const ERROR: u32 = 0xffac99;
+
+fn preview_failure(label: &str, reason: &Failure) -> String {
+    match reason {
+        Failure::Engine(error) => format!("{label}失败：{error}"),
+        Failure::Render => format!("{label}不可用"),
+        Failure::Interrupted => format!("{label}意外中断"),
+        Failure::MalformedReceipt => format!("{label}结果无效"),
+    }
+}
+
+fn preview_label<Img>(preview: &PreviewPresentation<'_, Img>) -> Option<String> {
+    let overview = match preview.mode {
+        ViewMode::Original => match preview.original {
+            OverviewStatus::Failed(reason) => Some(preview_failure("原图预览", reason)),
+            OverviewStatus::Waiting | OverviewStatus::Running => Some("正在生成原图预览".into()),
+            OverviewStatus::PausedForLoad => Some("原图预览等待照片加载".into()),
+            _ => None,
+        },
+        ViewMode::Processed => {
+            processed_preview_label(preview.processed, preview.base.map(|(kind, _)| kind))
+        }
+    };
+    overview.or_else(|| detail_preview_label(&preview.detail))
+}
+
+fn processed_preview_label(status: OverviewStatus<'_>, base: Option<BaseKind>) -> Option<String> {
+    let action = match status {
+        OverviewStatus::Failed(_) => "成片预览失败",
+        OverviewStatus::PausedForLoad => "成片预览等待照片加载",
+        OverviewStatus::Waiting | OverviewStatus::Running
+            if base == Some(BaseKind::ProcessedFallback) =>
+        {
+            "正在更新成片"
+        }
+        OverviewStatus::Waiting | OverviewStatus::Running => "正在生成成片",
+        _ => return None,
+    };
+    let fallback = match base {
+        Some(BaseKind::ProcessedFallback) => " · 显示上一版成片",
+        Some(BaseKind::DefaultOriginal | BaseKind::TransformedOriginal) => " · 当前显示原图",
+        _ => "",
+    };
+    Some(format!("{action}{fallback}"))
+}
+
+fn detail_preview_label(detail: &DetailProgress<'_>) -> Option<String> {
+    match detail.status {
+        DetailStatus::Rendering => Some(format!(
+            "正在渲染 1∶{} 细节 · {}/{}",
+            detail.stride.unwrap_or(1),
+            detail.ready,
+            detail.total,
+        )),
+        DetailStatus::Failed(reason) => Some(preview_failure("细节预览", reason)),
+        DetailStatus::PausedForLoad => Some("细节预览等待照片加载".into()),
+        DetailStatus::PausedForExport => Some("导出期间暂停细节预览".into()),
+        DetailStatus::Queued => Some("细节预览排队中".into()),
+        _ => None,
+    }
+}
 
 impl Render for Darkroom {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -170,7 +233,7 @@ impl Darkroom {
             }
             cx.stop_propagation();
         } else if key == "space" && !modifiers.modified() && self.photo.is_some() {
-            self.set_compare_held(true, cx);
+            self.set_compare_held(true, window, cx);
             cx.stop_propagation();
         } else if !event.is_held
             && !modifiers.modified()
@@ -209,13 +272,13 @@ impl Darkroom {
         }
     }
 
-    fn key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn key_up(&mut self, event: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_open_dialog() {
             cx.stop_propagation();
             return;
         }
         if event.keystroke.key == "space" {
-            self.set_compare_held(false, cx);
+            self.set_compare_held(false, window, cx);
         }
     }
 
@@ -381,7 +444,7 @@ impl Darkroom {
         let has_photo = self.photo.is_some();
         let editing_crop = self.crop_editor.is_some();
         let can_zoom = has_photo && !editing_crop;
-        let visible_mode = self.visible_mode();
+        let presentation = self.preview.present();
         let compare = segmented_group().children(
             [
                 ("show-original", "原图", ViewMode::Original),
@@ -391,11 +454,11 @@ impl Darkroom {
                 segment_button(
                     id,
                     label,
-                    mode == visible_mode,
+                    mode == presentation.mode,
                     has_photo,
-                    cx.listener(move |this, _, _, cx| {
+                    cx.listener(move |this, _, window, cx| {
                         this.view_mode = mode;
-                        cx.notify();
+                        this.reconcile_preview(window, cx);
                     }),
                 )
             }),
@@ -512,44 +575,7 @@ impl Darkroom {
                 )
                 .on_scroll_wheel(cx.listener(Self::scroll_canvas))
                 .child(self.photo_canvas(cx).size_full());
-            let preview_label: Option<String> =
-                if self.needs_transformed_original() && self.cropped_original.is_none() {
-                    Some(
-                        if self.active_crop().is_some() {
-                            "正在生成裁切预览"
-                        } else {
-                            "正在生成旋转预览"
-                        }
-                        .into(),
-                    )
-                } else {
-                    match (
-                        visible_mode,
-                        self.processed.is_some(),
-                        self.preview_error.is_some(),
-                        self.preview_pending || self.preview_running,
-                    ) {
-                        (ViewMode::Processed, false, true, _) => {
-                            Some("成片不可用 · 当前显示原图".into())
-                        }
-                        (ViewMode::Processed, false, false, _) => {
-                            Some("正在生成成片 · 当前显示原图".into())
-                        }
-                        (ViewMode::Processed, true, true, _) => {
-                            Some("更新失败 · 显示上一版成片".into())
-                        }
-                        (ViewMode::Processed, true, false, true) => Some("正在更新成片".into()),
-                        _ => None,
-                    }
-                };
-            let preview_label = preview_label.or_else(|| {
-                self.loads
-                    .pending()
-                    .is_none()
-                    .then(|| self.canvas_detail_label(visible_mode))
-                    .flatten()
-            });
-            if let Some(label) = preview_label {
+            if let Some(label) = preview_label(&presentation) {
                 canvas = canvas.child(
                     div()
                         .absolute()
@@ -2315,6 +2341,7 @@ impl Darkroom {
     }
 
     fn status_bar(&self, cx: &Context<Self>) -> Div {
+        let preview = self.preview.present();
         let (status, color) = if let Some(error) = &self.load_error {
             (error.clone(), ERROR)
         } else if self.roll_scanning {
@@ -2336,9 +2363,14 @@ impl Darkroom {
                 }
             };
             (status, ACCENT)
-        } else if let Some(error) = &self.preview_error {
-            (error.clone(), ERROR)
-        } else if self.preview_pending || self.preview_running {
+        } else if let OverviewStatus::Failed(reason) = preview.processed {
+            (preview_failure("成片预览", reason), ERROR)
+        } else if let OverviewStatus::Failed(reason) = preview.original {
+            (preview_failure("原图预览", reason), ERROR)
+        } else if matches!(
+            preview.processed,
+            OverviewStatus::Waiting | OverviewStatus::Running
+        ) {
             ("正在更新成片预览…".into(), ACCENT)
         } else if self.photo.is_some() {
             (self.canvas_status(), SECONDARY)
@@ -3306,6 +3338,92 @@ mod tests {
         assert_eq!(
             logo.size(0),
             gpui::size(gpui::DevicePixels(256), gpui::DevicePixels(256))
+        );
+    }
+
+    #[test]
+    fn preview_label_maps_semantic_states_to_localized_copy() {
+        let tiles = std::collections::HashMap::new();
+        let make = |mode, base, original, processed, detail| PreviewPresentation::<u64> {
+            mode,
+            base,
+            tiles: &tiles,
+            original,
+            processed,
+            detail,
+        };
+        let idle = DetailProgress {
+            status: DetailStatus::NotNeeded,
+            ready: 0,
+            total: 0,
+            stride: None,
+        };
+
+        assert_eq!(
+            preview_label(&make(
+                ViewMode::Processed,
+                Some((BaseKind::ProcessedFallback, &1)),
+                OverviewStatus::Ready,
+                OverviewStatus::Running,
+                DetailProgress { ..idle },
+            ))
+            .as_deref(),
+            Some("正在更新成片 · 显示上一版成片"),
+        );
+        assert_eq!(
+            preview_label(&make(
+                ViewMode::Processed,
+                Some((BaseKind::DefaultOriginal, &1)),
+                OverviewStatus::Ready,
+                OverviewStatus::Failed(&Failure::Render),
+                DetailProgress { ..idle },
+            ))
+            .as_deref(),
+            Some("成片预览失败 · 当前显示原图"),
+        );
+        assert_eq!(
+            preview_label(&make(
+                ViewMode::Processed,
+                Some((BaseKind::ProcessedCurrent, &1)),
+                OverviewStatus::Ready,
+                OverviewStatus::Ready,
+                DetailProgress {
+                    status: DetailStatus::Rendering,
+                    ready: 2,
+                    total: 6,
+                    stride: Some(2),
+                },
+            ))
+            .as_deref(),
+            Some("正在渲染 1∶2 细节 · 2/6"),
+        );
+        assert_eq!(
+            preview_label(&make(
+                ViewMode::Processed,
+                Some((BaseKind::ProcessedCurrent, &1)),
+                OverviewStatus::Ready,
+                OverviewStatus::Ready,
+                DetailProgress {
+                    status: DetailStatus::PausedForExport,
+                    ready: 1,
+                    total: 4,
+                    stride: Some(1),
+                },
+            ))
+            .as_deref(),
+            Some("导出期间暂停细节预览"),
+        );
+        let engine_err = Failure::Engine("invalid".into());
+        assert_eq!(
+            preview_label(&make(
+                ViewMode::Original,
+                None,
+                OverviewStatus::Failed(&engine_err),
+                OverviewStatus::Ready,
+                DetailProgress { ..idle },
+            ))
+            .as_deref(),
+            Some("原图预览失败：invalid"),
         );
     }
 }

@@ -1,30 +1,18 @@
 use super::{
-    Darkroom, PREVIEW_MAX_SIDE, ViewMode,
+    Darkroom, PREVIEW_MAX_SIDE,
     crop::{CropDrag, CropHandle, hit_test},
     layout::ACCENT,
-    prepare_render_image, render_prepared_image,
+    preview::Tile,
 };
-use crate::{
-    engine::{Engine, Settings},
-    photo::{CropRect, PreviewRegion},
-};
+use crate::photo::{CropRect, PreviewRegion};
 use gpui::{
     App, BorderStyle, Bounds, ContentMask, Context, Corners, CursorStyle, DispatchPhase,
     MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, ScrollDelta,
     ScrollWheelEvent, Window, canvas, fill, outline, point, px, rgb, rgba, size,
 };
-use image::RgbaImage;
-use std::{
-    collections::{HashMap, HashSet},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::sync::Arc;
 
-const TILE_SIDE: u32 = 256;
-// Publish a portion of the viewport at a time, even when diffusion benefits from batching.
-const MAX_DETAIL_BATCH_TILES: usize = 12;
+pub(super) const TILE_SIDE: u32 = 256;
 const MAX_ZOOM: f64 = 8.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -244,15 +232,8 @@ fn device_bounds(origin: [f64; 2], extent: [f64; 2], dpi: f32) -> Bounds<Pixels>
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-struct Tile {
-    x: u32,
-    y: u32,
-    stride: u32,
-}
-
 impl Tile {
-    fn region(self, source: [u32; 2]) -> PreviewRegion {
+    pub(super) fn region(self, source: [u32; 2]) -> PreviewRegion {
         let [x, y] = [self.x, self.y].map(|tile| tile * TILE_SIDE);
         let [width, height] =
             [0, 1].map(|axis| (source[axis].div_ceil(self.stride) - [x, y][axis]).min(TILE_SIDE));
@@ -283,185 +264,14 @@ impl Tile {
     }
 }
 
-struct DetailJob {
-    tiles: Vec<Tile>,
-    mode: ViewMode,
-    input_revision: u64,
-    preview_revision: u64,
-    display_profile_revision: u64,
-    cancelled: Arc<AtomicBool>,
-}
-
-impl DetailJob {
-    fn is_current(
-        &self,
-        visible: &[Tile],
-        input_revision: u64,
-        preview_revision: u64,
-        display_profile_revision: u64,
-    ) -> bool {
-        !self.cancelled.load(Ordering::Relaxed)
-            && self.input_revision == input_revision
-            && self.display_profile_revision == display_profile_revision
-            && (self.mode == ViewMode::Original || self.preview_revision == preview_revision)
-            && self.has_visible_tile(visible)
-    }
-
-    fn has_visible_tile(&self, visible: &[Tile]) -> bool {
-        self.tiles.iter().any(|tile| visible.contains(tile))
-    }
-}
-
 #[derive(Default)]
 pub(super) struct CanvasState {
     viewport: Option<Viewport>,
     framing: Framing,
     drag: Option<Point<Pixels>>,
-    visible: Vec<Tile>,
-    original: HashMap<Tile, Arc<RenderImage>>,
-    processed: HashMap<Tile, Arc<RenderImage>>,
-    running: Option<DetailJob>,
-    detail_failed: HashSet<ViewMode>,
-    engine: Option<(Settings, u64, u64, Arc<Engine>)>,
 }
 
 impl CanvasState {
-    pub(super) fn cancel_running(&self) {
-        if let Some(job) = &self.running {
-            job.cancelled.store(true, Ordering::Relaxed);
-        }
-    }
-
-    fn images(&self, mode: ViewMode) -> &HashMap<Tile, Arc<RenderImage>> {
-        match mode {
-            ViewMode::Original => &self.original,
-            ViewMode::Processed => &self.processed,
-        }
-    }
-
-    pub(super) fn cached_engine(
-        &self,
-        settings: Settings,
-        seed: u64,
-        auto_exposure_ev: f64,
-    ) -> Option<Arc<Engine>> {
-        let auto_ev_bits = (auto_exposure_ev + 0.0).to_bits();
-        self.engine
-            .as_ref()
-            .filter(|(cached, cached_seed, cached_auto_ev, _)| {
-                *cached == settings && *cached_seed == seed && *cached_auto_ev == auto_ev_bits
-            })
-            .map(|(_, _, _, engine)| Arc::clone(engine))
-    }
-
-    pub(super) fn cache_engine(
-        &mut self,
-        settings: Settings,
-        seed: u64,
-        auto_exposure_ev: f64,
-        engine: Arc<Engine>,
-    ) {
-        self.engine = Some((settings, seed, (auto_exposure_ev + 0.0).to_bits(), engine));
-    }
-
-    pub(super) fn invalidate(&mut self, all: bool, window: &mut Window) {
-        if let Some(job) = &self.running
-            && (all || job.mode == ViewMode::Processed)
-        {
-            job.cancelled.store(true, Ordering::Relaxed);
-        }
-        self.detail_failed.remove(&ViewMode::Processed);
-        for (_, image) in self.processed.drain() {
-            let _ = window.drop_image(image);
-        }
-        if all {
-            self.detail_failed.remove(&ViewMode::Original);
-            for (_, image) in self.original.drain() {
-                let _ = window.drop_image(image);
-            }
-        }
-    }
-
-    fn reconcile(&mut self, geometry: Option<Geometry>, window: &mut Window) {
-        let visible = geometry.map_or_else(Vec::new, Geometry::tiles);
-        if self.visible != visible {
-            self.detail_failed.clear();
-            self.visible = visible;
-        }
-        if let Some(job) = &self.running
-            && !job.has_visible_tile(&self.visible)
-        {
-            job.cancelled.store(true, Ordering::Relaxed);
-        }
-        for images in [&mut self.original, &mut self.processed] {
-            images.retain(|tile, image| {
-                let keep = self.visible.contains(tile);
-                if !keep {
-                    let _ = window.drop_image(image.clone());
-                }
-                keep
-            });
-        }
-        if let Some(geometry) = geometry
-            && let Framing::Zoom { scale, .. } = self.framing
-        {
-            self.framing = Framing::Zoom {
-                scale,
-                center: geometry.center,
-            };
-        }
-    }
-
-    fn missing_tiles(&self, mode: ViewMode) -> impl Iterator<Item = Tile> + '_ {
-        let failed = self.detail_failed.contains(&mode);
-        self.visible
-            .iter()
-            .copied()
-            .filter(move |tile| !failed && !self.images(mode).contains_key(tile))
-    }
-
-    fn finish_detail(
-        &mut self,
-        result: Option<Vec<RgbaImage>>,
-        input_revision: Option<u64>,
-        preview_revision: u64,
-        display_profile_revision: u64,
-    ) -> bool {
-        let active = self.running.take().expect("active detail job");
-        if !input_revision.is_some_and(|revision| {
-            active.is_current(
-                &self.visible,
-                revision,
-                preview_revision,
-                display_profile_revision,
-            )
-        }) {
-            return false;
-        }
-        if let Some(result) = result {
-            let images = match active.mode {
-                ViewMode::Original => &mut self.original,
-                ViewMode::Processed => &mut self.processed,
-            };
-            for (tile, image) in active.tiles.into_iter().zip(result) {
-                if self.visible.contains(&tile) {
-                    images.insert(tile, render_prepared_image(image));
-                }
-            }
-        } else if active.tiles.iter().all(|tile| self.visible.contains(tile)) {
-            // Retrying the same failed job cannot advance detail progress.
-            self.detail_failed.insert(active.mode);
-        }
-        true
-    }
-
-    fn detail_label(&self, mode: ViewMode) -> Option<String> {
-        if self.detail_failed.contains(&mode) {
-            return Some("细节预览不可用 · 显示已有预览".into());
-        }
-        tile_progress(&self.visible, self.images(mode)).map(detail_progress_label)
-    }
-
     pub(super) fn stop_drag(&mut self) -> bool {
         self.drag.take().is_some()
     }
@@ -470,22 +280,6 @@ impl CanvasState {
         self.framing = Framing::Fit;
         self.stop_drag();
     }
-}
-
-fn tile_progress<T>(visible: &[Tile], cached: &HashMap<Tile, T>) -> Option<(usize, usize)> {
-    let total = visible.len();
-    if total == 0 {
-        return None;
-    }
-    let ready = visible
-        .iter()
-        .filter(|tile| cached.contains_key(tile))
-        .count();
-    (ready < total).then_some((ready, total))
-}
-
-fn detail_progress_label((done, total): (usize, usize)) -> String {
-    format!("正在渲染 1∶1 细节 · {done}/{total}")
 }
 
 impl Darkroom {
@@ -518,8 +312,9 @@ impl Darkroom {
         format!("{mode}{:.1}%", scale * 100.0)
     }
 
-    pub(super) fn canvas_detail_label(&self, mode: ViewMode) -> Option<String> {
-        self.canvas.detail_label(mode)
+    pub(super) fn visible_tiles(&self) -> Vec<Tile> {
+        self.current_geometry()
+            .map_or_else(Vec::new, Geometry::tiles)
     }
 
     pub(super) fn fit_canvas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -711,134 +506,8 @@ impl Darkroom {
     }
 
     pub(super) fn update_canvas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let geometry = self.current_geometry();
-        self.canvas.reconcile(geometry, window);
-        self.start_detail(window, cx);
+        self.reconcile_preview(window, cx);
         cx.notify();
-    }
-
-    pub(super) fn start_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.canvas.running.is_some()
-            || self.loads.pending().is_some()
-            || self.export.is_running()
-        {
-            return;
-        }
-        let Some(loaded) = &self.photo else { return };
-        let modes = [ViewMode::Original, ViewMode::Processed];
-        let Some((mode, next_tile)) = modes.into_iter().find_map(|mode| {
-            if mode == ViewMode::Processed
-                && (self.preview_running || self.preview_pending || self.preview_error.is_some())
-            {
-                return None;
-            }
-            self.canvas
-                .missing_tiles(mode)
-                .next()
-                .map(|tile| (mode, tile))
-        }) else {
-            return;
-        };
-        let photo = loaded.photo.clone();
-        let input_revision = loaded.revision;
-        let engine = if mode == ViewMode::Processed {
-            let settings = self.settings;
-            let seed = self.effect_seed;
-            let auto_exposure_ev = self.effective_auto_exposure_ev();
-            if let Some(engine) = self.canvas.cached_engine(settings, seed, auto_exposure_ev) {
-                Some(engine)
-            } else {
-                match Engine::new_with_exposure(settings, seed, auto_exposure_ev) {
-                    Ok(engine) => {
-                        let engine = Arc::new(engine);
-                        self.canvas.cache_engine(
-                            settings,
-                            seed,
-                            auto_exposure_ev,
-                            Arc::clone(&engine),
-                        );
-                        Some(engine)
-                    }
-                    Err(error) => {
-                        self.preview_error = Some(format!("细节预览失败：{error}"));
-                        cx.notify();
-                        return;
-                    }
-                }
-            }
-        } else {
-            None
-        };
-        let rotation = self.active_rotation();
-        let crop = self.active_crop();
-        let display_profile = self.display_profile.clone();
-        let rect = crop.unwrap_or_else(|| photo.rotated_full_rect(rotation));
-        let tiles = if engine.as_ref().is_some_and(|engine| {
-            photo.prefers_preview_batch(rotation, rect, next_tile.stride, engine, TILE_SIDE)
-        }) {
-            self.canvas
-                .missing_tiles(mode)
-                .take(MAX_DETAIL_BATCH_TILES)
-                .collect()
-        } else {
-            vec![next_tile]
-        };
-        let regions: Vec<_> = tiles
-            .iter()
-            .map(|tile| tile.region([rect.width, rect.height]))
-            .collect();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        self.canvas.running = Some(DetailJob {
-            tiles,
-            mode,
-            input_revision,
-            preview_revision: self.preview_revision,
-            display_profile_revision: self.display_profile_revision,
-            cancelled: cancelled.clone(),
-        });
-        let job = cx.background_executor().spawn(async move {
-            let images = if let [region] = regions.as_slice() {
-                vec![photo.preview_region(
-                    rotation,
-                    crop,
-                    *region,
-                    engine.as_deref(),
-                    &cancelled,
-                )?]
-            } else {
-                photo.preview_regions_batch(
-                    rotation,
-                    crop,
-                    &regions,
-                    engine.as_deref(),
-                    &cancelled,
-                )?
-            };
-            images
-                .into_iter()
-                .map(|image| {
-                    (!cancelled.load(Ordering::Relaxed))
-                        .then(|| prepare_render_image(image, display_profile.as_deref()))
-                })
-                .collect::<Option<Vec<_>>>()
-        });
-        cx.spawn_in(window, async move |view, cx| {
-            let result = job.await;
-            let _ = cx.update(|window, cx| {
-                view.update(cx, |this, cx| {
-                    if this.canvas.finish_detail(
-                        result,
-                        this.photo.as_ref().map(|loaded| loaded.revision),
-                        this.preview_revision,
-                        this.display_profile_revision,
-                    ) {
-                        cx.notify();
-                    }
-                    this.start_detail(window, cx);
-                })
-            });
-        })
-        .detach();
     }
 
     pub(super) fn photo_canvas(&self, cx: &Context<Self>) -> gpui::Canvas<Viewport> {
@@ -896,30 +565,18 @@ impl Darkroom {
     }
 
     fn paint_photo(&self, viewport: Viewport, window: &mut Window) {
-        let Some(loaded) = &self.photo else { return };
         let Some(frame) = self.geometry(viewport) else {
             return;
         };
-        let visible = self.visible_mode();
-        // Use the same transform for the overview and both sets of detail tiles.
-        let original = if self.needs_transformed_original() {
-            self.cropped_original.as_ref()
-        } else {
-            Some(&loaded.original)
-        };
-        let overview = match visible {
-            ViewMode::Original => original,
-            ViewMode::Processed => self.processed.as_ref().or(original),
-        };
+        let presentation = self.preview.present();
         let bounds = frame.bounds([0.0; 2], frame.source.map(f64::from));
         let clip = device_bounds(viewport.left, viewport.size, viewport.dpi);
         window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
-            if let Some(overview) = overview {
+            if let Some((_, overview)) = presentation.base {
                 let _ = window.paint_image(bounds, Corners::default(), overview.clone(), 0, false);
             }
-            let tiles = self.canvas.images(visible);
             for tile in frame.tiles() {
-                if let Some(image) = tiles.get(&tile) {
+                if let Some(image) = presentation.tiles.get(&tile) {
                     tile.paint(frame, image, window);
                 }
             }
@@ -1090,121 +747,5 @@ mod tests {
         assert!(edge.tiles().contains(&corner));
         let region = corner.region(source);
         assert_eq!((region.width, region.height), (4, 4));
-    }
-
-    #[test]
-    fn obsolete_detail_cannot_be_accepted_after_edits_navigation_or_a_load() {
-        let tile = Tile {
-            x: 2,
-            y: 1,
-            stride: 1,
-        };
-        let other = Tile { x: 3, ..tile };
-        let mut job = DetailJob {
-            tiles: vec![tile, other],
-            mode: ViewMode::Processed,
-            input_revision: 3,
-            preview_revision: 4,
-            display_profile_revision: 2,
-            cancelled: Arc::new(AtomicBool::new(false)),
-        };
-        assert!(job.is_current(&[tile], 3, 4, 2));
-        assert!(job.is_current(&[other], 3, 4, 2));
-        assert!(!job.is_current(&[tile], 3, 5, 2));
-        assert!(!job.is_current(&[tile], 4, 4, 2));
-        assert!(!job.is_current(&[tile], 3, 4, 3));
-        assert!(!job.is_current(&[], 3, 4, 2));
-        assert!(!job.is_current(&[Tile { stride: 2, ..tile }], 3, 4, 2));
-        job.mode = ViewMode::Original;
-        assert!(job.is_current(&[tile], 3, 5, 2));
-        assert!(!job.is_current(&[tile], 4, 4, 2));
-        assert!(!job.is_current(&[tile], 3, 5, 3));
-        job.cancelled.store(true, Ordering::Relaxed);
-        assert!(!job.is_current(&[tile], 3, 4, 2));
-    }
-
-    #[test]
-    fn failed_detail_mode_does_not_reschedule_or_show_pending_progress() {
-        let tile = Tile {
-            x: 0,
-            y: 0,
-            stride: 1,
-        };
-        let detail_job = |cancelled| DetailJob {
-            tiles: vec![tile],
-            mode: ViewMode::Processed,
-            input_revision: 3,
-            preview_revision: 4,
-            display_profile_revision: 2,
-            cancelled: Arc::new(AtomicBool::new(cancelled)),
-        };
-        let mut canvas = CanvasState {
-            visible: vec![tile],
-            ..CanvasState::default()
-        };
-        canvas.running = Some(detail_job(true));
-        assert!(!canvas.finish_detail(None, Some(3), 4, 2));
-        canvas.running = Some(detail_job(false));
-        assert!(!canvas.finish_detail(None, Some(3), 5, 2));
-        assert!(canvas.missing_tiles(ViewMode::Processed).next().is_some());
-        canvas.running = Some(detail_job(false));
-        assert!(canvas.finish_detail(None, Some(3), 4, 2));
-        assert!(canvas.running.is_none());
-        assert!(canvas.missing_tiles(ViewMode::Processed).next().is_none());
-        assert!(canvas.missing_tiles(ViewMode::Original).next().is_some());
-        assert_eq!(
-            canvas.detail_label(ViewMode::Processed).as_deref(),
-            Some("细节预览不可用 · 显示已有预览"),
-        );
-    }
-
-    #[test]
-    fn detail_tile_progress_counts_ready_visible_tiles_and_formats_label() {
-        let tiles = [
-            Tile {
-                x: 0,
-                y: 0,
-                stride: 1,
-            },
-            Tile {
-                x: 1,
-                y: 0,
-                stride: 1,
-            },
-            Tile {
-                x: 0,
-                y: 1,
-                stride: 1,
-            },
-            Tile {
-                x: 1,
-                y: 1,
-                stride: 1,
-            },
-        ];
-        let mut cached: HashMap<Tile, ()> = HashMap::new();
-        assert_eq!(tile_progress(&[], &cached), None);
-        assert_eq!(tile_progress(&tiles, &cached), Some((0, 4)));
-        assert_eq!(detail_progress_label((0, 4)), "正在渲染 1∶1 细节 · 0/4");
-
-        // Stale tiles outside the visible set do not inflate the ready count.
-        cached.insert(
-            Tile {
-                x: 9,
-                y: 9,
-                stride: 1,
-            },
-            (),
-        );
-        assert_eq!(tile_progress(&tiles, &cached), Some((0, 4)));
-
-        cached.insert(tiles[0], ());
-        cached.insert(tiles[2], ());
-        assert_eq!(tile_progress(&tiles, &cached), Some((2, 4)));
-        assert_eq!(detail_progress_label((2, 4)), "正在渲染 1∶1 细节 · 2/4");
-
-        cached.insert(tiles[1], ());
-        cached.insert(tiles[3], ());
-        assert_eq!(tile_progress(&tiles, &cached), None);
     }
 }

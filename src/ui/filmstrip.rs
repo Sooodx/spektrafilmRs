@@ -5,6 +5,7 @@ use super::{
         button, segment_button, segmented_group,
     },
     load::LoadInput,
+    preview::ThumbnailTarget,
     render_image,
 };
 use crate::{
@@ -330,7 +331,7 @@ impl Darkroom {
 
     pub(super) fn open_roll(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_edit_gesture(cx);
-        self.close_roll(window, cx);
+        self.detach_roll(window);
         self.roll_revision += 1;
         let revision = self.roll_revision;
         self.roll_scanning = true;
@@ -360,51 +361,40 @@ impl Darkroom {
                     match result {
                         Ok((roll, warning)) => {
                             this.crop_editor = None;
-                            this.clear_roll_workspace(window);
+                            this.clear_roll_workspace();
                             this.roll = Some(RollSession::new(roll, revision, warning));
                             this.queue_selected_frame(Instant::now(), window, cx);
                         }
                         Err(error) => {
                             this.load_error = Some(error);
-                            this.start_preview(window, cx);
-                            this.start_detail(window, cx);
                         }
                     }
+                    this.reconcile_preview(window, cx);
                     cx.notify();
                 })
             });
         })
         .detach();
+        self.reconcile_preview(window, cx);
         cx.notify();
     }
 
-    fn clear_roll_workspace(&mut self, window: &mut Window) {
+    fn clear_roll_workspace(&mut self) {
         self.photo_session += 1;
         self.canvas.reset_framing();
-        self.canvas.invalidate(true, window);
-        if let Some(loaded) = self.photo.take() {
-            let _ = window.drop_image(loaded.original);
-        }
-        for image in self
-            .processed
-            .take()
-            .into_iter()
-            .chain(self.cropped_original.take())
-        {
-            let _ = window.drop_image(image);
-        }
-        self.preview_revision += 1;
-        if let Some(cancelled) = &self.preview_cancel {
-            cancelled.store(true, Ordering::Relaxed);
-        }
-        self.preview_pending = false;
-        self.preview_error = None;
+        self.photo = None;
         self.rotation = crate::photo::Rotation::None;
         self.crop = None;
         self.metered_ev = None;
     }
 
-    pub(super) fn close_roll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn close_roll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.detach_roll(window);
+        self.reconcile_preview(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn detach_roll(&mut self, window: &mut Window) {
         if self.roll.is_none() && !self.roll_scanning {
             return;
         }
@@ -423,9 +413,6 @@ impl Darkroom {
             self.loads.cancel();
         }
         self.load_error = None;
-        self.start_preview(window, cx);
-        self.start_detail(window, cx);
-        cx.notify();
     }
 
     pub(super) fn roll_frame_index(&self, path: &Path) -> Option<usize> {
@@ -544,6 +531,7 @@ impl Darkroom {
             self.queue_selected_frame(ready_at, window, cx);
         }
         self.load_error = None;
+        self.reconcile_preview(window, cx);
         cx.notify();
     }
 
@@ -576,8 +564,6 @@ impl Darkroom {
         {
             // The user stepped back before a different frame could replace the canvas.
             self.loads.cancel();
-            self.start_preview(window, cx);
-            self.start_detail(window, cx);
             return;
         }
         self.load_error = None;
@@ -776,25 +762,31 @@ impl Darkroom {
         cx.notify();
     }
 
-    pub(super) fn preview_thumb_target(&self, path: &Path) -> Option<(u64, PathBuf)> {
+    pub(super) fn preview_thumb_target(&self, path: &Path) -> Option<ThumbnailTarget> {
         let session = self.roll.as_ref()?;
         (self.crop_editor.is_none()
             && session
                 .active_frame()
                 .is_some_and(|frame| frame.path == path))
-        .then(|| (session.revision, path.to_owned()))
+        .then(|| ThumbnailTarget {
+            roll_revision: session.revision,
+            path: path.to_owned(),
+        })
     }
 
     pub(super) fn store_preview_thumb(
         &mut self,
-        (revision, path): (u64, PathBuf),
+        ThumbnailTarget {
+            roll_revision,
+            path,
+        }: ThumbnailTarget,
         image: Arc<RenderImage>,
         window: &mut Window,
     ) {
         if let Some(session) = self
             .roll
             .as_mut()
-            .filter(|session| session.revision == revision)
+            .filter(|session| session.revision == roll_revision)
             && let Some(old) = session.thumbs.insert(path, image, true)
         {
             let _ = window.drop_image(old);
