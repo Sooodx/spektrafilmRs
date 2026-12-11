@@ -39,8 +39,8 @@ impl Darkroom {
         cx: &mut Context<Self>,
     ) {
         let scene = self
-            .photo
-            .as_ref()
+            .session
+            .photo()
             .zip(self.active_rect())
             .map(|(loaded, rect)| Scene {
                 source: loaded.revision,
@@ -54,17 +54,17 @@ impl Darkroom {
             scene,
             active_display_epoch: self.active_display_epoch,
             recipe: Recipe::new(
-                self.settings,
-                self.effect_seed,
-                self.effective_auto_exposure_ev(),
+                self.session.settings(),
+                self.session.effect_seed(),
+                self.session.effective_auto_exposure_ev(),
             ),
             visible: self.visible_tiles(),
             mode: self.visible_mode(),
-            load_pending: self.loads.pending().is_some(),
+            load_pending: self.session.load_pending(),
             exporting: self.export.is_running(),
             thumbnail_target: self
-                .photo
-                .as_ref()
+                .session
+                .photo()
                 .and_then(|loaded| self.preview_thumb_target(&loaded.path)),
         };
         self.dispatch_preview(
@@ -94,8 +94,8 @@ impl Darkroom {
         }
         for job in work {
             let source = self
-                .photo
-                .as_ref()
+                .session
+                .photo()
                 .filter(|loaded| loaded.revision == job.scene.source)
                 .map(|loaded| (loaded.photo.clone(), loaded.original_srgb.clone()));
             let profile = self.display_profile.clone();

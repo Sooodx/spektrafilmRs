@@ -13,7 +13,6 @@ use super::{
     Darkroom, EditSaveState, ExportFormat, PresetState, ViewMode,
     crop::{CropAspect, CropEditor},
     file_name,
-    load::LoadInput,
     preview::{
         BaseKind, DetailProgress, DetailStatus, Failure, OverviewStatus, PreviewPresentation,
     },
@@ -149,8 +148,7 @@ impl Render for Darkroom {
                 if let [path] = paths.paths() {
                     this.load(path.clone(), window, cx);
                 } else if !paths.paths().is_empty() {
-                    this.load_error = Some("一次只能打开一个文件或目录".into());
-                    cx.notify();
+                    this.set_load_error(Some("一次只能打开一个文件或目录".into()), window, cx);
                 }
             }))
             .child(self.toolbar(cx))
@@ -191,7 +189,7 @@ impl Darkroom {
             cx.stop_propagation();
             return;
         }
-        if self.crop_editor.is_none() && self.roll.is_some() && !modifiers.modified() {
+        if self.crop_editor.is_none() && self.session.roll().is_some() && !modifiers.modified() {
             match key {
                 "left" => self.step_roll(false, window, cx),
                 "right" => self.step_roll(true, window, cx),
@@ -222,9 +220,9 @@ impl Darkroom {
             }
         }
         if key == "tab" {
-            self.commit_edit_gesture(cx);
+            self.commit_edit_gesture(window, cx);
         }
-        let can_zoom = self.photo.is_some() && self.crop_editor.is_none();
+        let can_zoom = self.session.photo().is_some() && self.crop_editor.is_none();
         if key == "tab" && !modifiers.control && !modifiers.alt && !modifiers.platform {
             if modifiers.shift {
                 window.focus_prev();
@@ -232,7 +230,7 @@ impl Darkroom {
                 window.focus_next();
             }
             cx.stop_propagation();
-        } else if key == "space" && !modifiers.modified() && self.photo.is_some() {
+        } else if key == "space" && !modifiers.modified() && self.session.photo().is_some() {
             self.set_compare_held(true, window, cx);
             cx.stop_propagation();
         } else if !event.is_held
@@ -412,11 +410,11 @@ impl Darkroom {
     }
 
     fn workspace(&self, cx: &Context<Self>) -> Div {
-        let (title, detail) = match &self.photo {
+        let (title, detail) = match self.session.photo() {
             Some(loaded) => {
                 let [orig_width, orig_height] = [loaded.photo.width(), loaded.photo.height()];
-                let (width, height) = loaded.photo.rotated_dimensions(self.rotation);
-                let dimensions = self.crop.map_or_else(
+                let (width, height) = loaded.photo.rotated_dimensions(self.session.rotation());
+                let dimensions = self.session.crop().map_or_else(
                     || format!("{width} × {height} 像素"),
                     |rect| {
                         format!(
@@ -425,8 +423,8 @@ impl Darkroom {
                         )
                     },
                 );
-                let rotation_note = if self.rotation != Rotation::None {
-                    format!(" · 旋转 {}°", self.rotation.degrees())
+                let rotation_note = if self.session.rotation() != Rotation::None {
+                    format!(" · 旋转 {}°", self.session.rotation().degrees())
                 } else {
                     String::new()
                 };
@@ -441,7 +439,7 @@ impl Darkroom {
             }
             None => ("照片预览".into(), "适应窗口".into()),
         };
-        let has_photo = self.photo.is_some();
+        let has_photo = self.session.photo().is_some();
         let editing_crop = self.crop_editor.is_some();
         let can_zoom = has_photo && !editing_crop;
         let presentation = self.preview.present();
@@ -592,7 +590,7 @@ impl Darkroom {
                 );
             }
         } else {
-            let loading = self.loads.pending().is_some();
+            let loading = self.session.load_pending();
             canvas = canvas.child(
                 div()
                     .flex()
@@ -673,7 +671,7 @@ impl Darkroom {
                     ))
                     .child(segment_button(
                         "inspector-tab-crop",
-                        crop_tab_label(self.crop.is_some(), self.rotation),
+                        crop_tab_label(self.session.crop().is_some(), self.session.rotation()),
                         editing_crop,
                         self.can_edit_crop(),
                         cx.listener(|this, _, window, cx| {
@@ -734,7 +732,7 @@ impl Darkroom {
                     .track_scroll(scroll)
                     .child(body),
             )
-            .when(self.roll_frame_unsettled(), |panel| {
+            .when(self.session.roll_frame_unsettled(), |panel| {
                 panel
                     .relative()
                     .child(div().absolute().inset_0().occlude().bg(rgba(0x1c1d1a50)))
@@ -743,7 +741,7 @@ impl Darkroom {
 
     fn crop_inspector(&self, editor: &CropEditor, cx: &Context<Self>) -> Div {
         let enabled = self.can_edit_crop();
-        let can_swap = self.photo.as_ref().is_some_and(|loaded| {
+        let can_swap = self.session.photo().is_some_and(|loaded| {
             let (width, height) = loaded.photo.rotated_dimensions(editor.rotation);
             editor.can_swap([width, height])
         });
@@ -758,7 +756,9 @@ impl Darkroom {
                 },
                 enabled,
                 cx.listener(move |this, _, _, cx| {
-                    if let (Some(loaded), Some(editor)) = (&this.photo, &mut this.crop_editor) {
+                    if let (Some(loaded), Some(editor)) =
+                        (this.session.photo(), &mut this.crop_editor)
+                    {
                         let (width, height) = loaded.photo.rotated_dimensions(editor.rotation);
                         editor.select_aspect(aspect, [width, height]);
                         cx.notify();
@@ -794,7 +794,7 @@ impl Darkroom {
                             .text_color(rgb(TEXT))
                             .child(crop_composition_summary(editor.draft, editor.rotation)),
                     )
-                    .children(self.photo.as_ref().map(|loaded| {
+                    .children(self.session.photo().map(|loaded| {
                         div().text_xs().text_color(rgb(MUTED)).child(format!(
                             "原图 {} × {} 像素",
                             loaded.photo.width(),
@@ -824,7 +824,7 @@ impl Darkroom {
                                     enabled && can_swap,
                                     cx.listener(|this, _, _, cx| {
                                         if let (Some(loaded), Some(editor)) =
-                                            (&this.photo, &mut this.crop_editor)
+                                            (this.session.photo(), &mut this.crop_editor)
                                         {
                                             let (width, height) =
                                                 loaded.photo.rotated_dimensions(editor.rotation);
@@ -938,7 +938,7 @@ impl Darkroom {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let printing = self.settings.output_path == OutputPath::Print;
+        let printing = self.session.settings().output_path == OutputPath::Print;
         let camera = self.adjustment(Adjustment::Camera, true, scroll, window, cx);
         let [print, yellow, magenta] = [Adjustment::Print, Adjustment::Yellow, Adjustment::Magenta]
             .map(|adjustment| self.adjustment(adjustment, printing, scroll, window, cx));
@@ -950,7 +950,7 @@ impl Darkroom {
             segment_button(
                 id,
                 label,
-                self.settings.output_path == path,
+                self.session.settings().output_path == path,
                 true,
                 cx.listener(move |this, _, window, cx| this.select_output_path(path, window, cx)),
             )
@@ -992,7 +992,7 @@ impl Darkroom {
             )
         });
 
-        let active_film = &FILM_INFOS[self.settings.film];
+        let active_film = &FILM_INFOS[self.session.settings().film];
         let film_tabs = FilmCategory::ALL.map(|category| {
             let count = film_indices(category, &FILM_INFOS).len();
             category_tab(
@@ -1012,7 +1012,7 @@ impl Darkroom {
                     ("film", index),
                     film.name,
                     film.tag,
-                    self.settings.film == index,
+                    self.session.settings().film == index,
                     true,
                     cx.listener(move |this, _, window, cx| {
                         this.select_material(false, index, window, cx)
@@ -1020,7 +1020,7 @@ impl Darkroom {
                 )
             })
             .collect();
-        let active_paper = &PAPER_INFOS[self.settings.paper];
+        let active_paper = &PAPER_INFOS[self.session.settings().paper];
         let paper_tabs = PaperCategory::ALL.map(|category| {
             let count = paper_indices(category, &PAPER_INFOS).len();
             category_tab(
@@ -1040,7 +1040,7 @@ impl Darkroom {
                     ("paper", index),
                     paper.name,
                     paper.tag,
-                    self.settings.paper == index,
+                    self.session.settings().paper == index,
                     printing,
                     cx.listener(move |this, _, window, cx| {
                         this.select_material(true, index, window, cx)
@@ -1083,7 +1083,8 @@ impl Darkroom {
                 group("输出路径")
                     .child(segmented_group().children(paths))
                     .when(
-                        printing && FILM_INFOS[self.settings.film].kind == FilmKind::Positive,
+                        printing
+                            && FILM_INFOS[self.session.settings().film].kind == FilmKind::Positive,
                         |group| {
                             group
                                 .child(inspector_note("反转片印相会呈反相，常规观看请使用胶片直扫"))
@@ -1130,13 +1131,13 @@ impl Darkroom {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        if let Some(loaded) = &self.photo
+        if let Some(loaded) = self.session.photo()
             && let EditInput::Raw(applied) = loaded.input
             && let Some(metadata) = loaded.photo.raw_metadata()
         {
-            let selected = self.loads.white_balance(applied);
-            let enabled = self.loads.accepts_photo_edit();
-            let (kelvin, tint) = self.custom_white_balance();
+            let selected = self.session.raw_white_balance().unwrap_or(applied);
+            let enabled = self.session.accepts_photo_edit();
+            let (kelvin, tint) = self.session.custom_white_balance();
             let options = [
                 ("相机", RawWhiteBalance::Camera),
                 ("日光", RawWhiteBalance::Daylight),
@@ -1195,14 +1196,11 @@ impl Darkroom {
         .into_iter()
         .enumerate()
         .map(|(index, encoding)| {
-            let enabled = self
-                .loads
-                .pending()
-                .is_none_or(|request| request.selectable_encoding().is_some());
+            let enabled = self.session.can_select_encoding();
             button(
                 ("encoding", index),
                 encoding.label(),
-                if self.selected_encoding() == encoding {
+                if self.session.selected_encoding() == encoding {
                     ButtonStyle::Selected
                 } else {
                     ButtonStyle::Normal
@@ -1214,8 +1212,8 @@ impl Darkroom {
             .justify_start()
         });
         let exif_summary = self
-            .photo
-            .as_ref()
+            .session
+            .photo()
             .and_then(|loaded| loaded.photo.exif_summary());
         group("无 ICC 时的输入色彩")
             .children(
@@ -1240,9 +1238,9 @@ impl Darkroom {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let preflash = self.settings.preflash;
-        let morph = self.settings.print_curve_morph;
-        let output_path = self.settings.output_path;
+        let preflash = self.session.settings().preflash;
+        let morph = self.session.settings().print_curve_morph;
+        let output_path = self.session.settings().output_path;
         let summary = print_advanced_status_summary(preflash, morph, output_path);
         let header = collapsible_group(
             "toggle-print-advanced-group",
@@ -1434,8 +1432,8 @@ impl Darkroom {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let spatial = self.settings.spatial;
-        let output_path = self.settings.output_path;
+        let spatial = self.session.settings().spatial;
+        let output_path = self.session.settings().output_path;
         let summary = spatial_status_summary(spatial, output_path);
         let header = collapsible_group(
             "toggle-spatial-group",
@@ -1731,7 +1729,7 @@ impl Darkroom {
                                 .truncate()
                                 .text_xs()
                                 .text_color(rgb(MUTED))
-                                .child(format_effect_seed(self.effect_seed)),
+                                .child(format_effect_seed(self.session.effect_seed())),
                         )
                         .child(
                             button(
@@ -1887,8 +1885,8 @@ impl Darkroom {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let scanner = self.settings.scanner;
-        let output_path = self.settings.output_path;
+        let scanner = self.session.settings().scanner;
+        let output_path = self.session.settings().output_path;
         let film_kind = active_film.kind;
         let summary = scanner_status_summary(scanner, output_path, film_kind);
         let header = collapsible_group(
@@ -2044,8 +2042,11 @@ impl Darkroom {
     }
 
     fn light_meter_controls(&self, cx: &Context<Self>) -> Div {
-        let auto_exposure = self.settings.auto_exposure;
-        let metered_ev = self.metered_ev.filter(|_| self.photo.is_some());
+        let auto_exposure = self.session.settings().auto_exposure;
+        let metered_ev = self
+            .session
+            .metered_ev()
+            .filter(|_| self.session.photo().is_some());
         let readout_color = if is_metered_ev_muted(metered_ev, auto_exposure.enabled) {
             MUTED
         } else {
@@ -2137,7 +2138,7 @@ impl Darkroom {
                     .px_1()
                 }));
             div().mt_1().flex().flex_col().gap_1().child(options).when(
-                self.crop.is_some(),
+                self.session.crop().is_some(),
                 |box_div| {
                     box_div.child(
                         div()
@@ -2154,7 +2155,7 @@ impl Darkroom {
 
     pub(super) fn export_dialog(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
         let rect = self.active_rect()?;
-        let dimensions = crop_composition_summary(rect, self.rotation);
+        let dimensions = crop_composition_summary(rect, self.session.rotation());
         let sub_label =
             |label: &'static str| div().text_xs().text_color(rgb(SECONDARY)).child(label);
         let format_rows = EXPORT_FORMAT_ROWS.into_iter().map(|row| {
@@ -2332,7 +2333,7 @@ impl Darkroom {
         toggle_row(
             "print-exposure-compensation",
             "印相曝光补偿（中灰）",
-            self.settings.print_exposure_compensation,
+            self.session.settings().print_exposure_compensation,
             enabled,
             cx.listener(|this, _, window, cx| {
                 this.toggle_print_exposure_compensation(window, cx);
@@ -2342,26 +2343,9 @@ impl Darkroom {
 
     fn status_bar(&self, cx: &Context<Self>) -> Div {
         let preview = self.preview.present();
-        let (status, color) = if let Some(error) = &self.load_error {
-            (error.clone(), ERROR)
-        } else if self.roll_scanning {
-            ("正在扫描拍摄目录…".into(), ACCENT)
-        } else if let Some(request) = self.loads.pending() {
-            let status = match &request.input {
-                LoadInput::File(_) | LoadInput::RollFrame { .. } => {
-                    format!("正在读取 {}", file_name(&request.path))
-                }
-                LoadInput::WhiteBalance(balance) => {
-                    format!("正在更新 RAW 白平衡 · {}", white_balance_label(*balance))
-                }
-                LoadInput::InputEncoding(encoding) => {
-                    format!("正在更新输入色彩 · {}", encoding.label())
-                }
-                LoadInput::EditRecord => format!("正在打开编辑记录 · {}", file_name(&request.path)),
-                LoadInput::RelocatedSource(_) => {
-                    format!("正在读取重新定位的原片 · {}", file_name(&request.path))
-                }
-            };
+        let (status, color) = if let Some(error) = self.session.load_error() {
+            (error.to_owned(), ERROR)
+        } else if let Some(status) = self.session.load_status() {
             (status, ACCENT)
         } else if let OverviewStatus::Failed(reason) = preview.processed {
             (preview_failure("成片预览", reason), ERROR)
@@ -2372,7 +2356,7 @@ impl Darkroom {
             OverviewStatus::Waiting | OverviewStatus::Running
         ) {
             ("正在更新成片预览…".into(), ACCENT)
-        } else if self.photo.is_some() {
+        } else if self.session.photo().is_some() {
             (self.canvas_status(), SECONDARY)
         } else {
             ("等待打开照片或编辑记录".into(), MUTED)
@@ -2416,7 +2400,7 @@ impl Darkroom {
             .border_t_1()
             .border_color(rgb(LINE))
             .bg(rgb(PANEL))
-            .children(self.missing_edit.as_ref().map(|record| {
+            .children(self.session.missing_edit().map(|record| {
                 div()
                     .flex()
                     .items_center()
@@ -2440,7 +2424,7 @@ impl Darkroom {
                         "取消",
                         ButtonStyle::Normal,
                         self.can_relocate(),
-                        cx.listener(|this, _, _, cx| this.cancel_relocation(cx)),
+                        cx.listener(|this, _, window, cx| this.cancel_relocation(window, cx)),
                     ))
             }))
             .child(
@@ -2457,15 +2441,18 @@ impl Darkroom {
                             .text_color(rgb(color))
                             .child(status),
                     )
-                    .when(self.photo.is_some() || self.roll.is_some(), |row| {
-                        row.child(div().flex_none().text_color(rgb(MUTED)).child(
-                            if self.roll.is_some() {
-                                "←→ 切图 · S 标星 · G 底片条 · 空格对比"
-                            } else {
-                                "按住空格查看原图"
-                            },
-                        ))
-                    }),
+                    .when(
+                        self.session.photo().is_some() || self.session.roll().is_some(),
+                        |row| {
+                            row.child(div().flex_none().text_color(rgb(MUTED)).child(
+                                if self.session.roll().is_some() {
+                                    "←→ 切图 · S 标星 · G 底片条 · 空格对比"
+                                } else {
+                                    "按住空格查看原图"
+                                },
+                            ))
+                        },
+                    ),
             )
             .children(edit_save.into_iter().chain(preset).map(|(text, color)| {
                 div()
@@ -2474,8 +2461,8 @@ impl Darkroom {
                     .child(text)
             }))
             .children(
-                self.roll
-                    .as_ref()
+                self.session
+                    .roll()
                     .and_then(|roll| roll.warning.as_ref())
                     .map(|warning| {
                         div()

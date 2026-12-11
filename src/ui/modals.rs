@@ -375,8 +375,8 @@ impl Darkroom {
     pub(super) fn can_contact_sheet(&self) -> bool {
         self.can_open_job_dialog()
             && self
-                .roll
-                .as_ref()
+                .session
+                .roll()
                 .is_some_and(|session| !session.roll.frames.is_empty())
     }
 
@@ -390,7 +390,7 @@ impl Darkroom {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.commit_edit_gesture(cx);
+        self.commit_edit_gesture(window, cx);
         self.compare_held = false;
         self.canvas.stop_drag();
         self.modal_revision += 1;
@@ -419,7 +419,9 @@ impl Darkroom {
 
     pub(super) fn open_batch_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.can_batch_export() {
-            if self.roll.is_none() && self.batch_dialog.options.recipe == RecipeChoice::PerFrame {
+            if self.session.roll().is_none()
+                && self.batch_dialog.options.recipe == RecipeChoice::PerFrame
+            {
                 self.batch_dialog.options.recipe = RecipeChoice::PresetFile;
             }
             self.open_modal(ActiveModal::BatchExport, window, cx);
@@ -429,29 +431,15 @@ impl Darkroom {
     fn job_recipe(&self, dialog: JobDialog) -> JobRecipe {
         let options = dialog.options(self);
         let current = self
+            .session
             .edit_parameters()
             .map(EditPreset::from_parameters)
             .unwrap_or(EditPreset {
-                settings: self.settings,
+                settings: self.session.settings(),
                 raw_white_balance: None,
             });
         let overrides = if options.recipe == RecipeChoice::PerFrame {
-            self.roll.as_ref().map_or_else(HashMap::new, |session| {
-                let mut overrides: HashMap<_, _> = session
-                    .frame_edits
-                    .iter()
-                    .filter(|(_, state)| state.is_edited())
-                    .map(|(path, state)| (path.clone(), state.parameters))
-                    .collect();
-                if let Some((path, parameters, edited)) = self.displayed_roll_parameters() {
-                    if edited {
-                        overrides.insert(path.to_owned(), parameters);
-                    } else {
-                        overrides.remove(path);
-                    }
-                }
-                overrides
-            })
+            self.session.per_frame_overrides()
         } else {
             HashMap::new()
         };
@@ -485,7 +473,7 @@ impl Darkroom {
         }
         self.dialog_open = true;
         let revision = self.modal_revision;
-        let roll_revision = self.roll_revision;
+        let roll_revision = self.session.roll_revision();
         let selection = cx.prompt_for_paths(prompt);
         cx.notify();
         cx.spawn_in(window, async move |view, cx| {
@@ -497,7 +485,8 @@ impl Darkroom {
             let path = view.update(cx, |this, cx| {
                 this.dialog_open = false;
                 cx.notify();
-                if this.modal_revision != revision || this.roll_revision != roll_revision {
+                if this.modal_revision != revision || this.session.roll_revision() != roll_revision
+                {
                     return None;
                 }
                 let options = dialog.options_mut(this);
@@ -521,7 +510,8 @@ impl Darkroom {
                 .spawn(async move { load(path) })
                 .await;
             let _ = view.update(cx, |this, cx| {
-                if this.modal_revision == revision && this.roll_revision == roll_revision {
+                if this.modal_revision == revision && this.session.roll_revision() == roll_revision
+                {
                     dialog.options_mut(this).pending = false;
                     complete(this, result);
                     cx.notify();
@@ -613,14 +603,14 @@ impl Darkroom {
     }
 
     fn contact_config(&self) -> Option<ContactSheetConfig> {
-        let session = self.roll.as_ref()?;
+        let session = self.session.roll()?;
         let state = &self.contact_dialog;
         let current = EditPreset {
-            settings: self.settings,
+            settings: self.session.settings(),
             raw_white_balance: None,
         };
         Some(ContactSheetConfig {
-            title: session.title(),
+            title: file_name(&session.roll.root),
             recipe_summary: state.options.recipe_label(current),
             columns: state.columns,
             theme: state.theme,
@@ -632,7 +622,7 @@ impl Darkroom {
             show_stars: state.stars,
             format: state.format,
             color_space: state.color_space,
-            default_encoding: self.encoding,
+            default_encoding: self.session.encoding(),
             default_raw_wb: RawWhiteBalance::default(),
             auto_exposure: state.options.auto_exposure,
             replace_existing: state.overwrite,
@@ -648,7 +638,9 @@ impl Darkroom {
         {
             return;
         }
-        let Some(session) = &self.roll else { return };
+        let Some(session) = self.session.roll() else {
+            return;
+        };
         let Some(mut config) = self.contact_config() else {
             return;
         };
@@ -682,7 +674,7 @@ impl Darkroom {
                     this.dialog_open = false;
                     cx.notify();
                     if this.modal_revision != revision
-                        || this.roll_revision != roll_revision
+                        || this.session.roll_revision() != roll_revision
                         || this.export.is_running()
                     {
                         return;
@@ -749,8 +741,8 @@ impl Darkroom {
     }
 
     fn batch_source(&self) -> Option<(&Roll, RollScope)> {
-        self.roll
-            .as_ref()
+        self.session
+            .roll()
             .map(|session| (&session.roll, self.batch_dialog.options.scope))
             .or_else(|| {
                 self.batch_dialog
@@ -772,7 +764,10 @@ impl Darkroom {
         };
         let state = &self.batch_dialog;
         let count = scope.count(roll);
-        if state.validate(count, self.roll.is_some()).is_err() {
+        if state
+            .validate(count, self.session.roll().is_some())
+            .is_err()
+        {
             return;
         }
         let config = BatchOutputConfig {
@@ -784,7 +779,7 @@ impl Darkroom {
             format: state.format,
             color_space: state.color_space,
             overwrite: state.overwrite,
-            default_encoding: self.encoding,
+            default_encoding: self.session.encoding(),
             default_raw_wb: RawWhiteBalance::default(),
             auto_exposure: state.options.auto_exposure,
             protected_sources: roll.frames.iter().map(|frame| frame.path.clone()).collect(),
@@ -1130,7 +1125,7 @@ impl Darkroom {
         let state = &self.contact_dialog;
         let dialog = JobDialog::ContactSheet;
         let enabled = !self.dialog_open && !state.options.pending;
-        let roll = self.roll.as_ref().map(|session| &session.roll);
+        let roll = self.session.roll().map(|session| &session.roll);
         let count = roll.map_or(0, |roll| state.options.scope.count(roll));
         let layout = self
             .contact_config()
@@ -1318,17 +1313,17 @@ impl Darkroom {
         let state = &self.batch_dialog;
         let dialog = JobDialog::BatchExport;
         let enabled = !self.dialog_open && !state.options.pending;
-        let in_roll = self.roll.is_some();
+        let in_roll = self.session.roll().is_some();
         let count = self
             .batch_source()
             .map_or(0, |(roll, scope)| scope.count(roll));
         let validation = state.validate(count, in_roll);
-        let source = if let Some(session) = &self.roll {
+        let source = if let Some(session) = self.session.roll() {
             div()
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(inspector_note(session.title()).truncate())
+                .child(inspector_note(file_name(&session.roll.root)).truncate())
                 .child(scope_choices(
                     &session.roll,
                     dialog,

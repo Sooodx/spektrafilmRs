@@ -1,16 +1,16 @@
 use super::{
-    Darkroom, EditHistory, EditParameters, file_name,
+    Darkroom, DarkroomSession, file_name,
     layout::{
         ACCENT, ButtonStyle, CANVAS, LINE, MUTED, PANEL, SECONDARY, SELECTED, SHELL, SUBTLE_LINE,
         button, segment_button, segmented_group,
     },
-    load::LoadInput,
     preview::ThumbnailTarget,
     render_image,
+    session::RollState,
 };
 use crate::{
     photo::{DisplayProfile, thumb::load_thumbnail},
-    roll::{Roll, RollFilter, RollFrame, RollSort},
+    roll::{Roll, RollFilter, RollSort},
 };
 use gpui::{
     Context, Div, FontWeight, ObjectFit, PathPromptOptions, Point, RenderImage, ScrollHandle,
@@ -28,7 +28,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SWITCH_DELAY: Duration = Duration::from_millis(120);
 const METADATA_DELAY: Duration = Duration::from_millis(300);
 const THUMB_MAX_SIDE: u32 = 240;
 const THUMB_CAPACITY: usize = 256;
@@ -39,66 +38,28 @@ const CARD_GAP: f32 = 6.;
 const CARD_STRIDE: f32 = CARD_WIDTH + CARD_GAP;
 const STRIP_PADDING: f32 = 8.;
 
-pub(super) struct FrameSessionState {
-    pub parameters: EditParameters,
-    history: EditHistory,
-    baseline: Option<EditParameters>,
-}
-
-impl FrameSessionState {
-    pub fn is_edited(&self) -> bool {
-        self.baseline != Some(self.parameters)
-    }
-}
-
-pub(super) struct RollSession {
-    pub roll: Roll,
-    pub revision: u64,
-    pub active_index: Option<usize>,
-    pub filmstrip_open: bool,
-    pub frame_edits: HashMap<PathBuf, FrameSessionState>,
-    pub warning: Option<String>,
+pub(super) struct FilmstripState {
+    open: bool,
     scroll: ScrollHandle,
     thumbs: ThumbnailCache,
-    baseline: Option<EditParameters>,
-    deferred_switch: Option<DeferredSwitch>,
     metadata_lane: Arc<MetadataLane>,
 }
 
-struct DeferredSwitch {
-    outgoing: PathBuf,
-    ready_at: Instant,
-}
-
-impl RollSession {
-    fn new(roll: Roll, revision: u64, warning: Option<String>) -> Self {
-        let active_index = (!roll.frames.is_empty()).then_some(0);
+impl Default for FilmstripState {
+    fn default() -> Self {
         Self {
-            roll,
-            revision,
-            active_index,
-            filmstrip_open: true,
-            frame_edits: HashMap::new(),
-            warning,
+            open: true,
             scroll: ScrollHandle::new(),
             thumbs: ThumbnailCache::default(),
-            baseline: None,
-            deferred_switch: None,
             metadata_lane: Arc::new(MetadataLane::default()),
         }
     }
+}
 
-    pub fn active_frame(&self) -> Option<&RollFrame> {
-        self.roll.frames.get(self.active_index?)
-    }
-
-    pub fn title(&self) -> String {
-        file_name(&self.roll.root)
-    }
-
-    fn reveal_active(&self, window: &Window) {
-        let visible = self.roll.visible_indices();
-        if let Some(index) = self.active_index
+impl FilmstripState {
+    fn reveal_active(&self, roll: &RollState, window: &Window) {
+        let visible = roll.roll.visible_indices();
+        if let Some(index) = roll.active_index
             && let Ok(position) = visible.binary_search(&index)
         {
             let width = f32::from(window.viewport_size().width);
@@ -199,12 +160,6 @@ impl PendingMetadata {
     }
 }
 
-pub(super) fn paths_match(a: &Path, b: &Path) -> bool {
-    a == b
-        || a.canonicalize()
-            .is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b))
-}
-
 pub(super) fn preview_thumbnail(
     image: &RgbaImage,
     profile: Option<&DisplayProfile>,
@@ -293,9 +248,9 @@ impl Darkroom {
         if self.has_open_dialog() || self.crop_editor.is_some() {
             return;
         }
-        self.commit_edit_gesture(cx);
+        self.commit_edit_gesture(window, cx);
         self.dialog_open = true;
-        let revision = self.roll_revision;
+        let revision = self.session.roll_revision();
         let selection = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -308,7 +263,7 @@ impl Darkroom {
             let _ = cx.update(|window, cx| {
                 view.update(cx, |this, cx| {
                     this.dialog_open = false;
-                    if this.roll_revision == revision {
+                    if this.session.roll_revision() == revision {
                         match result {
                             Ok(Ok(Some(paths))) => {
                                 if let Some(path) = paths.into_iter().next() {
@@ -316,10 +271,14 @@ impl Darkroom {
                                 }
                             }
                             Ok(Ok(None)) => {}
-                            Ok(Err(error)) => {
-                                this.load_error = Some(format!("无法打开目录选择器：{error}"))
+                            Ok(Err(error)) => this.set_load_error(
+                                Some(format!("无法打开目录选择器：{error}")),
+                                window,
+                                cx,
+                            ),
+                            Err(_) => {
+                                this.set_load_error(Some("目录选择器意外关闭".into()), window, cx)
                             }
-                            Err(_) => this.load_error = Some("目录选择器意外关闭".into()),
                         }
                     }
                     cx.notify();
@@ -330,15 +289,8 @@ impl Darkroom {
     }
 
     pub(super) fn open_roll(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.commit_edit_gesture(cx);
-        self.detach_roll(window);
-        self.roll_revision += 1;
-        let revision = self.roll_revision;
-        self.roll_scanning = true;
-        self.loads.cancel();
-        self.reconcile_applied_input();
-        self.missing_edit = None;
-        self.load_error = None;
+        self.commit_edit_gesture(window, cx);
+        let revision = self.session_transaction(window, cx, DarkroomSession::begin_roll_scan);
         let pending_metadata = self.metadata_saves.clone();
         let scan = cx.background_executor().spawn(async move {
             let pending = path
@@ -354,378 +306,112 @@ impl Darkroom {
             let result = scan.await;
             let _ = cx.update(|window, cx| {
                 view.update(cx, |this, cx| {
-                    if this.roll_revision != revision {
-                        return;
-                    }
-                    this.roll_scanning = false;
-                    match result {
-                        Ok((roll, warning)) => {
-                            this.crop_editor = None;
-                            this.clear_roll_workspace();
-                            this.roll = Some(RollSession::new(roll, revision, warning));
-                            this.queue_selected_frame(Instant::now(), window, cx);
-                        }
-                        Err(error) => {
-                            this.load_error = Some(error);
-                        }
-                    }
-                    this.reconcile_preview(window, cx);
-                    cx.notify();
+                    this.update_session(window, cx, |session| {
+                        session.finish_roll_scan(revision, result, Instant::now())
+                    });
                 })
             });
         })
         .detach();
-        self.reconcile_preview(window, cx);
-        cx.notify();
-    }
-
-    fn clear_roll_workspace(&mut self) {
-        self.photo_session += 1;
-        self.canvas.reset_framing();
-        self.photo = None;
-        self.rotation = crate::photo::Rotation::None;
-        self.crop = None;
-        self.metered_ev = None;
     }
 
     fn close_roll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.detach_roll(window);
-        self.reconcile_preview(window, cx);
-        cx.notify();
+        self.update_session(window, cx, DarkroomSession::close_roll);
     }
 
-    pub(super) fn detach_roll(&mut self, window: &mut Window) {
-        if self.roll.is_none() && !self.roll_scanning {
-            return;
-        }
-        self.roll_revision += 1;
-        self.roll_scanning = false;
-        if let Some(session) = self.roll.take() {
-            for entry in session.thumbs.images.into_values() {
+    pub(super) fn reset_filmstrip(&mut self, window: &mut Window) {
+        if let Some(strip) = self.filmstrip.take() {
+            for entry in strip.thumbs.images.into_values() {
                 let _ = window.drop_image(entry.image);
             }
         }
-        if self
-            .loads
-            .pending()
-            .is_some_and(|request| matches!(request.input, LoadInput::RollFrame { .. }))
-        {
-            self.loads.cancel();
+        self.filmstrip = self.session.roll().map(|_| FilmstripState::default());
+    }
+
+    pub(super) fn reset_roll_scroll(&self) {
+        if let Some(strip) = &self.filmstrip {
+            strip.scroll.set_offset(Point::default());
         }
-        self.load_error = None;
     }
 
-    pub(super) fn roll_frame_index(&self, path: &Path) -> Option<usize> {
-        let frames = &self.roll.as_ref()?.roll.frames;
-        frames
-            .iter()
-            .position(|frame| frame.path == path)
-            .or_else(|| {
-                let canonical = path.canonicalize().ok()?;
-                frames.iter().position(|frame| {
-                    frame.path == canonical
-                        || frame
-                            .path
-                            .canonicalize()
-                            .is_ok_and(|path| path == canonical)
-                })
-            })
-    }
-
-    pub(super) fn roll_frame_unsettled(&self) -> bool {
-        self.roll_scanning
-            || self
-                .roll
-                .as_ref()
-                .and_then(RollSession::active_frame)
-                .is_some_and(|frame| {
-                    self.photo
-                        .as_ref()
-                        .is_none_or(|loaded| loaded.path != frame.path)
-                })
+    pub(super) fn reveal_active_frame(&self, window: &Window) {
+        if let (Some(strip), Some(roll)) = (&self.filmstrip, self.session.roll()) {
+            strip.reveal_active(roll, window);
+        }
     }
 
     fn roll_controls_enabled(&self) -> bool {
-        self.roll.is_some() && !self.has_open_dialog()
+        self.session.roll().is_some() && !self.has_open_dialog()
     }
 
-    fn can_navigate_roll(&self) -> bool {
-        self.roll_controls_enabled() && self.crop_editor.is_none()
+    pub(super) fn can_navigate_roll(&self) -> bool {
+        self.session.can_navigate_roll() && !self.has_open_dialog() && self.crop_editor.is_none()
     }
 
-    fn save_displayed_frame(&mut self, outgoing: &Path) {
-        if self.loads.pending().is_some()
-            || self
-                .photo
-                .as_ref()
-                .is_none_or(|loaded| loaded.path != outgoing)
-        {
-            return;
-        }
-        if let Some(parameters) = self.edit_parameters()
-            && let Some(session) = &mut self.roll
-        {
-            session.frame_edits.insert(
-                outgoing.to_owned(),
-                FrameSessionState {
-                    parameters,
-                    history: self.history.clone(),
-                    baseline: session.baseline,
-                },
-            );
-        }
-    }
-
-    pub(super) fn select_roll_frame(
-        &mut self,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.can_navigate_roll() {
-            return;
-        }
-        let session = self
-            .roll
-            .as_ref()
-            .expect("navigation requires an open roll");
-        if index >= session.roll.frames.len() {
-            return;
-        }
-        if session.active_index == Some(index) && self.load_error.is_none() {
-            return;
-        }
-
-        self.commit_edit_gesture(cx);
-        let outgoing = self
-            .roll
-            .as_ref()
-            .and_then(RollSession::active_frame)
-            .map(|frame| frame.path.clone());
-        if let Some(path) = &outgoing {
-            self.save_displayed_frame(path);
-        }
-        let input_pending = self
-            .loads
-            .pending()
-            .is_some_and(|request| request.input.is_photo_edit());
-        let session = self
-            .roll
-            .as_mut()
-            .expect("navigation requires an open roll");
-        session.active_index = Some(index);
-        session.reveal_active(window);
-        let ready_at = Instant::now() + SWITCH_DELAY;
-        if input_pending {
-            // Let a queued RAW WB or encoding change settle before capturing that frame's history.
-            if let Some(deferred) = &mut session.deferred_switch {
-                deferred.ready_at = ready_at;
-            } else if let Some(outgoing) = outgoing.filter(|path| {
-                self.photo
-                    .as_ref()
-                    .is_some_and(|loaded| &loaded.path == path)
-            }) {
-                session.deferred_switch = Some(DeferredSwitch { outgoing, ready_at });
-            }
-        } else {
-            self.queue_selected_frame(ready_at, window, cx);
-        }
-        self.load_error = None;
-        self.reconcile_preview(window, cx);
-        cx.notify();
-    }
-
-    pub(super) fn complete_deferred_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(deferred) = self
-            .roll
-            .as_mut()
-            .and_then(|session| session.deferred_switch.take())
-        else {
-            return;
-        };
-        self.save_displayed_frame(&deferred.outgoing);
-        self.queue_selected_frame(deferred.ready_at, window, cx);
-    }
-
-    fn queue_selected_frame(
-        &mut self,
-        ready_at: Instant,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(session) = &self.roll else { return };
-        let Some(frame) = session.active_frame() else {
-            return;
-        };
-        if self
-            .photo
-            .as_ref()
-            .is_some_and(|loaded| loaded.path == frame.path)
-        {
-            // The user stepped back before a different frame could replace the canvas.
-            self.loads.cancel();
-            return;
-        }
-        self.load_error = None;
-        self.loads.open_roll_frame(
-            frame.path.clone(),
-            self.encoding,
-            frame.has_sidecar,
-            session
-                .frame_edits
-                .get(&frame.path)
-                .map(|saved| saved.parameters),
-            ready_at,
-        );
-        self.start_load(window, cx);
-    }
-
-    pub(super) fn restore_roll_frame_history(&mut self, restored: bool) {
-        let Some(loaded) = &self.photo else { return };
-        let Some(session) = &mut self.roll else {
-            return;
-        };
-        session.baseline = if restored {
-            if let Some(saved) = session.frame_edits.get(&loaded.path) {
-                self.history = saved.history.clone();
-                saved.baseline
-            } else {
-                None
-            }
-        } else {
-            session.frame_edits.remove(&loaded.path);
-            self.history.current()
-        };
-    }
-
-    pub(super) fn displayed_roll_parameters(&self) -> Option<(&Path, EditParameters, bool)> {
-        let session = self.roll.as_ref()?;
-        let path = &self.photo.as_ref()?.path;
-        let parameters = self.edit_parameters()?;
-        session
-            .roll
-            .frames
-            .iter()
-            .any(|frame| &frame.path == path)
-            .then_some((path, parameters, session.baseline != Some(parameters)))
-    }
-
-    pub(super) fn mark_roll_sidecar(&mut self, source: &Path, saved: &Path) {
-        if let Some(index) = self.roll_frame_index(source)
-            && paths_match(&source.with_extension("spektrafilm.json"), saved)
-            && let Some(session) = &mut self.roll
-        {
-            session.roll.frames[index].has_sidecar = true;
-            if let Some(state) = session.frame_edits.get_mut(source) {
-                state.baseline = None;
-            }
-            if self
-                .photo
-                .as_ref()
-                .is_some_and(|loaded| loaded.path == source)
-            {
-                session.baseline = None;
-            }
+    fn select_roll_frame(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_navigate_roll() {
+            self.commit_edit_gesture(window, cx);
+            self.update_session(window, cx, |session| {
+                session.select_roll_frame(index, Instant::now())
+            });
         }
     }
 
     pub(super) fn step_roll(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = &self.roll else { return };
-        let index = match session.active_index {
-            Some(index) if forward => session.roll.next_visible(index),
-            Some(index) => session.roll.prev_visible(index),
-            None => session.roll.visible_indices().first().copied(),
-        };
-        if let Some(index) = index {
-            self.select_roll_frame(index, window, cx);
+        if self.can_navigate_roll() {
+            self.commit_edit_gesture(window, cx);
+            self.update_session(window, cx, |session| {
+                session.step_roll(forward, Instant::now())
+            });
         }
     }
 
     fn filter_roll(&mut self, filter: RollFilter, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_navigate_roll() {
-            return;
+        if self.can_navigate_roll() {
+            self.commit_edit_gesture(window, cx);
+            self.update_session(window, cx, |session| {
+                session.filter_roll(filter, Instant::now())
+            });
         }
-        let session = self
-            .roll
-            .as_mut()
-            .expect("navigation requires an open roll");
-        if session.roll.filter == filter {
-            return;
-        }
-        session.roll.filter = filter;
-        session.scroll.set_offset(Point::default());
-        if filter == RollFilter::Starred
-            && session.active_frame().is_none_or(|frame| !frame.starred)
-            && let Some(index) = session.roll.visible_indices().first().copied()
-        {
-            self.select_roll_frame(index, window, cx);
-        } else {
-            session.reveal_active(window);
-        }
-        cx.notify();
     }
 
     fn sort_roll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_navigate_roll() {
-            return;
+        if self.can_navigate_roll() {
+            self.update_session(window, cx, DarkroomSession::sort_roll);
         }
-        let session = self
-            .roll
-            .as_mut()
-            .expect("navigation requires an open roll");
-        let active = session.active_frame().map(|frame| frame.path.clone());
-        let sort = match session.roll.sort {
-            RollSort::NameAsc => RollSort::NameDesc,
-            RollSort::NameDesc => RollSort::NameAsc,
-        };
-        session.roll.set_sort(sort);
-        session.active_index = active.and_then(|path| {
-            session
-                .roll
-                .frames
-                .iter()
-                .position(|frame| frame.path == path)
-        });
-        session.reveal_active(window);
-        cx.notify();
     }
 
     pub(super) fn toggle_filmstrip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.roll_controls_enabled() {
-            return;
+        if self.roll_controls_enabled()
+            && let Some(strip) = &mut self.filmstrip
+        {
+            strip.open = !strip.open;
+            if strip.open {
+                self.reveal_active_frame(window);
+            }
+            cx.notify();
         }
-        let session = self
-            .roll
-            .as_mut()
-            .expect("navigation requires an open roll");
-        session.filmstrip_open = !session.filmstrip_open;
-        if session.filmstrip_open {
-            session.reveal_active(window);
-        }
-        cx.notify();
     }
 
     pub(super) fn toggle_active_star(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(index) = self.roll.as_ref().and_then(|session| session.active_index) {
+        if let Some(index) = self.session.roll().and_then(|roll| roll.active_index) {
             self.toggle_roll_star(index, window, cx);
         }
     }
 
     fn toggle_roll_star(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.roll_controls_enabled() {
-            return;
+        if self.roll_controls_enabled() {
+            self.update_session(window, cx, |session| session.toggle_star(index));
         }
-        let session = self
-            .roll
-            .as_mut()
-            .expect("navigation requires an open roll");
-        if index >= session.roll.frames.len() {
+    }
+
+    pub(super) fn save_roll_stars(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(roll), Some(strip)) = (self.session.roll(), &self.filmstrip) else {
             return;
-        }
-        session.roll.toggle_star(index);
-        let root = session.roll.root.clone();
-        let revision = session.revision;
-        let pending = Arc::new(PendingMetadata::new(&session.roll, &session.metadata_lane));
+        };
+        let root = roll.roll.root.clone();
+        let revision = roll.revision;
+        let pending = Arc::new(PendingMetadata::new(&roll.roll, &strip.metadata_lane));
         self.metadata_saves.insert(root.clone(), pending.clone());
         let executor = cx.background_executor().clone();
         let save = executor.spawn({
@@ -738,32 +424,29 @@ impl Darkroom {
         });
         cx.spawn_in(window, async move |view, cx| {
             let result = save.await;
-            let _ = view.update(cx, |this, cx| {
-                if this
-                    .metadata_saves
-                    .get(&root)
-                    .is_none_or(|entry| !Arc::ptr_eq(entry, &pending))
-                {
-                    return;
-                }
-                this.metadata_saves.remove(&root);
-                if let Some(session) = this
-                    .roll
-                    .as_mut()
-                    .filter(|session| session.revision == revision)
-                    && let Some(result) = result
-                {
-                    session.warning = result.err();
-                    cx.notify();
-                }
+            let _ = cx.update(|window, cx| {
+                view.update(cx, |this, cx| {
+                    if this
+                        .metadata_saves
+                        .get(&root)
+                        .is_none_or(|entry| !Arc::ptr_eq(entry, &pending))
+                    {
+                        return;
+                    }
+                    this.metadata_saves.remove(&root);
+                    if let Some(result) = result {
+                        this.update_session(window, cx, |session| {
+                            session.finish_star_update(revision, result)
+                        });
+                    }
+                })
             });
         })
         .detach();
-        cx.notify();
     }
 
     pub(super) fn preview_thumb_target(&self, path: &Path) -> Option<ThumbnailTarget> {
-        let session = self.roll.as_ref()?;
+        let session = self.session.roll()?;
         (self.crop_editor.is_none()
             && session
                 .active_frame()
@@ -783,28 +466,29 @@ impl Darkroom {
         image: Arc<RenderImage>,
         window: &mut Window,
     ) {
-        if let Some(session) = self
-            .roll
-            .as_mut()
-            .filter(|session| session.revision == roll_revision)
-            && let Some(old) = session.thumbs.insert(path, image, true)
+        if self.session.roll_revision() == roll_revision
+            && let Some(strip) = &mut self.filmstrip
+            && let Some(old) = strip.thumbs.insert(path, image, true)
         {
             let _ = window.drop_image(old);
         }
     }
 
     pub(super) fn prefetch_roll_thumbnails(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.roll.as_mut().filter(|session| session.filmstrip_open) else {
+        let (Some(session), Some(strip)) = (
+            self.session.roll(),
+            self.filmstrip.as_mut().filter(|strip| strip.open),
+        ) else {
             return;
         };
         let visible = session.roll.visible_indices();
         let viewport = strip_viewport(
             visible.len(),
-            f32::from(-session.scroll.offset().x),
+            f32::from(-strip.scroll.offset().x),
             f32::from(window.viewport_size().width),
         );
         for &index in &visible[viewport.clone()] {
-            session.thumbs.touch(&session.roll.frames[index].path);
+            strip.thumbs.touch(&session.roll.frames[index].path);
         }
         if self.thumb_workers >= THUMB_WORKERS {
             return;
@@ -817,9 +501,9 @@ impl Darkroom {
             viewport.len(),
         ) {
             let path = &session.roll.frames[index].path;
-            if !session.thumbs.images.contains_key(path)
-                && !session.thumbs.failed.contains(path)
-                && session.thumbs.in_flight.insert(path.clone())
+            if !strip.thumbs.images.contains_key(path)
+                && !strip.thumbs.failed.contains(path)
+                && strip.thumbs.in_flight.insert(path.clone())
             {
                 paths.push(path.clone());
                 if paths.len() + self.thumb_workers == THUMB_WORKERS {
@@ -847,20 +531,18 @@ impl Darkroom {
                 let _ = cx.update(|window, cx| {
                     view.update(cx, |this, cx| {
                         this.thumb_workers -= 1;
-                        if let Some(session) = this
-                            .roll
-                            .as_mut()
-                            .filter(|session| session.revision == revision)
+                        if this.session.roll_revision() == revision
+                            && let Some(strip) = &mut this.filmstrip
                         {
-                            session.thumbs.in_flight.remove(&path);
+                            strip.thumbs.in_flight.remove(&path);
                             match result {
                                 Ok(image) => {
-                                    if let Some(old) = session.thumbs.insert(path, image, false) {
+                                    if let Some(old) = strip.thumbs.insert(path, image, false) {
                                         let _ = window.drop_image(old);
                                     }
                                 }
                                 Err(_) => {
-                                    session.thumbs.failed.insert(path);
+                                    strip.thumbs.failed.insert(path);
                                 }
                             }
                         }
@@ -873,10 +555,10 @@ impl Darkroom {
     }
 
     pub(super) fn roll_workspace_controls(&self, cx: &Context<Self>) -> Option<Div> {
-        let session = self.roll.as_ref()?;
+        let session = self.session.roll()?;
         let index = self
-            .photo
-            .as_ref()
+            .session
+            .photo()
             .and_then(|loaded| {
                 session
                     .roll
@@ -922,7 +604,8 @@ impl Darkroom {
     }
 
     pub(super) fn filmstrip(&self, window: &Window, cx: &Context<Self>) -> Option<Div> {
-        let session = self.roll.as_ref()?;
+        let session = self.session.roll()?;
+        let strip = self.filmstrip.as_ref()?;
         let enabled = self.can_navigate_roll();
         let filters = [
             (
@@ -957,7 +640,7 @@ impl Darkroom {
                             .truncate()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(session.title()),
+                            .child(file_name(&session.roll.root)),
                     )
                     .child(
                         div()
@@ -1032,7 +715,7 @@ impl Darkroom {
                     .child(
                         button(
                             "roll-collapse",
-                            if session.filmstrip_open {
+                            if strip.open {
                                 "收起 ▾"
                             } else {
                                 "展开底片条 ▸"
@@ -1063,9 +746,9 @@ impl Darkroom {
                 .flex_none()
                 .min_w_0()
                 .child(header)
-                .when(session.filmstrip_open, |bar| {
+                .when(strip.open, |bar| {
                     let visible = session.roll.visible_indices();
-                    let strip = div()
+                    let tiles = div()
                         .id("filmstrip-scroll")
                         .flex()
                         .flex_none()
@@ -1076,9 +759,9 @@ impl Darkroom {
                         .gap(px(CARD_GAP))
                         .bg(rgb(SHELL))
                         .overflow_x_scroll()
-                        .track_scroll(&session.scroll);
+                        .track_scroll(&strip.scroll);
                     bar.child(if visible.is_empty() {
-                        strip
+                        tiles
                             .justify_center()
                             .child(div().text_xs().text_color(rgb(MUTED)).child(
                                 if session.roll.frames.is_empty() {
@@ -1090,18 +773,16 @@ impl Darkroom {
                     } else {
                         let viewport = strip_viewport(
                             visible.len(),
-                            f32::from(-session.scroll.offset().x),
+                            f32::from(-strip.scroll.offset().x),
                             f32::from(window.viewport_size().width),
                         );
                         let first = viewport.start.saturating_sub(2);
                         let end = (viewport.end + 2).min(visible.len());
-                        strip
+                        tiles
                             .children(strip_spacer(first))
-                            .children(
-                                visible[first..end]
-                                    .iter()
-                                    .map(|&index| self.filmstrip_tile(session, index, enabled, cx)),
-                            )
+                            .children(visible[first..end].iter().map(|&index| {
+                                self.filmstrip_tile(session, strip, index, enabled, cx)
+                            }))
                             .children(strip_spacer(visible.len() - end))
                     })
                 }),
@@ -1110,24 +791,15 @@ impl Darkroom {
 
     fn filmstrip_tile(
         &self,
-        session: &RollSession,
+        session: &RollState,
+        strip: &FilmstripState,
         index: usize,
         enabled: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let frame = &session.roll.frames[index];
         let active = session.active_index == Some(index);
-        let edited = frame.has_sidecar
-            || session
-                .frame_edits
-                .get(&frame.path)
-                .is_some_and(FrameSessionState::is_edited)
-            || active
-                && self
-                    .photo
-                    .as_ref()
-                    .is_some_and(|loaded| loaded.path == frame.path)
-                && self.edit_parameters() != session.baseline;
+        let edited = self.session.is_frame_edited(index);
         let image = div()
             .relative()
             .h(px(68.))
@@ -1137,24 +809,22 @@ impl Darkroom {
             .flex()
             .items_center()
             .justify_center()
-            .child(
-                if let Some(thumb) = session.thumbs.images.get(&frame.path) {
-                    img(thumb.image.clone())
-                        .size_full()
-                        .object_fit(ObjectFit::Contain)
-                        .into_any_element()
-                } else {
-                    div()
-                        .text_xs()
-                        .text_color(rgb(MUTED))
-                        .child(if session.thumbs.failed.contains(&frame.path) {
-                            "无预览"
-                        } else {
-                            "加载中"
-                        })
-                        .into_any_element()
-                },
-            )
+            .child(if let Some(thumb) = strip.thumbs.images.get(&frame.path) {
+                img(thumb.image.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element()
+            } else {
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(if strip.thumbs.failed.contains(&frame.path) {
+                        "无预览"
+                    } else {
+                        "加载中"
+                    })
+                    .into_any_element()
+            })
             .child(
                 div()
                     .absolute()

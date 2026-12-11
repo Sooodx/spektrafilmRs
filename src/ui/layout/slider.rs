@@ -127,10 +127,10 @@ impl Adjustment {
     }
 
     fn current(self, darkroom: &Darkroom) -> f64 {
-        let mut settings = darkroom.settings;
+        let mut settings = darkroom.session.settings();
         match self {
-            Self::Kelvin => f64::from(darkroom.custom_white_balance().0),
-            Self::Tint => f64::from(darkroom.custom_white_balance().1),
+            Self::Kelvin => f64::from(darkroom.session.custom_white_balance().0),
+            Self::Tint => f64::from(darkroom.session.custom_white_balance().1),
             _ => *self.setting(&mut settings).unwrap(),
         }
     }
@@ -199,7 +199,7 @@ impl Adjustment {
 
     fn reference(self) -> f64 {
         match self {
-            Self::Kelvin => f64::from(super::super::DEFAULT_CUSTOM_WHITE_BALANCE.0),
+            Self::Kelvin => f64::from(crate::ui::session::DEFAULT_CUSTOM_WHITE_BALANCE.0),
             Self::CameraDiffusionStrength | Self::EnlargerDiffusionStrength => 0.25,
             Self::PrintGamma
             | Self::PrintGammaFast
@@ -340,7 +340,8 @@ impl SliderState {
                 let darkroom = darkroom.clone();
                 window.defer(cx, move |window, cx| {
                     if dragging.get() && !focus.is_focused(window) {
-                        let _ = darkroom.update(cx, |this, cx| this.commit_edit_gesture(cx));
+                        let _ =
+                            darkroom.update(cx, |this, cx| this.commit_edit_gesture(window, cx));
                     }
                 });
             }
@@ -431,8 +432,9 @@ impl Darkroom {
                         move |event: &MouseDownEvent, phase, window, cx| {
                             if phase.capture() {
                                 if dragging.get() {
-                                    let _ =
-                                        view.update(cx, |this, cx| this.commit_edit_gesture(cx));
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.commit_edit_gesture(window, cx)
+                                    });
                                 }
                             } else if event.button == MouseButton::Left && hitbox.is_hovered(window)
                             {
@@ -447,7 +449,7 @@ impl Darkroom {
                                             cx,
                                         );
                                     } else {
-                                        this.begin_edit_gesture(dragging.clone(), cx);
+                                        this.begin_edit_gesture(dragging.clone(), window, cx);
                                         set_from_pointer(this, event.position.x, window, cx);
                                     }
                                 });
@@ -468,7 +470,7 @@ impl Darkroom {
                                     if event.dragging() && focus.is_focused(window) {
                                         set_from_pointer(this, event.position.x, window, cx);
                                     } else {
-                                        this.commit_edit_gesture(cx);
+                                        this.commit_edit_gesture(window, cx);
                                     }
                                 });
                             }
@@ -480,7 +482,7 @@ impl Darkroom {
                                 if focus.is_focused(window) {
                                     set_from_pointer(this, event.position.x, window, cx);
                                 }
-                                this.commit_edit_gesture(cx);
+                                this.commit_edit_gesture(window, cx);
                             });
                         }
                     });
@@ -614,9 +616,8 @@ impl Darkroom {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.commit_edit_gesture(cx);
+        self.commit_edit_gesture(window, cx);
         self.set_adjustment(adjustment, value, source_focus, window, cx);
-        self.record_history();
     }
 
     fn set_adjustment(
@@ -629,28 +630,16 @@ impl Darkroom {
     ) {
         let (min, max) = adjustment.range();
         let value = adjustment.clean(value.clamp(min, max));
-        let old_preflash = self.settings.preflash;
-        if let Some(current) = adjustment.setting(&mut self.settings) {
-            if *current != value {
-                *current = value;
-                if !source_focus.is_focused(window)
-                    && super::print_advanced_controls_disabled_transition(
-                        old_preflash,
-                        self.settings.preflash,
-                        self.settings.output_path,
-                        self.settings.output_path,
-                    )
-                {
-                    window.focus(&self.focus);
-                }
-                self.reconcile_preview(window, cx);
-            }
+        let mut settings = self.session.settings();
+        if let Some(current) = adjustment.setting(&mut settings) {
+            *current = value;
+            self.update_slider_settings(settings, source_focus, window, cx);
             return;
         }
         let Some(RawWhiteBalance::Custom {
             mut kelvin,
             mut tint,
-        }) = self.raw_white_balance()
+        }) = self.session.raw_white_balance()
         else {
             return;
         };
@@ -659,11 +648,12 @@ impl Darkroom {
             Adjustment::Tint => tint = value.round() as i16,
             _ => return,
         }
-        if self.queue_edit_input(EditInput::Raw(RawWhiteBalance::Custom { kelvin, tint })) {
-            self.start_edit_input_load(window, cx);
-            self.reconcile_preview(window, cx);
-            cx.notify();
-        }
+        self.update_session(window, cx, |session| {
+            session.select_edit_input(
+                EditInput::Raw(RawWhiteBalance::Custom { kelvin, tint }),
+                std::time::Instant::now(),
+            )
+        });
     }
 }
 
