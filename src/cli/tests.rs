@@ -20,7 +20,7 @@ fn batch_options(args: &[&str]) -> BatchOptions {
 }
 
 #[test]
-fn dispatches_gui_paths_help_and_version() {
+fn gui_accepts_a_single_path_including_escaped_command_names() {
     assert!(matches!(parse_args(&[]), Ok(Invocation::Gui(None))));
     for (args, expected) in [
         (&["one.dng"][..], "one.dng"),
@@ -31,33 +31,6 @@ fn dispatches_gui_paths_help_and_version() {
         assert!(
             matches!(parse_args(args), Ok(Invocation::Gui(Some(path))) if path == Path::new(expected))
         );
-    }
-    for flag in ["-h", "--help", "help"] {
-        assert!(matches!(
-            parse_args(&[flag]),
-            Ok(Invocation::Cli(Command::Help))
-        ));
-    }
-    for flag in ["-V", "--version"] {
-        assert!(matches!(
-            parse_args(&[flag]),
-            Ok(Invocation::Cli(Command::Version))
-        ));
-    }
-    for flag in ["-h", "--help"] {
-        assert!(matches!(
-            parse_args(&["batch", flag]),
-            Ok(Invocation::Cli(Command::BatchHelp))
-        ));
-    }
-    for args in [
-        &["--"][..],
-        &["--bad"][..],
-        &["a.png", "b.png"][..],
-        &["batch"][..],
-        &["batch", "--"][..],
-    ] {
-        assert!(parse_args(args).is_err(), "{args:?}");
     }
 }
 
@@ -187,7 +160,6 @@ fn validates_batch_values_and_record_conflicts() {
         "--auto-exposure=auto",
         "--seed=18446744073709551616",
         "--seed=0x",
-        "--jobs=0",
         "--jobs=-1",
         "--suffix=foo/bar",
     ] {

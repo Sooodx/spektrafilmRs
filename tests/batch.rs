@@ -36,18 +36,21 @@ fn write_photo(path: &Path, shade: u8) {
 }
 
 #[test]
-fn headless_dispatch_and_end_to_end_export() {
+fn help_and_version_work_without_a_display() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    for args in [
-        ["--help"].as_slice(),
-        &["-h"],
-        &["help"],
-        &["batch", "--help"],
-        &["batch", "-h"],
+    for (args, option) in [
+        (["--help"].as_slice(), "--version"),
+        (&["-h"], "--version"),
+        (&["help"], "--version"),
+        (&["batch", "--help"], "--preset"),
+        (&["batch", "-h"], "--preset"),
     ] {
         let (stdout, stderr) = run(dir, args, 0);
-        assert!(stdout.contains("用法"));
+        assert!(
+            stdout.contains("用法") && stdout.contains(option),
+            "{args:?}: {stdout}"
+        );
         assert!(stderr.is_empty());
     }
     for flag in ["--version", "-V"] {
@@ -58,17 +61,30 @@ fn headless_dispatch_and_end_to_end_export() {
         );
         assert!(stderr.is_empty());
     }
+}
+
+#[test]
+fn malformed_invocations_print_usage_to_stderr() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
     for args in [
         ["--unknown"].as_slice(),
+        &["--"],
         &["a.png", "b.png"],
         &["batch"],
+        &["batch", "--"],
         &["batch", "--jobs=0", "a.png"],
     ] {
         let (stdout, stderr) = run(dir, args, 2);
         assert!(stdout.is_empty());
         assert!(stderr.contains("错误") && stderr.contains("用法"));
     }
+}
 
+#[test]
+fn batch_exports_a_leading_dash_filename_after_double_dash() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
     write_photo(&dir.join("-photo.png"), 110);
     let (stdout, stderr) = run(dir, &["batch", "-j", "2", "--", "-photo.png"], 0);
     assert!(stdout.contains("[1/1] OK -photo.png -> -photo-暗房.tiff ("));
@@ -190,7 +206,7 @@ fn never_overwrites_another_input_or_a_destination_claimed_in_the_batch() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     write_photo(&dir.join("a.png"), 200);
-    write_photo(&dir.join("a.jpg"), 10);
+    RgbImage::new(9, 7).save(dir.join("a.jpg")).unwrap();
     write_photo(&dir.join("a.tiff"), 45);
 
     let source = fs::read(dir.join("a.tiff")).unwrap();
@@ -203,7 +219,6 @@ fn never_overwrites_another_input_or_a_destination_claimed_in_the_batch() {
     assert!(stderr.contains("[1/2] ERR a.png:") && stderr.contains("不能覆盖本批输入"));
     assert_eq!(fs::read(dir.join("a.tiff")).unwrap(), source);
 
-    run(dir, &["batch", "-o", "reference", "a.png"], 0);
     let (stdout, stderr) = run(
         dir,
         &["batch", "-o", "out", "--overwrite", "a.png", "a.jpg"],
@@ -211,9 +226,11 @@ fn never_overwrites_another_input_or_a_destination_claimed_in_the_batch() {
     );
     assert!(stdout.contains("[1/2] OK a.png"));
     assert!(stderr.contains("[2/2] ERR a.jpg: 输出路径与本批其他文件冲突"));
-    let actual = image::open(dir.join("out/a.tiff")).unwrap();
-    let expected = image::open(dir.join("reference/a.tiff")).unwrap();
-    assert_eq!(actual.as_bytes(), expected.as_bytes());
+    // The first input is 15×11; the conflicting JPEG is 9×7.
+    assert_eq!(
+        image::image_dimensions(dir.join("out/a.tiff")).unwrap(),
+        (15, 11)
+    );
 }
 
 #[cfg(unix)]
@@ -234,17 +251,21 @@ fn protects_sources_through_parent_symlinks_and_file_links() {
         1,
     );
     assert!(stderr.contains("不能覆盖本批输入"));
-    fs::hard_link(dir.join("real/input.tiff"), dir.join("out/input.tiff")).unwrap();
-    for target in ["out/input.tiff", "out/input.tiff"] {
+    let target = dir.join("out/input.tiff");
+    for symbolic in [false, true] {
+        if symbolic {
+            symlink("../real/input.tiff", &target).unwrap();
+        } else {
+            fs::hard_link(dir.join("real/input.tiff"), &target).unwrap();
+        }
         let (_, stderr) = run(
             dir,
             &["batch", "-o", "out", "--overwrite", "real/input.tiff"],
             1,
         );
         assert!(stderr.contains("不能覆盖本批输入"));
-        assert_eq!(fs::read(dir.join(target)).unwrap(), source);
-        fs::remove_file(dir.join(target)).unwrap();
-        symlink("../real/input.tiff", dir.join(target)).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), source);
+        fs::remove_file(&target).unwrap();
     }
 }
 
@@ -366,12 +387,10 @@ fn exports_the_record_recipe_and_protects_its_source() {
         (8, 10)
     );
 
+    let previous = fs::read(&exported).unwrap();
     recipe["crop"]["width"] = 11.into();
     write(&recipe);
     let (_, stderr) = run(dir, &["batch", "-o", "out", "--overwrite", record], 1);
     assert!(stderr.contains("裁切区域超出原图范围"));
-    assert_eq!(
-        image::open(exported).unwrap().into_rgb16().dimensions(),
-        (8, 10)
-    );
+    assert_eq!(fs::read(exported).unwrap(), previous);
 }

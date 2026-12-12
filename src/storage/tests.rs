@@ -106,6 +106,7 @@ fn live_protection_rechecks_missing_and_replaced_sources_at_commit() {
             Err(CommitError::Callback(ProtectionError::Conflict))
         ));
         assert_eq!(fs::read(&source).unwrap(), b"original");
+        assert_eq!(fs::read(out.path()).unwrap(), b"original");
         fs::remove_file(&source).unwrap();
     }
 }
@@ -367,10 +368,11 @@ fn json_writes_count_newline_in_both_formats_and_honor_commit_guard() {
         };
         write_json_object(&out, &value, options, || Ok(())).unwrap();
         assert_eq!(fs::read_to_string(out.path()).unwrap(), expected);
+        let replacement = json!({"x":2});
         assert!(matches!(
             write_json_object(
                 &out,
-                &value,
+                &replacement,
                 WriteOptions {
                     max_bytes: options.max_bytes - 1,
                     ..options
@@ -379,10 +381,11 @@ fn json_writes_count_newline_in_both_formats_and_honor_commit_guard() {
             ),
             Err(WriteError::TooLarge)
         ));
+        assert_eq!(fs::read_to_string(out.path()).unwrap(), expected);
         assert!(matches!(
             write_json_object(
                 &out,
-                &value,
+                &replacement,
                 WriteOptions {
                     replace_existing: false,
                     ..options
@@ -391,6 +394,7 @@ fn json_writes_count_newline_in_both_formats_and_honor_commit_guard() {
             ),
             Err(WriteError::DestinationExists)
         ));
+        assert_eq!(fs::read_to_string(out.path()).unwrap(), expected);
         assert!(matches!(
             write_json_object(&out, &json!({}), options, || protect_source(
                 out.path(),

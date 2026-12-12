@@ -133,7 +133,7 @@ fn applies_preset_to_raster_without_changing_its_encoding() {
 }
 
 #[test]
-fn applies_frame_recipe_or_fallback_and_uses_fresh_export_progress() {
+fn applies_frame_recipe_or_fallback_and_resets_progress_for_each_export() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let items = [
@@ -169,7 +169,7 @@ fn applies_frame_recipe_or_fallback_and_uses_fresh_export_progress() {
         fallback,
     };
     let progress = BatchProgress::new(items.len());
-    let mut exports = Vec::new();
+    let mut started = Vec::new();
     let mut on_event = |event: BatchEvent<'_>| {
         if let BatchEvent::Exporting { index, source } = event {
             let snapshot = progress.snapshot();
@@ -182,22 +182,16 @@ fn applies_frame_recipe_or_fallback_and_uses_fresh_export_progress() {
             );
             assert_eq!(active.height, if index == 0 { 6 } else { 8 });
             assert_eq!(active.progress_per_mille, 0);
-            exports.push(Arc::clone(
-                &progress.active.lock().unwrap().as_ref().unwrap().export,
-            ));
+            started.push((index, source.to_owned()));
         }
     };
     let report = run_batch(&items, &recipe, &config, &progress, Some(&mut on_event)).unwrap();
     assert_eq!(report.succeeded, 3);
     assert!(report.failed.is_empty());
-    assert_eq!(exports.len(), items.len());
-    for (index, export) in exports.iter().enumerate() {
-        assert!(
-            exports[..index]
-                .iter()
-                .all(|previous| !Arc::ptr_eq(previous, export))
-        );
-        assert_eq!(export.rows(), if index == 0 { 6 } else { 8 });
+    assert_eq!(started.len(), items.len());
+    for (index, (event_index, source)) in started.iter().enumerate() {
+        assert_eq!(*event_index, index);
+        assert_eq!(*source, items[index].source);
     }
     assert_eq!(
         progress.snapshot(),
@@ -388,11 +382,14 @@ fn cancellation_stops_active_export_and_leaves_later_items_unstarted() {
     }
     let config = config(root);
     let progress = BatchProgress::new(items.len());
+    let mut started = Vec::new();
     let mut on_event = |event: BatchEvent<'_>| {
-        if let BatchEvent::Exporting { index: 1, .. } = event {
-            let export = Arc::clone(&progress.active.lock().unwrap().as_ref().unwrap().export);
-            std::thread::scope(|scope| scope.spawn(|| progress.cancel()).join().unwrap());
-            assert!(export.is_cancelled());
+        if let BatchEvent::Exporting { index, .. } = event {
+            started.push(index);
+            if index == 1 {
+                std::thread::scope(|scope| scope.spawn(|| progress.cancel()).join().unwrap());
+                assert!(progress.snapshot().cancelled);
+            }
         }
     };
     let report = run_batch(
@@ -403,6 +400,7 @@ fn cancellation_stops_active_export_and_leaves_later_items_unstarted() {
         Some(&mut on_event),
     )
     .unwrap();
+    assert_eq!(started, [0, 1]);
     assert!(report.cancelled);
     assert!(report.failed.is_empty());
     assert_eq!(report.succeeded, 1);

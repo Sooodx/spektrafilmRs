@@ -31,31 +31,53 @@ fn recipe_settings() -> Settings {
     }
 }
 
-fn input_json(input: EditInput) -> Value {
-    serde_json::to_value(StoredInput::from(input)).unwrap()
-}
-
 #[test]
 fn round_trips_all_input_modes_and_exact_adjustments() {
     let directory = tempdir().unwrap();
     let source = directory.path().join("负片.tif");
     let path = directory.path().join(RECORD_NAME);
     let mut record = record(source);
-    for input in [
-        EditInput::Raster(InputEncoding::Srgb),
-        EditInput::Raster(InputEncoding::LinearSrgb),
-        EditInput::Raster(InputEncoding::LinearProPhoto),
-        EditInput::Raw(RawWhiteBalance::Camera),
-        EditInput::Raw(RawWhiteBalance::Daylight),
-        EditInput::Raw(RawWhiteBalance::Tungsten),
-        EditInput::Raw(RawWhiteBalance::Custom {
-            kelvin: 2500,
-            tint: -100,
-        }),
-        EditInput::Raw(RawWhiteBalance::Custom {
-            kelvin: 10000,
-            tint: 100,
-        }),
+    use EditInput::{Raster, Raw};
+    use RawWhiteBalance::{Camera, Custom, Daylight, Tungsten};
+    for (input, expected_json) in [
+        (
+            Raster(InputEncoding::Srgb),
+            json!({"kind":"raster", "encoding":"srgb"}),
+        ),
+        (
+            Raster(InputEncoding::LinearSrgb),
+            json!({"kind":"raster", "encoding":"linear-srgb"}),
+        ),
+        (
+            Raster(InputEncoding::LinearProPhoto),
+            json!({"kind":"raster", "encoding":"linear-pro-photo"}),
+        ),
+        (
+            Raw(Camera),
+            json!({"kind":"raw", "white_balance":{"mode":"camera"}}),
+        ),
+        (
+            Raw(Daylight),
+            json!({"kind":"raw", "white_balance":{"mode":"daylight"}}),
+        ),
+        (
+            Raw(Tungsten),
+            json!({"kind":"raw", "white_balance":{"mode":"tungsten"}}),
+        ),
+        (
+            Raw(Custom {
+                kelvin: 2500,
+                tint: -100,
+            }),
+            json!({"kind":"raw", "white_balance":{"mode":"custom", "kelvin":2500, "tint":-100}}),
+        ),
+        (
+            Raw(Custom {
+                kelvin: 10000,
+                tint: 100,
+            }),
+            json!({"kind":"raw", "white_balance":{"mode":"custom", "kelvin":10000, "tint":100}}),
+        ),
     ] {
         record.parameters.input = input;
         record.write(&path, true).unwrap();
@@ -73,7 +95,8 @@ fn round_trips_all_input_modes_and_exact_adjustments() {
         assert_eq!(read.source, record.source);
         assert_eq!(read.parameters.effect_seed, 0);
         assert_eq!(read.parameters.settings.spatial, SpatialSettings::default());
-        assert_eq!(input_json(read.parameters.input), input_json(input));
+        assert_eq!(stored["input"], expected_json);
+        assert_eq!(read.parameters.input, input);
         let expected = record.parameters.settings;
         let actual = read.parameters.settings;
         assert_eq!(actual.film, expected.film);
@@ -149,7 +172,15 @@ fn rejects_broken_or_oversized_records() {
     assert!(matches!(EditRecord::read(&path), Err(err) if err.contains("版本 2")));
     fs::write(&path, br#"{"kind":"other-recipe","version":1}"#).unwrap();
     assert!(matches!(EditRecord::read(&path), Err(err) if err.contains("不是 spektrafilm")));
-    fs::write(&path, vec![b' '; MAX_RECORD_BYTES as usize + 1]).unwrap();
+    record(directory.path().join("source.tif"))
+        .write(&path, true)
+        .unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.resize(64 * 1024, b' ');
+    fs::write(&path, &bytes).unwrap();
+    EditRecord::read(&path).unwrap();
+    bytes.push(b' ');
+    fs::write(&path, bytes).unwrap();
     assert!(matches!(EditRecord::read(&path), Err(err) if err.contains("64 KiB")));
     assert!(EditRecord::read(directory.path()).is_err());
 }
@@ -914,7 +945,7 @@ fn preset_read_checks_file_type_size_kind_and_version_before_settings() {
         EditPreset::from_parameters(preset_parameters(EditInput::Raw(RawWhiteBalance::Camera)));
     preset.write(&path, None, true).unwrap();
     let mut bytes = fs::read(&path).unwrap();
-    bytes.resize(MAX_RECORD_BYTES as usize, b' ');
+    bytes.resize(64 * 1024, b' ');
     fs::write(&path, &bytes).unwrap();
     assert_eq!(EditPreset::read(&path).unwrap(), preset);
     bytes.push(b' ');
