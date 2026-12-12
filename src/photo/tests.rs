@@ -2134,7 +2134,7 @@ fn cancelling_during_encoding_discards_each_export() {
             .with_extension(format.extension());
         let progress = ExportProgress::default();
         let result = persist_export(
-            &path,
+            &WriteTarget::resolve(&path).unwrap(),
             true,
             &progress,
             || panic!("cancelled export reached the commit callback"),

@@ -99,14 +99,8 @@ impl EditPreset {
         let source = protected_source
             .map(|source| absolute_source(source, LABEL))
             .transpose()?;
-        let (directory, name) = write_target(path, LABEL)?;
-        write_json(
-            &directory.join(name),
-            &stored,
-            source.as_deref(),
-            replace_existing,
-            LABEL,
-        )
+        let target = write_target(path, LABEL)?;
+        write_json(&target, &stored, source.as_deref(), replace_existing, LABEL)
     }
 
     fn validate(&self) -> Result<(), String> {

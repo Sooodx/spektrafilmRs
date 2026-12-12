@@ -7,9 +7,12 @@ use crate::{
         ExportError, ExportFormat, ExportProgress, InputEncoding, Photo, RawWhiteBalance, Rotation,
         is_raw_path,
     },
+    storage::{
+        self, OutputClaims, ProtectedSources, ProtectionError, WriteTarget, ensure_output_directory,
+    },
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     ffi::OsStr,
     fs, io,
     path::{Component, Path, PathBuf},
@@ -173,96 +176,17 @@ impl DirectoryScan<'_> {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct FileIdentities {
-    #[cfg(unix)]
-    files: HashSet<(u64, u64)>,
-    #[cfg(windows)]
-    files: Vec<PathBuf>,
-}
-
-impl FileIdentities {
-    pub(crate) fn insert(&mut self, path: &Path) {
-        if let Ok(metadata) = path.metadata()
-            && metadata.is_file()
-        {
-            #[cfg(unix)]
-            self.files.insert(crate::edit::file_identity(&metadata));
-            #[cfg(windows)]
-            self.files.push(path.to_owned());
-        }
-    }
-
-    pub(crate) fn contains(&self, path: &Path) -> Result<bool, String> {
-        let check_error = |error| format!("无法检查输出路径 · {error}");
-        let metadata = match path.metadata() {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(check_error(error)),
-        };
-        #[cfg(unix)]
-        return Ok(self.files.contains(&crate::edit::file_identity(&metadata)));
-        #[cfg(windows)]
-        {
-            if metadata.is_file() {
-                for source in &self.files {
-                    if crate::edit::same_file(source, path).map_err(check_error)? {
-                        return Ok(true);
-                    }
-                }
-            }
-            Ok(false)
-        }
+pub(crate) fn protection_error(error: ProtectionError) -> String {
+    match error {
+        ProtectionError::Conflict => "输出不能覆盖本批输入、原片或指向它们的文件".into(),
+        ProtectionError::Io(error) => format!("无法检查输出路径 · {error}"),
     }
 }
 
-#[derive(Default)]
-pub(crate) struct ProtectedSources {
-    entries: HashSet<PathBuf>,
-    identities: FileIdentities,
-}
-
-impl ProtectedSources {
-    pub(crate) fn new<'a>(sources: impl Iterator<Item = &'a Path>) -> Self {
-        let mut protected = Self::default();
-        for source in sources {
-            if let Ok(path) = std::path::absolute(source) {
-                protected.entries.insert(path);
-            }
-            if let Some(entry) = source.file_name().and_then(|name| {
-                parent_dir(source)
-                    .canonicalize()
-                    .ok()
-                    .map(|parent| parent.join(name))
-            }) {
-                protected.entries.insert(entry);
-            }
-            protected.identities.insert(source);
-        }
-        protected
-    }
-
-    pub(crate) fn check(&self, destination: &Path) -> Result<(), String> {
-        if self.entries.contains(destination) || self.identities.contains(destination)? {
-            return Err("输出不能覆盖本批输入、原片或指向它们的文件".into());
-        }
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct OutputClaims {
-    paths: HashSet<PathBuf>,
-    written: FileIdentities,
-}
-
-impl OutputClaims {
-    pub(crate) fn claim(&mut self, destination: &Path) -> Result<(), String> {
-        // File identity also catches alternate spellings on case-insensitive volumes.
-        if !self.paths.insert(destination.to_owned()) || self.written.contains(destination)? {
-            return Err("输出路径与本批其他文件冲突".into());
-        }
-        Ok(())
+pub(crate) fn claim_error(error: ProtectionError) -> String {
+    match error {
+        ProtectionError::Conflict => "输出路径与本批其他文件冲突".into(),
+        ProtectionError::Io(error) => format!("无法检查输出路径 · {error}"),
     }
 }
 
@@ -270,13 +194,6 @@ fn parent_dir(path: &Path) -> &Path {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
-}
-
-pub(crate) fn ensure_output_directory(directory: &Path) -> Result<PathBuf, String> {
-    fs::create_dir_all(directory).map_err(|error| format!("无法创建输出目录 · {error}"))?;
-    directory
-        .canonicalize()
-        .map_err(|error| format!("无法定位输出目录 · {error}"))
 }
 
 pub(crate) fn open_photo(
@@ -606,7 +523,8 @@ pub(crate) fn run_batch(
                 .iter()
                 .map(|item| item.source.as_path())
                 .chain(config.protected_sources.iter().map(PathBuf::as_path)),
-        ),
+        )
+        .map_err(protection_error)?,
         ExportOptions {
             format: config.format,
             color_space: config.color_space,
@@ -789,12 +707,18 @@ impl BatchExecutor {
         exporting: impl FnOnce(u32),
     ) -> Result<ItemOutput, String> {
         let directory = ensure_output_directory(parent_dir(&output))?;
-        let destination = directory.join(output.file_name().ok_or("输出需要文件名")?);
-        self.claimed.claim(&destination)?;
+        let destination = WriteTarget::in_directory(
+            &directory,
+            storage::file_name(&output).ok_or("输出需要文件名")?,
+        )
+        .map_err(|error| error.message("输出"))?;
+        self.claimed.claim(&destination).map_err(claim_error)?;
         if self.options.existing_output == ExistingOutput::Skip {
-            match destination.symlink_metadata() {
+            match destination.path().symlink_metadata() {
                 Ok(_) => {
-                    self.claimed.written.insert(&destination);
+                    self.claimed
+                        .remember_existing(&destination)
+                        .map_err(claim_error)?;
                     return Ok(ItemOutput::Skipped(output));
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -802,7 +726,9 @@ impl BatchExecutor {
             }
         }
 
-        self.protected.check(&destination)?;
+        self.protected
+            .check(&destination)
+            .map_err(protection_error)?;
 
         let (photo, parameters) = input.open()?;
         if progress.is_cancelled() {
@@ -832,7 +758,7 @@ impl BatchExecutor {
             parameters.crop,
             self.options.existing_output == ExistingOutput::Replace,
             progress,
-            || self.protected.check(&destination),
+            || self.protected.check(&destination).map_err(protection_error),
         );
         let outcome = match result {
             Ok(()) => ItemOutput::Succeeded(output),
@@ -849,7 +775,9 @@ impl BatchExecutor {
                 ));
             }
         };
-        self.claimed.written.insert(&destination);
+        self.claimed
+            .remember_existing(&destination)
+            .map_err(claim_error)?;
         Ok(outcome)
     }
 }

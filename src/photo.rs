@@ -6,6 +6,7 @@ use crate::engine::render::{
     ProgressUpdate, RenderError,
 };
 use crate::engine::{Engine, OutputColorSpace, SpatialOrigin, check_cancelled};
+use crate::storage::{CommitError, CommitOptions, Durability, WriteTarget, commit_file};
 use image::{
     DynamicImage, GenericImageView, ImageBuffer, ImageDecoder, ImageEncoder, ImageFormat,
     ImageReader, Rgb, Rgb32FImage, RgbaImage, codecs::jpeg::JpegEncoder, metadata::Orientation,
@@ -18,7 +19,6 @@ use std::{
     path::Path,
     sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering},
 };
-use tempfile::NamedTempFile;
 use tiff::{
     encoder::{
         TiffEncoder,
@@ -383,36 +383,77 @@ impl From<ExportError> for String {
     }
 }
 
+// Keep a previously checked entry pinned, including when its parent was a symlink.
+pub(crate) enum ExportDestination<'a> {
+    Path(&'a Path),
+    Resolved(&'a WriteTarget),
+}
+
+impl<'a> From<&'a Path> for ExportDestination<'a> {
+    fn from(path: &'a Path) -> Self {
+        Self::Path(path)
+    }
+}
+
+impl<'a> From<&'a std::path::PathBuf> for ExportDestination<'a> {
+    fn from(path: &'a std::path::PathBuf) -> Self {
+        Self::Path(path)
+    }
+}
+
+impl<'a> From<&'a WriteTarget> for ExportDestination<'a> {
+    fn from(target: &'a WriteTarget) -> Self {
+        Self::Resolved(target)
+    }
+}
+
+impl<'a> ExportDestination<'a> {
+    fn resolve(
+        self,
+        format: ExportFormat,
+    ) -> Result<std::borrow::Cow<'a, WriteTarget>, ExportError> {
+        use std::borrow::Cow;
+        let path = match self {
+            Self::Path(path) => path,
+            Self::Resolved(target) => Path::new(target.file_name()),
+        };
+        if !format.accepts(path) {
+            return Err(ExportError::Other(format.extension_error().into()));
+        }
+        match self {
+            Self::Resolved(target) => Ok(Cow::Borrowed(target)),
+            Self::Path(path) => WriteTarget::resolve(path)
+                .map(Cow::Owned)
+                .map_err(|error| ExportError::Other(error.message("输出"))),
+        }
+    }
+}
+
 fn persist_export(
-    path: &Path,
+    target: &WriteTarget,
     replace_existing: bool,
     progress: &ExportProgress,
     before_commit: impl FnOnce() -> Result<(), String>,
     encode: impl FnOnce(&mut File, &Path) -> Result<(), String>,
 ) -> Result<(), ExportError> {
     progress.check_cancelled()?;
-    let directory = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut output = NamedTempFile::new_in(directory).map_err(|e| e.to_string())?;
-    encode(output.as_file_mut(), directory)?;
-    progress.begin_commit()?;
-    before_commit()?;
-    if replace_existing {
-        output.persist(path)
-    } else {
-        output.persist_noclobber(path)
-    }
-    .map_err(|error| {
-        let message = error.to_string();
-        if !replace_existing && error.error.kind() == io::ErrorKind::AlreadyExists {
-            ExportError::DestinationExists(message)
-        } else {
-            ExportError::Other(message)
-        }
-    })?;
-    Ok(())
+    commit_file(
+        target,
+        CommitOptions {
+            replace_existing,
+            durability: Durability::Standard,
+        },
+        encode,
+        || {
+            progress.begin_commit()?;
+            before_commit()
+        },
+    )
+    .map_err(|error| match error {
+        CommitError::DestinationExists(message) => ExportError::DestinationExists(message),
+        CommitError::Io(error) => ExportError::Other(error.to_string()),
+        CommitError::Callback(error) => ExportError::Other(error),
+    })
 }
 
 /// Quantize as the JPEG encoder reads its blocks to avoid a second page-size buffer.
@@ -438,8 +479,8 @@ impl GenericImageView for JpegRgb16<'_> {
     }
 }
 
-pub(crate) fn export_encoded_rgb16(
-    path: &Path,
+pub(crate) fn export_encoded_rgb16<'a>(
+    destination: impl Into<ExportDestination<'a>>,
     rgb: &ImageBuffer<Rgb<u16>, Vec<u16>>,
     format: ExportFormat,
     color_space: OutputColorSpace,
@@ -452,9 +493,7 @@ pub(crate) fn export_encoded_rgb16(
             .to_owned()
             .into());
     }
-    if !format.accepts(path) {
-        return Err(format.extension_error().to_owned().into());
-    }
+    let target = destination.into().resolve(format)?;
     let (width, height) = rgb.dimensions();
     if width == 0 || height == 0 {
         return Err("图像宽高必须大于 0".to_owned().into());
@@ -463,7 +502,7 @@ pub(crate) fn export_encoded_rgb16(
         return Err("JPEG 的宽和高不能超过 65535 像素".to_owned().into());
     }
     persist_export(
-        path,
+        &target,
         replace_existing,
         progress,
         before_commit,
@@ -982,6 +1021,7 @@ impl Photo {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn export(
         &self,
         path: &Path,
@@ -1008,9 +1048,9 @@ impl Photo {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn export_checked(
+    pub(crate) fn export_checked<'a>(
         &self,
-        path: &Path,
+        destination: impl Into<ExportDestination<'a>>,
         engine: &Engine,
         format: ExportFormat,
         color_space: OutputColorSpace,
@@ -1020,9 +1060,7 @@ impl Photo {
         progress: &ExportProgress,
         before_commit: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), ExportError> {
-        if !format.accepts(path) {
-            return Err(ExportError::Other(format.extension_error().into()));
-        }
+        let target = destination.into().resolve(format)?;
         let rect = self
             .resolve_crop(rotation, crop)?
             .unwrap_or_else(|| self.rotated_full_rect(rotation));
@@ -1032,7 +1070,7 @@ impl Photo {
             ));
         }
         persist_export(
-            path,
+            &target,
             replace_existing,
             progress,
             before_commit,

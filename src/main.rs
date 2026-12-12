@@ -7,6 +7,7 @@ mod edit;
 mod engine;
 mod photo;
 mod roll;
+mod storage;
 mod ui;
 
 use gpui::{

@@ -1,12 +1,13 @@
 use crate::{
     batch::{
         BatchEvent, BatchItem, BatchOutcome, BatchProgress, ExistingOutput, ExportOptions,
-        InputRecipe, JobInput, ProtectedSources, discover_inputs, output_name, photo_parameters,
+        InputRecipe, JobInput, discover_inputs, output_name, photo_parameters, protection_error,
         run_jobs, valid_suffix,
     },
     edit::{EditInput, EditPreset, edit_record_stem, is_edit_record_path, is_preset_path},
     engine::{AutoExposureSettings, OutputColorSpace},
     photo::{ExportFormat, InputEncoding, MeteringMethod, RawWhiteBalance},
+    storage::ProtectedSources,
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -334,14 +335,15 @@ impl BatchOptions {
                 .num_threads(jobs)
                 .build()
                 .map_err(|error| format!("无法创建批处理线程池 · {error}"))?;
-            Ok(pool.install(|| self.process(items, preset)))
+            pool.install(|| self.process(items, preset))
         } else {
-            Ok(self.process(items, preset))
+            self.process(items, preset)
         }
     }
 
-    fn process(&self, items: Vec<BatchItem>, preset: Option<EditPreset>) -> bool {
-        let protected = ProtectedSources::new(items.iter().flat_map(BatchItem::sources));
+    fn process(&self, items: Vec<BatchItem>, preset: Option<EditPreset>) -> Result<bool, String> {
+        let protected = ProtectedSources::new(items.iter().flat_map(BatchItem::sources))
+            .map_err(protection_error)?;
         let total = items.len();
         let mut on_event = |event: BatchEvent<'_>| match event {
             BatchEvent::Finished {
@@ -397,7 +399,7 @@ impl BatchOptions {
         } else {
             eprintln!("{summary}");
         }
-        failed == 0
+        Ok(failed == 0)
     }
 
     fn prepare_job<'a>(

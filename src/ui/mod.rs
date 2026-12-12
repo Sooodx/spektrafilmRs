@@ -12,6 +12,7 @@ mod session_adapter;
 use crate::{
     batch::{BatchProgress, BatchReport},
     contact_sheet::{ContactSheetProgress, ContactSheetReport},
+    storage::{ProtectionError, WriteTarget, protect_source},
 };
 use crate::{
     edit::{EditInput, EditPreset, EditRecord, PRESET_SUFFIX, is_edit_record_path, is_preset_path},
@@ -1413,25 +1414,30 @@ fn export_photo(
         return Err(format.extension_error().into());
     }
 
-    if path == source
-        || std::fs::canonicalize(&path)
-            .is_ok_and(|path| std::fs::canonicalize(source).is_ok_and(|source| path == source))
-    {
-        return Err("请选择与原图不同的文件名".into());
-    }
+    let target = WriteTarget::resolve(&path).map_err(|error| error.message("输出"))?;
+    let check_source = || {
+        protect_source(source, &target).map_err(|error| match error {
+            ProtectionError::Conflict => "请选择与原图不同的文件名".into(),
+            ProtectionError::Io(error) => format!("无法检查输出路径 · {error}"),
+        })
+    };
+    check_source()?;
 
     let engine = Engine::new_with_exposure(settings, effect_seed, auto_exposure_ev)?;
     // The save dialog could only confirm overwrite for the exact path it returned.
-    photo.export(
-        &path,
-        &engine,
-        format,
-        color_space,
-        rotation,
-        crop,
-        !needs_extension,
-        progress,
-    )?;
+    photo
+        .export_checked(
+            &target,
+            &engine,
+            format,
+            color_space,
+            rotation,
+            crop,
+            !needs_extension,
+            progress,
+            check_source,
+        )
+        .map_err(String::from)?;
     Ok(path)
 }
 
@@ -1497,6 +1503,88 @@ fn dialog_directory(path: &Path) -> &Path {
 mod tests {
     use super::*;
     use crate::{edit::EditParameters, photo::RawWhiteBalance};
+
+    fn export_jpeg(source: &Path, selected: PathBuf) -> Result<PathBuf, String> {
+        let photo = Photo::open(source, InputEncoding::Srgb).unwrap();
+        export_photo(
+            &photo,
+            Settings::default(),
+            0,
+            0.,
+            source,
+            selected,
+            ExportFormat::Jpeg,
+            OutputColorSpace::Srgb,
+            Rotation::None,
+            None,
+            &ExportProgress::default(),
+        )
+    }
+
+    #[test]
+    fn export_checks_the_completed_name_before_encoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("photo.jpg");
+        image::RgbImage::new(8, 6).save(&source).unwrap();
+        let original = std::fs::read(&source).unwrap();
+        assert_eq!(
+            export_jpeg(&source, dir.path().join("photo")),
+            Err("请选择与原图不同的文件名".into())
+        );
+        assert_eq!(std::fs::read(source).unwrap(), original);
+    }
+
+    #[test]
+    fn export_never_replaces_an_unconfirmed_completed_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("photo.jpg");
+        image::RgbImage::new(8, 6).save(&source).unwrap();
+        let out = dir.path().join("copy.jpg");
+        std::fs::write(&out, b"existing").unwrap();
+        let error = export_jpeg(&source, dir.path().join("copy")).unwrap_err();
+        assert_ne!(error, "请选择与原图不同的文件名");
+        assert_eq!(std::fs::read(&out).unwrap(), b"existing");
+        assert_eq!(export_jpeg(&source, out.clone()).unwrap(), out);
+        assert_eq!(image::image_dimensions(out).unwrap(), (8, 6));
+    }
+
+    #[test]
+    fn export_rejects_hard_links_to_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("photo.jpg");
+        image::RgbImage::new(8, 6).save(&source).unwrap();
+        let out = dir.path().join("copy.jpg");
+        std::fs::hard_link(&source, &out).unwrap();
+        assert_eq!(
+            export_jpeg(&source, out),
+            Err("请选择与原图不同的文件名".into())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_checks_parent_aliases_but_returns_the_display_path() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("photo.jpg");
+        image::RgbImage::new(8, 6).save(&source).unwrap();
+        let alias = dir.path().join("alias");
+        symlink(dir.path(), &alias).unwrap();
+        assert_eq!(
+            export_jpeg(&source, alias.join("photo.jpg")),
+            Err("请选择与原图不同的文件名".into())
+        );
+        let out = export_jpeg(&source, alias.join("copy")).unwrap();
+        assert_eq!(out, alias.join("copy.jpg"));
+        assert!(dir.path().join("copy.jpg").is_file());
+        let link = alias.join("loop.jpg");
+        symlink(&link, &link).unwrap();
+        assert!(
+            export_jpeg(&source, link)
+                .unwrap_err()
+                .starts_with("无法检查输出路径")
+        );
+    }
 
     #[test]
     fn edit_save_only_replaces_the_exact_path_confirmed_by_the_dialog() {

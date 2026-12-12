@@ -1,5 +1,9 @@
 //! Versioned recipes for reapplying darkroom adjustments to a source photo.
 
+use crate::storage::{
+    self, JsonFormatting, ProtectionError, ReadError, ReadOptions, SymlinkPolicy, WriteError,
+    WriteOptions, WriteTarget, file_name,
+};
 use crate::{
     engine::{
         AutoExposureSettings, DiffusionFilterFamily, DiffusionFilterSettings, FILM_INFOS,
@@ -11,13 +15,12 @@ use crate::{
     },
 };
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use std::fs;
 use std::{
     ffi::OsStr,
-    fs::{self, File},
-    io::{self, Read, Write},
     path::{self, Path, PathBuf},
 };
-use tempfile::NamedTempFile;
 
 mod history;
 mod preset;
@@ -110,13 +113,12 @@ impl EditRecord {
     pub(crate) fn write(&self, path: &Path, replace_existing: bool) -> Result<(), String> {
         self.parameters.validate()?;
         let source = absolute_source(&self.source, "编辑记录")?;
-        let (directory, name) = write_target(path, "编辑记录")?;
-        let target = directory.join(name);
+        let target = write_target(path, "编辑记录")?;
         let stored_source = match source
             .parent()
             .and_then(|parent| parent.canonicalize().ok())
         {
-            Some(source_directory) if source_directory == directory => {
+            Some(source_directory) if source_directory == target.directory() => {
                 Path::new(source.file_name().ok_or("原片路径需要文件名")?)
             }
             _ => &source,
@@ -194,130 +196,57 @@ fn open_record_source_at_size(
 }
 
 fn read_json_object(path: &Path, label: &str) -> Result<Vec<u8>, String> {
-    let read_error = |err| format!("无法读取{label} · {err}");
-    let metadata = fs::metadata(path).map_err(read_error)?;
-    if !metadata.is_file() {
-        return Err(format!("{label}必须是普通文件"));
-    }
-    if metadata.len() > MAX_RECORD_BYTES {
-        return Err(format!("{label}超过 64 KiB"));
-    }
-    let mut bytes = Vec::new();
-    File::open(path)
-        .map_err(read_error)?
-        .take(MAX_RECORD_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(read_error)?;
-    if bytes.len() as u64 > MAX_RECORD_BYTES {
-        return Err(format!("{label}超过 64 KiB"));
-    }
-    if !matches!(
-        bytes.iter().find(|byte| !byte.is_ascii_whitespace()),
-        Some(b'{')
-    ) {
-        return Err(format!("{label}必须是 JSON 对象"));
-    }
-    Ok(bytes)
+    storage::read_json_object(
+        path,
+        ReadOptions {
+            max_bytes: MAX_RECORD_BYTES,
+            symlinks: SymlinkPolicy::Follow,
+        },
+    )
+    .map_err(|error| match error {
+        ReadError::NotFound(error) | ReadError::Io(error) => format!("无法读取{label} · {error}"),
+        ReadError::NotFile => format!("{label}必须是普通文件"),
+        ReadError::TooLarge => format!("{label}超过 64 KiB"),
+        ReadError::NotObject => format!("{label}必须是 JSON 对象"),
+    })
 }
 
-fn write_target<'a>(path: &'a Path, label: &str) -> Result<(PathBuf, &'a OsStr), String> {
-    let name = file_name(path).ok_or_else(|| format!("{label}需要文件名"))?;
-    let path = path::absolute(path).map_err(|err| format!("无法保存{label} · {err}"))?;
-    let directory = path
-        .parent()
-        .ok_or_else(|| format!("无法定位{label}的所在目录"))?;
-    // Resolve the parent once so the temporary and final paths share the same directory.
-    let directory = directory
-        .canonicalize()
-        .map_err(|err| format!("无法保存{label} · {err}"))?;
-    Ok((directory, name))
+fn write_target(path: &Path, label: &str) -> Result<WriteTarget, String> {
+    WriteTarget::resolve(path).map_err(|error| error.message(label))
 }
 
 fn write_json(
-    target: &Path,
+    target: &WriteTarget,
     stored: &impl Serialize,
     protected_source: Option<&Path>,
     replace_existing: bool,
     label: &str,
 ) -> Result<(), String> {
-    let write_error = |err| format!("无法保存{label} · {err}");
-    let bytes =
-        serde_json::to_vec_pretty(stored).map_err(|err| format!("无法保存{label} · {err}"))?;
-    if bytes.len() as u64 >= MAX_RECORD_BYTES {
-        return Err(format!("{label}超过 64 KiB"));
-    }
-
-    let directory = target
-        .parent()
-        .ok_or_else(|| format!("无法定位{label}的所在目录"))?;
-    let mut temporary = NamedTempFile::new_in(directory).map_err(write_error)?;
-    temporary.write_all(&bytes).map_err(write_error)?;
-    temporary.write_all(b"\n").map_err(write_error)?;
-    temporary.as_file().sync_all().map_err(write_error)?;
-    if let Some(source) = protected_source {
-        protect_source(source, target, label)?;
-    }
-    if replace_existing {
-        temporary.persist(target)
-    } else {
-        temporary.persist_noclobber(target)
-    }
-    .map_err(|err| {
-        if !replace_existing && err.error.kind() == io::ErrorKind::AlreadyExists {
-            format!("{label}目标已存在")
-        } else {
-            write_error(err.error)
+    storage::write_json_object(
+        target,
+        stored,
+        WriteOptions {
+            max_bytes: MAX_RECORD_BYTES,
+            formatting: JsonFormatting::Pretty,
+            replace_existing,
+        },
+        || protected_source.map_or(Ok(()), |source| storage::protect_source(source, target)),
+    )
+    .map_err(|error| match error {
+        WriteError::TooLarge => format!("{label}超过 64 KiB"),
+        WriteError::DestinationExists => format!("{label}目标已存在"),
+        WriteError::Protection(ProtectionError::Conflict) => {
+            format!("{label}不能覆盖原片或指向原片的文件")
         }
-    })?;
-    Ok(())
+        WriteError::Protection(ProtectionError::Io(error)) | WriteError::Io(error) => {
+            format!("无法保存{label} · {error}")
+        }
+        WriteError::Serialize(error) => format!("无法保存{label} · {error}"),
+    })
 }
 
 fn record_read_error(err: impl std::fmt::Display) -> String {
     format!("无法读取编辑记录 · {err}")
-}
-
-fn protect_source(source: &Path, target: &Path, label: &str) -> Result<(), String> {
-    let resolved_source_entry = source.parent().and_then(|parent| {
-        let name = source.file_name()?;
-        Some(parent.canonicalize().ok()?.join(name))
-    });
-    if source == target
-        || resolved_source_entry.as_deref() == Some(target)
-        || same_file(source, target).map_err(|err| format!("无法保存{label} · {err}"))?
-    {
-        return Err(format!("{label}不能覆盖原片或指向原片的文件"));
-    }
-    Ok(())
-}
-
-pub(crate) fn same_file(source: &Path, target: &Path) -> io::Result<bool> {
-    let metadata = |path: &Path| match fs::metadata(path) {
-        Ok(metadata) => Ok(Some(metadata)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err),
-    };
-    let (Some(source_metadata), Some(target_metadata)) = (metadata(source)?, metadata(target)?)
-    else {
-        return Ok(false);
-    };
-    #[cfg(unix)]
-    {
-        Ok(file_identity(&source_metadata) == file_identity(&target_metadata))
-    }
-    #[cfg(windows)]
-    {
-        if source_metadata.is_file() && target_metadata.is_file() {
-            same_file::is_same_file(source, target)
-        } else {
-            Ok(source.canonicalize()? == target.canonicalize()?)
-        }
-    }
-}
-
-#[cfg(unix)]
-pub(crate) fn file_identity(metadata: &fs::Metadata) -> (u64, u64) {
-    use std::os::unix::fs::MetadataExt;
-    (metadata.dev(), metadata.ino())
 }
 
 fn absolute_source(source: &Path, label: &str) -> Result<PathBuf, String> {
@@ -338,15 +267,6 @@ fn validate_source_path(path: &Path, label: &str) -> Result<(), String> {
         return Err(format!("{label}的原片路径无效"));
     }
     Ok(())
-}
-
-fn file_name(path: &Path) -> Option<&OsStr> {
-    let name = path.file_name()?;
-    // Path::file_name ignores trailing separators and `.` components.
-    path.as_os_str()
-        .as_encoded_bytes()
-        .ends_with(name.as_encoded_bytes())
-        .then_some(name)
 }
 
 impl EditParameters {

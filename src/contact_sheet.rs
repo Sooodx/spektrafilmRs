@@ -6,14 +6,14 @@ mod text;
 
 use crate::{
     batch::{
-        BatchAutoExposure, BatchRecipeSource, OutputClaims, ProtectedSources, engine_for_frame,
-        ensure_output_directory,
+        BatchAutoExposure, BatchRecipeSource, claim_error, engine_for_frame, protection_error,
     },
     engine::{Engine, OutputColorSpace, Settings},
     photo::{
         ExportFormat, ExportProgress, InputEncoding, RawWhiteBalance, export_encoded_rgb16,
         output_profile,
     },
+    storage::{self, OutputClaims, ProtectedSources, WriteTarget, ensure_output_directory},
 };
 use image::{GenericImage, ImageBuffer, Rgb};
 use moxcms::{Layout, TransformOptions};
@@ -472,13 +472,15 @@ pub(crate) fn render_contact_sheet(
             });
         }
 
+        storage::file_name(output_path).ok_or("输出需要文件名")?;
         let outputs = page_output_paths(output_path, plan.pages)?;
         let protected = ProtectedSources::new(
             frames
                 .iter()
                 .map(|frame| frame.source.as_path())
                 .chain(config.protected_sources.iter().map(PathBuf::as_path)),
-        );
+        )
+        .map_err(protection_error)?;
         let parent = output_path
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
@@ -487,10 +489,14 @@ pub(crate) fn render_contact_sheet(
         let mut claims = OutputClaims::default();
         let mut destinations = Vec::with_capacity(outputs.len());
         for output in &outputs {
-            let destination = directory.join(output.file_name().ok_or("输出需要文件名")?);
-            claims.claim(&destination)?;
-            protected.check(&destination)?;
-            match destination.symlink_metadata() {
+            let destination = WriteTarget::in_directory(
+                &directory,
+                storage::file_name(output).ok_or("输出需要文件名")?,
+            )
+            .map_err(|error| error.message("输出"))?;
+            claims.claim(&destination).map_err(claim_error)?;
+            protected.check(&destination).map_err(protection_error)?;
+            match destination.path().symlink_metadata() {
                 Ok(metadata) if metadata.is_dir() => {
                     return Err(format!("输出路径是目录 · {}", output.display()));
                 }
@@ -568,7 +574,10 @@ pub(crate) fn render_contact_sheet(
                 config.replace_existing,
                 &export,
                 || {
-                    protected.check(destination)?;
+                    protected.check(destination).map_err(protection_error)?;
+                    claims
+                        .check_existing_identity(destination)
+                        .map_err(claim_error)?;
                     if progress.is_cancelled() {
                         return Err("导出已取消".into());
                     }
@@ -577,6 +586,7 @@ pub(crate) fn render_contact_sheet(
             );
             match result {
                 Ok(()) => {
+                    claims.remember_existing(destination).map_err(claim_error)?;
                     report.output_paths.push(outputs[index].clone());
                     progress.wrote_page();
                 }

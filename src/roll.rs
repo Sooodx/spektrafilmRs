@@ -1,13 +1,17 @@
 use crate::batch::is_photo_path;
+use crate::storage::{
+    self, JsonFormatting, ReadError, ReadOptions, SymlinkPolicy, WriteError, WriteOptions,
+    WriteTarget,
+};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use std::fs::File;
 use std::{
     cmp::Ordering,
     collections::HashSet,
-    fs::{self, File},
-    io::{self, Read, Write},
+    fs, io,
     path::{Component, Path, PathBuf},
 };
-use tempfile::NamedTempFile;
 
 pub(crate) const ROLL_META_FILE_NAME: &str = ".spektrafilm-roll.json";
 const KIND: &str = "spektrafilm.roll";
@@ -54,29 +58,20 @@ struct RollMetadata {
 
 impl RollMetadata {
     fn read(path: &Path) -> Result<HashSet<String>, String> {
-        let read_error = |error| format!("无法读取胶卷标记 · {error}");
-        match path.symlink_metadata() {
-            Ok(metadata) if metadata.is_file() => {
-                if metadata.len() > MAX_ROLL_META_BYTES {
-                    return Err("胶卷标记超过 256 KiB".into());
-                }
-            }
-            Ok(_) => return Err("胶卷标记必须是普通文件".into()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HashSet::new()),
-            Err(error) => return Err(read_error(error)),
-        }
-        let mut bytes = Vec::new();
-        File::open(path)
-            .map_err(read_error)?
-            .take(MAX_ROLL_META_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(read_error)?;
-        if bytes.len() as u64 > MAX_ROLL_META_BYTES {
-            return Err("胶卷标记超过 256 KiB".into());
-        }
-        if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
-            return Err("胶卷标记必须是 JSON 对象".into());
-        }
+        let bytes = match storage::read_json_object(
+            path,
+            ReadOptions {
+                max_bytes: MAX_ROLL_META_BYTES,
+                symlinks: SymlinkPolicy::Reject,
+            },
+        ) {
+            Ok(bytes) => bytes,
+            Err(ReadError::NotFound(_)) => return Ok(HashSet::new()),
+            Err(ReadError::Io(error)) => return Err(format!("无法读取胶卷标记 · {error}")),
+            Err(ReadError::NotFile) => return Err("胶卷标记必须是普通文件".into()),
+            Err(ReadError::TooLarge) => return Err("胶卷标记超过 256 KiB".into()),
+            Err(ReadError::NotObject) => return Err("胶卷标记必须是 JSON 对象".into()),
+        };
         let metadata: Self = serde_json::from_slice(&bytes)
             .map_err(|error| format!("无法解析胶卷标记 · {error}"))?;
         if metadata.kind != KIND {
@@ -190,21 +185,23 @@ impl Roll {
             version: VERSION,
             starred,
         };
-        let mut bytes =
-            serde_json::to_vec(&metadata).map_err(|error| format!("无法生成胶卷标记 · {error}"))?;
-        bytes.push(b'\n');
-        if bytes.len() as u64 > MAX_ROLL_META_BYTES {
-            return Err("胶卷标记超过 256 KiB".into());
-        }
-
-        let mut temporary = NamedTempFile::new_in(&self.root).map_err(write_error)?;
-        temporary.write_all(&bytes).map_err(write_error)?;
-        temporary.as_file().sync_all().map_err(write_error)?;
-        // Atomic replacement of the directory entry also replaces a metadata symlink itself.
-        temporary
-            .persist(target)
-            .map_err(|error| write_error(error.error))?;
-        Ok(())
+        let target = WriteTarget::resolve(&target).map_err(|error| error.message("胶卷标记"))?;
+        storage::write_json_object(
+            &target,
+            &metadata,
+            WriteOptions {
+                max_bytes: MAX_ROLL_META_BYTES,
+                formatting: JsonFormatting::Compact,
+                replace_existing: true,
+            },
+            || Ok(()),
+        )
+        .map_err(|error| match error {
+            WriteError::Serialize(error) => format!("无法生成胶卷标记 · {error}"),
+            WriteError::TooLarge => "胶卷标记超过 256 KiB".into(),
+            WriteError::Io(error) => write_error(error),
+            WriteError::DestinationExists | WriteError::Protection(_) => unreachable!(),
+        })
     }
 
     fn is_visible(&self, frame: &RollFrame) -> bool {
