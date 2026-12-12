@@ -11,7 +11,7 @@ use image::{Rgb, Rgb32FImage};
 use moxcms::{ColorProfile, Matrix3d, Vector3d, XyY};
 use rayon::prelude::*;
 
-use super::{CancellableWriter, InputColor, NON_FINITE_INPUT, TRANSPARENT_INPUT};
+use super::{InputColor, NON_FINITE_INPUT, TRANSPARENT_INPUT};
 use crate::engine::OutputColorSpace;
 
 const INVALID_COVERAGE: &str = "OpenEXR 像素块不完整或存在重复覆盖";
@@ -204,7 +204,7 @@ fn to_linear_srgb(source: Chromaticities) -> Result<Matrix3d, String> {
 }
 
 pub(super) fn encode(
-    writer: &mut CancellableWriter<'_, impl Write + Seek>,
+    writer: &mut (impl Write + Seek),
     rgb: &Rgb32FImage,
     color_space: OutputColorSpace,
 ) -> Result<(), String> {

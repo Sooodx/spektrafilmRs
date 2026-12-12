@@ -2,36 +2,30 @@ pub use crate::engine::CropRect;
 pub use crate::engine::MeteringMethod;
 pub use crate::engine::render::PreviewRegion;
 use crate::engine::render::{
-    Export, ExportResources, ExportTarget, GridInfo, PixelGrid, Preview, PreviewCache,
-    ProgressUpdate, RenderError,
+    Export, ExportResources, ExportTarget, GridInfo, PixelGrid, Preview, PreviewCache, RenderError,
 };
 use crate::engine::{Engine, OutputColorSpace, SpatialOrigin, check_cancelled};
-use crate::storage::{CommitError, CommitOptions, Durability, WriteTarget, commit_file};
 use image::{
-    DynamicImage, GenericImageView, ImageBuffer, ImageDecoder, ImageEncoder, ImageFormat,
-    ImageReader, Rgb, Rgb32FImage, RgbaImage, codecs::jpeg::JpegEncoder, metadata::Orientation,
+    DynamicImage, ImageBuffer, ImageDecoder, ImageFormat, ImageReader, Rgb, Rgb32FImage, RgbaImage,
+    metadata::Orientation,
 };
 use moxcms::{ColorProfile, DataColorSpace, Layout, ProfileText, ToneReprCurve, TransformOptions};
 use rayon::prelude::*;
 use std::{
-    fs::File,
-    io::{self, BufWriter, Cursor, Seek, SeekFrom, Write},
+    io::{Cursor, Seek, Write},
     path::Path,
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering},
-};
-use tiff::{
-    encoder::{
-        TiffEncoder,
-        colortype::{RGB16, RGB32Float},
-    },
-    tags::Tag,
+    sync::atomic::AtomicBool,
 };
 
 mod display;
+mod encode;
 mod exif;
 #[allow(unused_imports)] // Used by the canvas UI.
 pub use display::DisplayProfile;
-use exif::{ExportExif, PhotoExif};
+use encode::{CancellableWriter, ImageOutput, persist_export, validate_dimensions};
+pub(crate) use encode::{ExportDestination, ExportError, export_encoded_rgb16};
+pub use encode::{ExportFormat, ExportProgress};
+use exif::PhotoExif;
 mod meter;
 mod openexr;
 pub use meter::measure_auto_exposure_ev;
@@ -161,394 +155,7 @@ pub struct Photo {
     pub bits_per_channel: u8,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ExportFormat {
-    #[default]
-    Tiff16,
-    Tiff32F,
-    Exr,
-    Jpeg,
-}
-
-impl ExportFormat {
-    #[allow(dead_code)] // Shared with export format selection.
-    pub const ALL: [Self; 4] = [Self::Tiff16, Self::Tiff32F, Self::Exr, Self::Jpeg];
-
-    #[allow(dead_code)] // Stable ID for export format selection.
-    pub const fn id(self) -> &'static str {
-        match self {
-            Self::Tiff16 => "tiff-16",
-            Self::Tiff32F => "tiff-32f",
-            Self::Exr => "exr",
-            Self::Jpeg => "jpeg",
-        }
-    }
-
-    #[allow(dead_code)] // Shared with export format selection.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Tiff16 => "TIFF 16位",
-            Self::Tiff32F => "TIFF 32位",
-            Self::Exr => "EXR 32位",
-            Self::Jpeg => "JPEG",
-        }
-    }
-
-    pub const fn is_linear(self) -> bool {
-        matches!(self, Self::Tiff32F | Self::Exr)
-    }
-
-    pub const fn extension(self) -> &'static str {
-        match self {
-            Self::Tiff16 | Self::Tiff32F => "tiff",
-            Self::Exr => "exr",
-            Self::Jpeg => "jpg",
-        }
-    }
-
-    pub fn accepts(self, path: &Path) -> bool {
-        matches!(
-            (self, ImageFormat::from_path(path).ok()),
-            (Self::Tiff16 | Self::Tiff32F, Some(ImageFormat::Tiff))
-                | (Self::Exr, Some(ImageFormat::OpenExr))
-                | (Self::Jpeg, Some(ImageFormat::Jpeg))
-        )
-    }
-
-    pub const fn extension_error(self) -> &'static str {
-        match self {
-            Self::Tiff16 | Self::Tiff32F => "TIFF 导出需要 .tif 或 .tiff 扩展名",
-            Self::Exr => "EXR 导出需要 .exr 扩展名",
-            Self::Jpeg => "JPEG 导出需要 .jpg 或 .jpeg 扩展名",
-        }
-    }
-}
-
-const EXPORT_WRITING: u8 = 0;
-const EXPORT_CANCELLED: u8 = 1;
-const EXPORT_COMMITTING: u8 = 2;
 const CANCELLED: &str = "导出已取消";
-
-#[derive(Default)]
-pub struct ExportProgress {
-    phase: AtomicU8,
-    cancelled: AtomicBool,
-    rows: AtomicU32,
-    render_per_mille: AtomicU16,
-}
-
-impl ExportProgress {
-    pub fn rows(&self) -> u32 {
-        self.rows.load(Ordering::Acquire)
-    }
-
-    pub fn progress_per_mille(&self, height: u32) -> u16 {
-        let rows = self.rows();
-        if let Some(render) = self.render_per_mille.load(Ordering::Relaxed).checked_sub(1) {
-            return render;
-        }
-        // Already-encoded RGB16 writes do not run the pipeline and report only rows.
-        if rows >= height {
-            1000
-        } else if rows == 0 {
-            0
-        } else {
-            ((999 * u64::from(rows) / u64::from(height)) as u16).max(1)
-        }
-    }
-
-    fn report_render(&self, update: ProgressUpdate) {
-        // Publish render progress first so reaching height can't trigger the row fallback.
-        self.render_per_mille
-            .fetch_max(update.per_mille + 1, Ordering::Relaxed);
-        self.rows
-            .fetch_max(update.rows_completed, Ordering::Release);
-    }
-
-    pub fn can_cancel(&self) -> bool {
-        self.phase.load(Ordering::Relaxed) == EXPORT_WRITING
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.phase.load(Ordering::Relaxed) == EXPORT_CANCELLED
-    }
-
-    pub fn cancel(&self) {
-        if self
-            .phase
-            .compare_exchange(
-                EXPORT_WRITING,
-                EXPORT_CANCELLED,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            )
-            .is_ok()
-        {
-            self.cancelled.store(true, Ordering::Relaxed);
-        }
-    }
-
-    fn check_cancelled(&self) -> Result<(), String> {
-        if self.is_cancelled() {
-            return Err(CANCELLED.into());
-        }
-        Ok(())
-    }
-
-    fn begin_commit(&self) -> Result<(), String> {
-        // Cancellation and replacement race for the same state transition.
-        self.phase
-            .compare_exchange(
-                EXPORT_WRITING,
-                EXPORT_COMMITTING,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            )
-            .map(|_| ())
-            .map_err(|_| CANCELLED.into())
-    }
-}
-
-struct CancellableWriter<'a, W: Write> {
-    inner: BufWriter<W>,
-    progress: &'a ExportProgress,
-}
-
-impl<'a, W: Write> CancellableWriter<'a, W> {
-    fn encode(
-        writer: W,
-        progress: &'a ExportProgress,
-        encode: impl FnOnce(&mut Self) -> Result<(), String>,
-    ) -> Result<(), String> {
-        let mut writer = Self {
-            inner: BufWriter::new(writer),
-            progress,
-        };
-        let result = encode(&mut writer).and_then(|()| writer.flush().map_err(|e| e.to_string()));
-        // Dropping a BufWriter would try to write any pending bytes after cancellation.
-        let _ = writer.inner.into_parts();
-        progress.check_cancelled()?;
-        result
-    }
-
-    fn check_cancelled(&self) -> io::Result<()> {
-        if self.progress.is_cancelled() {
-            return Err(io::Error::other(CANCELLED));
-        }
-        Ok(())
-    }
-}
-
-impl<W: Write> Write for CancellableWriter<'_, W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.check_cancelled()?;
-        let buffered = self.inner.buffer().len();
-        if buffered != 0 && bytes.len() > self.inner.capacity() - buffered {
-            // BufWriter can flush old bytes and write new bytes in one call.
-            self.inner.flush()?;
-            self.check_cancelled()?;
-        }
-        self.inner.write(bytes)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.check_cancelled()?;
-        self.inner.flush()
-    }
-}
-
-impl<W: Write + Seek> Seek for CancellableWriter<'_, W> {
-    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
-        self.check_cancelled()?;
-        self.inner.seek(position)
-    }
-}
-
-pub(crate) enum ExportError {
-    DestinationExists(String),
-    Other(String),
-}
-
-impl From<String> for ExportError {
-    fn from(error: String) -> Self {
-        Self::Other(error)
-    }
-}
-
-impl From<ExportError> for String {
-    fn from(error: ExportError) -> Self {
-        match error {
-            ExportError::DestinationExists(message) | ExportError::Other(message) => message,
-        }
-    }
-}
-
-// Keep a previously checked entry pinned, including when its parent was a symlink.
-pub(crate) enum ExportDestination<'a> {
-    Path(&'a Path),
-    Resolved(&'a WriteTarget),
-}
-
-impl<'a> From<&'a Path> for ExportDestination<'a> {
-    fn from(path: &'a Path) -> Self {
-        Self::Path(path)
-    }
-}
-
-impl<'a> From<&'a std::path::PathBuf> for ExportDestination<'a> {
-    fn from(path: &'a std::path::PathBuf) -> Self {
-        Self::Path(path)
-    }
-}
-
-impl<'a> From<&'a WriteTarget> for ExportDestination<'a> {
-    fn from(target: &'a WriteTarget) -> Self {
-        Self::Resolved(target)
-    }
-}
-
-impl<'a> ExportDestination<'a> {
-    fn resolve(
-        self,
-        format: ExportFormat,
-    ) -> Result<std::borrow::Cow<'a, WriteTarget>, ExportError> {
-        use std::borrow::Cow;
-        let path = match self {
-            Self::Path(path) => path,
-            Self::Resolved(target) => Path::new(target.file_name()),
-        };
-        if !format.accepts(path) {
-            return Err(ExportError::Other(format.extension_error().into()));
-        }
-        match self {
-            Self::Resolved(target) => Ok(Cow::Borrowed(target)),
-            Self::Path(path) => WriteTarget::resolve(path)
-                .map(Cow::Owned)
-                .map_err(|error| ExportError::Other(error.message("输出"))),
-        }
-    }
-}
-
-fn persist_export(
-    target: &WriteTarget,
-    replace_existing: bool,
-    progress: &ExportProgress,
-    before_commit: impl FnOnce() -> Result<(), String>,
-    encode: impl FnOnce(&mut File, &Path) -> Result<(), String>,
-) -> Result<(), ExportError> {
-    progress.check_cancelled()?;
-    commit_file(
-        target,
-        CommitOptions {
-            replace_existing,
-            durability: Durability::Standard,
-        },
-        encode,
-        || {
-            progress.begin_commit()?;
-            before_commit()
-        },
-    )
-    .map_err(|error| match error {
-        CommitError::DestinationExists(message) => ExportError::DestinationExists(message),
-        CommitError::Io(error) => ExportError::Other(error.to_string()),
-        CommitError::Callback(error) => ExportError::Other(error),
-    })
-}
-
-/// Quantize as the JPEG encoder reads its blocks to avoid a second page-size buffer.
-struct JpegRgb16<'a> {
-    rgb: &'a ImageBuffer<Rgb<u16>, Vec<u16>>,
-    progress: &'a ExportProgress,
-}
-
-impl GenericImageView for JpegRgb16<'_> {
-    type Pixel = Rgb<u8>;
-
-    fn dimensions(&self) -> (u32, u32) {
-        self.rgb.dimensions()
-    }
-
-    fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel {
-        if x == 0 {
-            self.progress.rows.fetch_max(y, Ordering::Relaxed);
-        }
-        Rgb(self.rgb[(x, y)]
-            .0
-            .map(|sample| ((u32::from(sample) + 128) / 257) as u8))
-    }
-}
-
-pub(crate) fn export_encoded_rgb16<'a>(
-    destination: impl Into<ExportDestination<'a>>,
-    rgb: &ImageBuffer<Rgb<u16>, Vec<u16>>,
-    format: ExportFormat,
-    color_space: OutputColorSpace,
-    replace_existing: bool,
-    progress: &ExportProgress,
-    before_commit: impl FnOnce() -> Result<(), String>,
-) -> Result<(), ExportError> {
-    if !matches!(format, ExportFormat::Jpeg | ExportFormat::Tiff16) {
-        return Err("已编码的 16 位图像仅支持 JPEG 或 TIFF 16 位导出"
-            .to_owned()
-            .into());
-    }
-    let target = destination.into().resolve(format)?;
-    let (width, height) = rgb.dimensions();
-    if width == 0 || height == 0 {
-        return Err("图像宽高必须大于 0".to_owned().into());
-    }
-    if format == ExportFormat::Jpeg && width.max(height) > u32::from(u16::MAX) {
-        return Err("JPEG 的宽和高不能超过 65535 像素".to_owned().into());
-    }
-    persist_export(
-        &target,
-        replace_existing,
-        progress,
-        before_commit,
-        |file, _| {
-            let profile = output_profile(color_space, false)
-                .encode()
-                .map_err(|error| error.to_string())?;
-            CancellableWriter::encode(file, progress, |writer| {
-                if format == ExportFormat::Jpeg {
-                    let mut encoder = JpegEncoder::new_with_quality(writer, 95);
-                    encoder
-                        .set_icc_profile(profile)
-                        .map_err(|error| error.to_string())?;
-                    encoder
-                        .encode_image(&JpegRgb16 { rgb, progress })
-                        .map_err(|error| error.to_string())?;
-                } else {
-                    let row_samples = width as usize * 3;
-                    let write_tiff = || -> tiff::TiffResult<()> {
-                        let mut encoder = TiffEncoder::new(writer)?;
-                        let mut image = encoder.new_image::<RGB16>(width, height)?;
-                        image
-                            .encoder()
-                            .write_tag(Tag::IccProfile, profile.as_slice())?;
-                        if profile.len() > 4 && !profile.len().is_multiple_of(2) {
-                            image.encoder().write_data(0u8)?;
-                        }
-                        let mut offset = 0;
-                        while image.next_strip_sample_count() != 0 {
-                            let end = offset + image.next_strip_sample_count() as usize;
-                            image.write_strip(&rgb.as_raw()[offset..end])?;
-                            offset = end;
-                            progress
-                                .rows
-                                .store((offset / row_samples) as u32, Ordering::Relaxed);
-                        }
-                        image.finish()
-                    };
-                    write_tiff().map_err(|error| error.to_string())?;
-                }
-                progress.rows.store(height, Ordering::Relaxed);
-                Ok(())
-            })
-        },
-    )
-}
 
 fn decode_srgb(v: f32) -> f32 {
     if v <= 0.04045 {
@@ -1064,11 +671,7 @@ impl Photo {
         let rect = self
             .resolve_crop(rotation, crop)?
             .unwrap_or_else(|| self.rotated_full_rect(rotation));
-        if format == ExportFormat::Jpeg && rect.width.max(rect.height) > u32::from(u16::MAX) {
-            return Err(ExportError::Other(
-                "JPEG 的宽和高不能超过 65535 像素".into(),
-            ));
-        }
+        validate_dimensions(format, rect.width, rect.height)?;
         persist_export(
             &target,
             replace_existing,
@@ -1109,72 +712,45 @@ impl Photo {
             scratch_dir: directory,
         };
         let report = |update| progress.report_render(update);
-        let profile = || {
-            output_profile(color_space, format.is_linear())
-                .encode()
-                .map_err(|e| e.to_string())
-        };
-        let exif = ExportExif::new(
-            &self.exif,
-            rect.width,
-            rect.height,
-            color_space == OutputColorSpace::Srgb && !format.is_linear(),
-        );
+        let cancelled = progress.cancel_flag();
         CancellableWriter::encode(writer, progress, |writer| match format {
             ExportFormat::Tiff16 => {
                 let rgb = export
                     .render(
                         ExportTarget::rgb16(color_space),
                         resources,
-                        &progress.cancelled,
+                        cancelled,
                         &report,
                     )
                     .map_err(photo_render_error)?;
-                exif.write_tiff::<RGB16>(writer, &profile()?, rgb.as_raw())
-                    .map_err(|e| e.to_string())
+                writer.write_image(ImageOutput::Tiff16(&rgb, &self.exif), color_space)
             }
-            ExportFormat::Tiff32F => {
+            ExportFormat::Tiff32F | ExportFormat::Exr => {
                 let rgb = export
                     .render(
                         ExportTarget::linear_rgb32f(color_space),
                         resources,
-                        &progress.cancelled,
+                        cancelled,
                         &report,
                     )
                     .map_err(photo_render_error)?;
-                validate_float_export(&rgb)?;
-                exif.write_tiff::<RGB32Float>(writer, &profile()?, rgb.as_raw())
-                    .map_err(|e| e.to_string())
-            }
-            ExportFormat::Exr => {
-                let rgb = export
-                    .render(
-                        ExportTarget::linear_rgb32f(color_space),
-                        resources,
-                        &progress.cancelled,
-                        &report,
-                    )
-                    .map_err(photo_render_error)?;
-                validate_float_export(&rgb)?;
-                openexr::encode(writer, &rgb, color_space)
+                let output = if format == ExportFormat::Exr {
+                    ImageOutput::Exr(&rgb)
+                } else {
+                    ImageOutput::Tiff32F(&rgb, &self.exif)
+                };
+                writer.write_image(output, color_space)
             }
             ExportFormat::Jpeg => {
                 let rgb = export
                     .render(
                         ExportTarget::rgb8(color_space),
                         resources,
-                        &progress.cancelled,
+                        cancelled,
                         &report,
                     )
                     .map_err(photo_render_error)?;
-                let mut encoder = JpegEncoder::new_with_quality(writer, 95);
-                encoder
-                    .set_icc_profile(profile()?)
-                    .map_err(|e| e.to_string())?;
-                encoder
-                    .set_exif_metadata(exif.jpeg_metadata()?)
-                    .map_err(|e| e.to_string())?;
-                encoder.encode_image(&rgb).map_err(|e| e.to_string())
+                writer.write_image(ImageOutput::Jpeg(&rgb, &self.exif), color_space)
             }
         })
     }
@@ -1222,14 +798,6 @@ fn photo_render_error(error: RenderError) -> String {
             "无法在「{}」读写扩散临时文件，请检查目录权限和磁盘空间：{source}",
             directory.display()
         ),
-    }
-}
-
-fn validate_float_export(rgb: &Rgb32FImage) -> Result<(), String> {
-    if rgb.as_raw().par_iter().any(|value| !value.is_finite()) {
-        Err("导出包含非有限的颜色值".into())
-    } else {
-        Ok(())
     }
 }
 

@@ -1,9 +1,15 @@
 use super::*;
 use crate::engine::render::cgroup_available_memory_from;
 use crate::engine::{OutputPath, ScannerSettings, Settings, SpatialSettings, encode_srgb};
+use crate::storage::WriteTarget;
 use image::{
-    ExtendedColorType,
+    ExtendedColorType, ImageEncoder,
     codecs::{png::PngEncoder, tiff::TiffEncoder},
+};
+use std::{
+    fs::File,
+    io::{self, SeekFrom},
+    sync::atomic::Ordering,
 };
 
 fn preview_photo() -> Photo {
@@ -20,34 +26,6 @@ fn preview_photo() -> Photo {
         exif: PhotoExif::default(),
         input_color: InputColor::Assumed(InputEncoding::LinearSrgb),
         bits_per_channel: 16,
-    }
-}
-
-#[test]
-fn export_progress_prefers_render_reports_and_falls_back_to_encoded_rows() {
-    let progress = ExportProgress::default();
-    assert_eq!(progress.progress_per_mille(100), 0);
-    progress.rows.store(35, Ordering::Relaxed);
-    assert_eq!(progress.progress_per_mille(100), 349);
-    progress.rows.store(100, Ordering::Relaxed);
-    assert_eq!(progress.progress_per_mille(100), 1000);
-
-    let progress = ExportProgress::default();
-    for ((per_mille, rows_completed), expected) in [
-        ((0, 0), (0, 0)),
-        ((321, 0), (321, 0)),
-        ((999, 100), (999, 100)),
-        ((900, 40), (999, 100)),
-        ((1000, 100), (1000, 100)),
-    ] {
-        progress.report_render(ProgressUpdate {
-            per_mille,
-            rows_completed,
-        });
-        assert_eq!(
-            (progress.progress_per_mille(100), progress.rows()),
-            expected
-        );
     }
 }
 

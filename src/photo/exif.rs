@@ -4,10 +4,7 @@ use std::{
 };
 use tiff::{
     TiffResult,
-    encoder::{
-        DirectoryEncoder, Rational, SRational, TiffEncoder, TiffKindStandard, TiffValue,
-        colortype::ColorType,
-    },
+    encoder::{DirectoryEncoder, Rational, SRational, TiffEncoder, TiffKindStandard, TiffValue},
     tags::{Tag, Type},
 };
 
@@ -362,27 +359,7 @@ impl<'a> ExportExif<'a> {
         Ok(bytes)
     }
 
-    pub(super) fn write_tiff<C: ColorType>(
-        &self,
-        writer: impl Write + Seek,
-        icc: &[u8],
-        pixels: &[C::Inner],
-    ) -> TiffResult<()>
-    where
-        [C::Inner]: TiffValue,
-    {
-        let mut encoder = TiffEncoder::new(writer)?;
-        let exif_offset = self.write_sub_ifd(&mut encoder)?;
-        let mut image = encoder.new_image::<C>(self.width, self.height)?;
-        self.write_ifd0(image.encoder(), exif_offset)?;
-        image.encoder().write_tag(Tag::IccProfile, icc)?;
-        if icc.len() > 4 && !icc.len().is_multiple_of(2) {
-            image.encoder().write_data(0u8)?;
-        }
-        image.write_data(pixels)
-    }
-
-    fn write_ifd0(
+    pub(super) fn write_ifd0(
         &self,
         directory: &mut DirectoryEncoder<'_, impl Write + Seek, TiffKindStandard>,
         exif_offset: u32,
@@ -403,7 +380,10 @@ impl<'a> ExportExif<'a> {
         directory.write_tag(Tag::ExifDirectory, exif_offset)
     }
 
-    fn write_sub_ifd(&self, encoder: &mut TiffEncoder<impl Write + Seek>) -> TiffResult<u32> {
+    pub(super) fn write_sub_ifd(
+        &self,
+        encoder: &mut TiffEncoder<impl Write + Seek>,
+    ) -> TiffResult<u32> {
         // This directory is referenced by the ExifIFD tag, outside the image chain.
         let mut directory = encoder.extra_directory()?;
         let source = self.source;
