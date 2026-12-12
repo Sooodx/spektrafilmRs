@@ -1,8 +1,8 @@
 use super::*;
-use crate::engine::DiffusionFilterFamily;
+use crate::engine::{DiffusionFilterFamily, OutputStage, PaperCalibration};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(in crate::engine) struct NegativeKey {
+pub(super) struct NegativeKey {
     film: usize,
     auto_exposure_scale_bits: u64,
     camera_scale_bits: u64,
@@ -29,7 +29,108 @@ struct GrainNegativeKey {
 }
 
 impl Engine {
-    pub(in crate::engine) fn negative_key(&self) -> NegativeKey {
+    pub(super) fn camera_diffusion_source_id(
+        &self,
+        view_tag: u16,
+        native_dims: [u32; 2],
+        origin: SpatialOrigin,
+    ) -> diffusion::DiffusionSourceId {
+        diffusion::DiffusionSourceId {
+            view_tag,
+            native_dims,
+            origin,
+            stage: diffusion::DiffusionStageKey::Camera {
+                film_index: self.film_index,
+                auto_exposure_scale_bits: self.auto_exposure_scale.to_bits(),
+                camera_scale_bits: self.camera_scale.to_bits(),
+            },
+        }
+    }
+
+    pub(super) fn enlarger_diffusion_source_id(
+        &self,
+        view_tag: u16,
+        native_dims: [u32; 2],
+        origin: SpatialOrigin,
+        native_pixel_um: f64,
+    ) -> diffusion::DiffusionSourceId {
+        use std::hash::{Hash, Hasher};
+
+        // Two independent deterministic 64-bit hashers (128-bit fingerprint) reusing
+        // `self.negative_key()` plus enlarger exposure fields (excluding enlarger diffusion
+        // settings, paper curve morph, print glare, and scanner settings).
+        struct DualMixer {
+            h1: u64,
+            h2: u64,
+        }
+        impl DualMixer {
+            fn new() -> Self {
+                Self {
+                    h1: 0xcbf2_9ce4_8422_2325,
+                    h2: 0x9e37_79b9_7f4a_7c15,
+                }
+            }
+            #[inline]
+            fn mix_u64(&mut self, v: u64) {
+                self.h1 = (self.h1 ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+                self.h2 = self.h2.wrapping_add(v ^ 0x517c_c1b7_2722_0a95);
+                self.h2 = (self.h2 ^ (self.h2 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                self.h2 ^= self.h2 >> 27;
+            }
+        }
+        impl Hasher for DualMixer {
+            fn write(&mut self, bytes: &[u8]) {
+                let (chunks, rem) = bytes.as_chunks::<8>();
+                for &chunk in chunks {
+                    self.mix_u64(u64::from_le_bytes(chunk));
+                }
+                if !rem.is_empty() {
+                    let mut tail = [0_u8; 8];
+                    tail[..rem.len()].copy_from_slice(rem);
+                    self.mix_u64(u64::from_le_bytes(tail));
+                }
+                self.mix_u64(bytes.len() as u64);
+            }
+            fn finish(&self) -> u64 {
+                self.h1
+            }
+        }
+
+        let mut mixer = DualMixer::new();
+        self.negative_key().hash(&mut mixer);
+        if self.has_active_film_spatial_effects() {
+            mixer.mix_u64(native_pixel_um.to_bits());
+        }
+        if let OutputStage::Print { printer, .. } = &self.output {
+            // The static paper pointer identifies a calibration only within this process.
+            mixer.mix_u64((printer.paper as *const PaperCalibration) as usize as u64);
+            mixer.mix_u64(printer.print_scale.to_bits());
+            mixer.mix_u64(printer.bw_print_scale.to_bits());
+            mixer.mix_u64(printer.print_normalization.to_bits());
+            for v in printer.raw_preflash {
+                mixer.mix_u64(v.to_bits());
+            }
+            mixer.mix_u64(printer.enlarger.len() as u64);
+            for band in &printer.enlarger {
+                for v in band.dyes {
+                    mixer.mix_u64(v.to_bits());
+                }
+                for v in band.weights {
+                    mixer.mix_u64(v.to_bits());
+                }
+            }
+        }
+        diffusion::DiffusionSourceId {
+            view_tag,
+            native_dims,
+            origin,
+            stage: diffusion::DiffusionStageKey::Enlarger {
+                fingerprint: [mixer.h1, mixer.h2],
+            },
+        }
+    }
+
+    pub(super) fn negative_key(&self) -> NegativeKey {
         let spatial = self.spatial;
         NegativeKey {
             film: self.film_index,

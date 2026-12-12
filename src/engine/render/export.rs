@@ -3,7 +3,6 @@ use super::{
     plan::{ExportPlan, Finish, FullFramePlan, TiledPlan},
     progress::{Progress, ROWS_PER_GROUP, Stage},
     scratch::PrintExposureScratch,
-    tile::post_camera,
 };
 use std::sync::atomic::AtomicU32;
 
@@ -185,7 +184,16 @@ impl<Q: PixelMap> FrameOutput<'_, Q> {
         }
         if full.post_camera {
             raw = Stage::Film.run(rect, Some(progress), |report| {
-                post_camera(engine, raw, rect, rect, plan, cancelled, report)
+                engine
+                    .develop_post_camera_tile(
+                        raw,
+                        rect,
+                        rect,
+                        plan.pixel_um,
+                        plan.grid.origin(),
+                        cancelled,
+                        report,
+                    )
                     .ok_or_else(|| DiffusionError::missing_result(cancelled))
             })?;
         }

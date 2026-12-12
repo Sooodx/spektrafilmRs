@@ -1,9 +1,10 @@
 use super::*;
 use super::{
     cache::try_cached,
-    plan::{Finish, NegativePlan, OverviewFrame, PrintPullPlan, ScanSource, rect_args},
+    plan::{Finish, NegativePlan, OverviewFrame, PrintPullPlan, ScanSource},
     progress::{Progress, Stage, measure},
 };
+use crate::engine::map_pixels;
 
 const MAX_CACHED_DETAIL_PIXELS: u64 = 3_840 * 2_160;
 
@@ -78,12 +79,7 @@ impl SpatialTile {
                 |report| {
                     engine
                         .expose_and_diffuse_print_owned_with_plan(
-                            densities,
-                            rect_args(padded),
-                            rect_args(rect),
-                            enlarger,
-                            cancelled,
-                            report,
+                            densities, padded, rect, enlarger, cancelled, report,
                         )
                         .ok_or_else(|| DiffusionError::missing_result(cancelled))
                 },
@@ -231,15 +227,7 @@ impl SpatialTile {
             amount,
             cancelled,
         )?;
-        crop_channels(
-            pixels,
-            rect.width as usize,
-            (interior.x - rect.x) as usize,
-            (interior.y - rect.y) as usize,
-            interior.width as usize,
-            interior.height as usize,
-            cancelled,
-        )
+        crop_channels(pixels, rect, interior, cancelled)
     }
 }
 
@@ -371,7 +359,7 @@ impl<G: PixelGrid> Input<G> {
             .sample_grid(spatial.grid, rect, cancelled)
             .ok_or(DiffusionError::Cancelled)?;
         engine
-            .develop_negative_in_place_with_camera(
+            .develop_negative_in_place(
                 &mut pixels,
                 rect.width as usize,
                 rect.height as usize,
@@ -439,7 +427,7 @@ impl<G: PixelGrid> Input<G> {
         progress: Option<&Progress<'_>>,
     ) -> Result<Arc<Vec<Channels>>, DiffusionError> {
         let grid = plan.grid;
-        let [width, height] = plan.dims();
+        debug_assert_eq!(job.camera.is_some(), plan.camera_exact_pad() > 0);
         let develop = |report: &mut dyn FnMut(f64)| {
             if let Some(window) = job.camera {
                 let source = CameraGridSource {
@@ -470,29 +458,40 @@ impl<G: PixelGrid> Input<G> {
                     },
                 )?;
                 report(camera_share);
-                post_camera(
-                    engine,
-                    raw,
-                    job.padded,
-                    job.interior,
-                    plan,
-                    cancelled,
-                    &mut |fraction| report(camera_share + (1.0 - camera_share) * fraction),
-                )
-                .ok_or_else(|| DiffusionError::missing_result(cancelled))
-            } else {
-                let pixels = self
-                    .sample_grid(grid, job.padded, cancelled)
-                    .ok_or(DiffusionError::Cancelled)?;
                 engine
-                    .develop_negative_tile_cancellable(
-                        pixels,
-                        rect_args(job.padded),
-                        rect_args(job.interior),
-                        [width, height],
+                    .develop_post_camera_tile(
+                        raw,
+                        job.padded,
+                        job.interior,
                         plan.pixel_um,
                         grid.origin(),
                         cancelled,
+                        &mut |fraction| report(camera_share + (1.0 - camera_share) * fraction),
+                    )
+                    .ok_or_else(|| DiffusionError::missing_result(cancelled))
+            } else {
+                let mut pixels = self
+                    .sample_grid(grid, job.padded, cancelled)
+                    .ok_or(DiffusionError::Cancelled)?;
+                if pixels.is_empty() || !engine.has_active_film_spatial_effects() {
+                    pixels = crop_channels(pixels, job.padded, job.interior, cancelled)
+                        .ok_or(DiffusionError::Cancelled)?;
+                    map_pixels(&mut pixels, cancelled, |p| engine.develop_negative(p))
+                        .ok_or(DiffusionError::Cancelled)?;
+                    return Ok(pixels);
+                }
+                engine
+                    .map_film_raw_exposure_in_place(&mut pixels, cancelled)
+                    .ok_or(DiffusionError::Cancelled)?;
+                engine
+                    .develop_post_camera_tile(
+                        pixels,
+                        job.padded,
+                        job.interior,
+                        plan.pixel_um,
+                        grid.origin(),
+                        cancelled,
+                        &mut |_| {},
                     )
                     .ok_or_else(|| DiffusionError::missing_result(cancelled))
             }
@@ -581,7 +580,7 @@ impl<G: PixelGrid> Input<G> {
                         ..self.info.origin
                     };
                     engine
-                        .develop_negative_in_place_with_camera(
+                        .develop_negative_in_place(
                             l1,
                             l1_dims[0] as usize,
                             l1_dims[1] as usize,
@@ -638,24 +637,4 @@ impl<G: PixelGrid> Input<G> {
         }
         .with_glare(grid, engine, cancelled, progress)
     }
-}
-
-pub(super) fn post_camera(
-    engine: &Engine,
-    raw: Vec<Channels>,
-    padded: CropRect,
-    interior: CropRect,
-    plan: SpatialTilePlan,
-    cancelled: &AtomicBool,
-    report: &mut dyn FnMut(f64),
-) -> Option<Vec<Channels>> {
-    engine.develop_post_camera_tile(
-        raw,
-        rect_args(padded),
-        rect_args(interior),
-        plan.pixel_um,
-        plan.grid.origin(),
-        cancelled,
-        report,
-    )
 }

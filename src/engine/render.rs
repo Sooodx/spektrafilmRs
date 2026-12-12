@@ -3,7 +3,6 @@
 
 use super::{
     Channels, CropRect, Engine, OutputColorSpace, OutputTransform, SpatialOrigin, check_cancelled,
-    crop_channels,
     diffusion::{
         self, CoarseInput, DiffusionBudget, DiffusionCache, DiffusionError, DiffusionMode,
         DiffusionPlan, DiffusionSource, DiffusionSpec, DiffusionSupport, FarFieldContext,
@@ -32,6 +31,7 @@ mod plan;
 mod preview;
 mod progress;
 mod scratch;
+mod stages;
 #[cfg(test)]
 mod tests;
 mod tile;
@@ -46,6 +46,7 @@ pub(crate) use preview::Preview;
 pub use preview::PreviewRegion;
 pub(crate) use progress::ProgressUpdate;
 use scratch::TileSampleCaches;
+use stages::crop_channels;
 use tile::{SpatialTile, SpatialTileStage};
 
 type Raster<P> = ImageBuffer<P, Vec<<P as Pixel>::Subpixel>>;

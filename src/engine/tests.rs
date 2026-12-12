@@ -4,7 +4,7 @@ use std::{
 };
 
 use super::{
-    Channels, Engine, FILM_CALIBRATIONS, FILM_INFOS, FilmKind, OUTPUT_CALIBRATIONS,
+    Channels, CropRect, Engine, FILM_CALIBRATIONS, FILM_INFOS, FilmKind, OUTPUT_CALIBRATIONS,
     OutputColorSpace, OutputPath, OutputStage, PAPER_CALIBRATIONS, PAPER_INFOS, PreflashSettings,
     PrintCurveMorphSettings, Printer, ScannerSettings, Settings, SpatialOrigin, SpatialSettings,
     encode_scan, encode_srgb,
@@ -1168,7 +1168,7 @@ fn develop_test_frame(
         DiffusionBudget::EXPORT_TILE,
     );
     engine
-        .develop_negative_in_place_with_camera(
+        .develop_negative_in_place(
             pixels,
             width,
             height,
@@ -1423,17 +1423,23 @@ fn auto_exposure_scales_scene_input_without_print_compensation_cancellation() {
             assert!((a[c] - e[c]).abs() < 1e-12);
         }
     }
+    let mut raw = vec![dark_scene; 16];
+    lifted_spatial
+        .map_film_raw_exposure_in_place(&mut raw, &cancelled)
+        .unwrap();
+    let rect = CropRect::full(4, 4);
     let tile_neg = lifted_spatial
-        .develop_negative_tile_cancellable(
-            vec![dark_scene; 16],
-            [0, 0, 4, 4],
-            [0, 0, 4, 4],
-            [4, 4],
+        .develop_post_camera_tile(
+            raw,
+            rect,
+            rect,
             20.0,
             SpatialOrigin::default(),
             &cancelled,
+            &mut |_| {},
         )
         .unwrap();
+    assert_eq!(tile_neg.len(), expected_neg.len());
     for (a, e) in tile_neg.iter().zip(&expected_neg) {
         for c in 0..3 {
             assert!((a[c] - e[c]).abs() < 1e-12);

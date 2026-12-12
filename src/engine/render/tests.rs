@@ -112,6 +112,173 @@ fn filter() -> DiffusionFilterSettings {
     }
 }
 
+#[test]
+fn camera_window_tracks_active_filter_even_on_one_pixel() {
+    let grid = SampleGrid {
+        native_dims: [1, 1],
+        origin: SpatialOrigin::default(),
+        stride: 1,
+    };
+    for (strength, bypass, active) in [
+        (f64::MIN_POSITIVE, false, true),
+        (0.0, false, false),
+        (1.0, true, false),
+    ] {
+        let engine = Engine::new(Settings {
+            spatial: SpatialSettings {
+                bypass,
+                camera_diffusion: DiffusionFilterSettings {
+                    strength,
+                    spatial_scale: 0.25,
+                    ..filter()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        let plan = SpatialTilePlan::new(grid, 36_000.0, &engine);
+        let (job, _) = plan
+            .tile_job(CropRect::full(1, 1), &engine, false, TileAdmission::Export)
+            .unwrap();
+        let ScanSource::Negative(negative) = job.source else {
+            panic!("no enlarger")
+        };
+        assert_eq!(plan.camera_exact_pad() > 0, active);
+        assert_eq!(negative.camera.is_some(), active);
+    }
+}
+
+#[test]
+fn film_tile_without_camera_matches_in_place_before_halo_crop() {
+    let mut info = grid_info([512, 512], 15.0);
+    info.origin.x = 17;
+    info.origin.y = 29;
+    let input = Input::bind(Grid {
+        info,
+        pixel: |x, y| [0.03 + f64::from((x * 7 + y) % 19) / 20.0; 3],
+    })
+    .unwrap();
+    let grid = input.sampling(2);
+    let interior = CropRect {
+        x: 112,
+        y: 117,
+        width: 11,
+        height: 9,
+    };
+    let cancelled = AtomicBool::new(false);
+    for dir_diffusion_enabled in [false, true] {
+        let engine = Engine::new(Settings {
+            spatial: SpatialSettings {
+                halation_enabled: true,
+                scatter_enabled: true,
+                dir_diffusion_enabled,
+                dir_diffusion_scale: 0.25,
+                grain_enabled: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        let plan = SpatialTilePlan::new(grid, info.pixel_um, &engine);
+        let (job, _) = plan
+            .tile_job(interior, &engine, false, TileAdmission::Export)
+            .unwrap();
+        let ScanSource::Negative(negative) = job.source else {
+            panic!("no enlarger")
+        };
+        let rect = negative.padded;
+        assert!(rect.x > 0 && rect.y > 0 && rect.x < interior.x && rect.y < interior.y);
+        let actual = input
+            .develop_tile_negative(plan, negative, &engine, &cancelled, None, None)
+            .unwrap();
+        let mut reference = input.sample_grid(grid, rect, &cancelled).unwrap();
+        let origin = SpatialOrigin {
+            x: info.origin.x + 2 * rect.x,
+            y: info.origin.y + 2 * rect.y,
+            coord_step: 2,
+        };
+        engine
+            .develop_negative_in_place(
+                &mut reference,
+                rect.width as usize,
+                rect.height as usize,
+                plan.pixel_um,
+                origin,
+                None,
+                &cancelled,
+            )
+            .unwrap();
+        assert_eq!(actual.len(), interior.pixels() as usize);
+        for y in interior.y..interior.y + interior.height {
+            for x in interior.x..interior.x + interior.width {
+                assert_eq!(
+                    actual[interior.pixel_index(x, y)],
+                    reference[rect.pixel_index(x, y)]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn post_negative_only_tiles_apply_exposure_once() {
+    let input = Input::bind(preview_input()).unwrap();
+    let grid = input.sampling(1);
+    let cancelled = AtomicBool::new(false);
+    let interior = CropRect {
+        x: 4,
+        y: 7,
+        width: 9,
+        height: 5,
+    };
+    // Give the fused pointwise path an extra border to discard before development.
+    let negative = plan::NegativePlan {
+        interior,
+        padded: interior.padded(2, grid.dimensions()),
+        camera: None,
+    };
+    for (enlarger, glare, unsharp) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let engine = Engine::new_with_exposure(
+            Settings {
+                camera_ev: 0.5,
+                spatial: SpatialSettings {
+                    enlarger_diffusion: DiffusionFilterSettings {
+                        enabled: enlarger,
+                        ..filter()
+                    },
+                    print_glare_enabled: glare,
+                    ..Default::default()
+                },
+                scanner: ScannerSettings {
+                    unsharp_enabled: unsharp,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            7,
+            1.25,
+        )
+        .unwrap();
+        assert!(!engine.has_active_film_spatial_effects());
+        let plan = SpatialTilePlan::new(grid, input.info.pixel_um, &engine);
+        let actual = input
+            .develop_tile_negative(plan, negative, &engine, &cancelled, None, None)
+            .unwrap();
+        let expected: Vec<_> = input
+            .sample_grid(grid, interior, &cancelled)
+            .unwrap()
+            .into_iter()
+            .map(|p| engine.develop_negative(p))
+            .collect();
+        assert_eq!(*actual, expected);
+    }
+}
+
 const DUAL_OPTICAL_DIMS: [u32; 2] = [1531, 1873];
 
 fn dual_optical_engine() -> Engine {
@@ -328,7 +495,7 @@ fn reference_frame_with_optical_extent<G: PixelGrid>(
     let dims = [w, h];
     let optical_extent = optical_extent.unwrap_or(dims);
     engine
-        .develop_negative_in_place_with_camera(
+        .develop_negative_in_place(
             &mut densities,
             w as usize,
             h as usize,

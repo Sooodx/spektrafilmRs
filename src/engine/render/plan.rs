@@ -141,7 +141,7 @@ impl SpatialTilePlan {
             .map(|(sigma, amount)| (sigma * scale, amount));
         plan.scan_pad = plan
             .unsharp
-            .map_or(0, |(sigma, _)| engine.unsharp_padding_px(sigma));
+            .map_or(0, |(sigma, _)| spatial::unsharp_padding_px(sigma));
         plan
     }
 
@@ -188,7 +188,7 @@ impl SpatialTilePlan {
             camera_support,
             enlarger_support,
             post_camera_neg_pad: engine.post_camera_spatial_padding_px(pixel_um),
-            scan_pad: unsharp.map_or(0, |(sigma, _)| engine.unsharp_padding_px(sigma)),
+            scan_pad: unsharp.map_or(0, |(sigma, _)| spatial::unsharp_padding_px(sigma)),
             unsharp,
         }
     }
@@ -319,6 +319,39 @@ impl SpatialTilePlan {
 }
 
 impl Engine {
+    fn post_camera_spatial_padding_px(&self, pixel_size_um: f64) -> u32 {
+        if !self.has_active_film_spatial_effects() {
+            return 0;
+        }
+        assert!(pixel_size_um.is_finite() && pixel_size_um > 0.0);
+        let filming_pad = spatial::padding_px(self.spatial, self.film, pixel_size_um);
+        let dir_pad = spatial::dir_diffusion_padding_px(self.spatial, pixel_size_um);
+        let grain_pad = self
+            .grain
+            .as_ref()
+            .map_or(0, |grain| grain.padding_px(pixel_size_um));
+        filming_pad
+            .saturating_add(dir_pad)
+            .saturating_add(grain_pad)
+    }
+
+    fn materialized_enlarger(
+        &self,
+        padded: CropRect,
+        full_dims: [u32; 2],
+        pixel_size_um: f64,
+        budget: DiffusionBudget,
+    ) -> InPlaceDiffusionPlan {
+        DiffusionPlan::for_in_place(
+            self.active_enlarger_diffusion(),
+            pixel_size_um,
+            full_dims,
+            [padded.width, padded.height],
+            diffusion::BoundaryReflect::for_tile(rect_args(padded), full_dims),
+            budget,
+        )
+    }
+
     fn print_block_coalesce_span(&self, camera_active: bool) -> u32 {
         // Amortize the halation/DIR halos only if the camera optical stage is inactive.
         if self.has_active_film_spatial_effects() && !camera_active {
@@ -426,7 +459,7 @@ use super::progress::{Stage, Weight};
 // About 108 MiB of f64 RGB. Above this, generate enlarger input in bounded windows.
 const MAX_MATERIALIZED_ENLARGER_PIXELS: u64 = 4_500_000;
 
-pub(super) fn rect_args(r: CropRect) -> [u32; 4] {
+fn rect_args(r: CropRect) -> [u32; 4] {
     [r.x, r.y, r.width, r.height]
 }
 
@@ -434,6 +467,7 @@ pub(super) fn rect_args(r: CropRect) -> [u32; 4] {
 pub(super) struct NegativePlan {
     pub interior: CropRect,
     pub padded: CropRect,
+    /// Present iff camera_exact_pad() > 0. Admission errors never bypass diffusion.
     pub camera: Option<WindowDiffusionPlan>,
 }
 
@@ -545,12 +579,7 @@ impl OverviewFrame {
         };
         let camera = make_plan(engine.active_camera_diffusion());
         let enlarger = engine.has_active_enlarger_diffusion().then(|| {
-            engine.materialized_enlarger(
-                rect_args(rect),
-                dims,
-                spatial.pixel_um,
-                spatial.diffusion_budget,
-            )
+            engine.materialized_enlarger(rect, dims, spatial.pixel_um, spatial.diffusion_budget)
         });
         let rgb = rgb_bytes(rect);
         let camera_peak = rgb + camera.map_or(0, InPlaceDiffusionPlan::in_place_scratch_bytes);
@@ -844,12 +873,8 @@ impl SpatialTilePlan {
             Err(DiffusionError::WindowTooLarge) => return Ok(None),
             Err(error) => return Err(error),
         };
-        let enlarger = engine.materialized_enlarger(
-            rect_args(rect),
-            self.dims(),
-            self.pixel_um,
-            self.diffusion_budget,
-        );
+        let enlarger =
+            engine.materialized_enlarger(rect, self.dims(), self.pixel_um, self.diffusion_budget);
         let crop = if rect == scan { 0 } else { rgb_bytes(scan) };
         // A shared negative may survive print exposure and overlap the finish stage.
         let retained_bytes = match admission {
