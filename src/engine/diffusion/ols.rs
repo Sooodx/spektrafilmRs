@@ -9,7 +9,7 @@
 //! - In `f64` mode (`ExactF64`), channels run sequentially to limit working memory.
 
 use rayon::prelude::*;
-use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, atomic::AtomicBool};
 
 use super::{
     BoundaryReflect, Channels, DiffusionError, DiffusionKernel, DiffusionSource,
@@ -314,6 +314,7 @@ pub(super) fn convolve_windowed_ols<T: FftScalar, S: DiffusionSource>(
     out_rect: [u32; 4],
     kernel: &DiffusionKernel,
     inv_norm: [f64; 3],
+    cached_shared_octant: Option<Arc<Vec<T>>>,
     full_dims: [u32; 2],
     block_side: usize,
     source: &S,
@@ -345,6 +346,7 @@ pub(super) fn convolve_windowed_ols<T: FftScalar, S: DiffusionSource>(
             out_rect,
             kernel,
             inv_norm,
+            cached_shared_octant.as_deref().map(Vec::as_slice),
             full_dims,
             block_side,
             source,
@@ -353,18 +355,24 @@ pub(super) fn convolve_windowed_ols<T: FftScalar, S: DiffusionSource>(
             &mut milestone_reporter(estimate(true), [0.0, 0.95], &mut track),
         );
         match attempt {
-            Err(DiffusionError::F32Range) => convolve_windowed_ols_sequential::<f64, S>(
-                out,
-                out_rect,
-                kernel,
-                inv_norm,
-                full_dims,
-                block_side,
-                source,
-                cache,
-                cancelled,
-                &mut milestone_reporter(estimate(false), [last, 1.0], report),
-            ),
+            Err(DiffusionError::F32Range) => {
+                // Release every reference to the cached f32 octant before the f64 retry allocates its own.
+                drop(cached_shared_octant);
+                cache.clear_ols_kernel();
+                convolve_windowed_ols_sequential::<f64, S>(
+                    out,
+                    out_rect,
+                    kernel,
+                    inv_norm,
+                    None,
+                    full_dims,
+                    block_side,
+                    source,
+                    cache,
+                    cancelled,
+                    &mut milestone_reporter(estimate(false), [last, 1.0], report),
+                )
+            }
             result => result,
         }
     } else {
@@ -373,6 +381,7 @@ pub(super) fn convolve_windowed_ols<T: FftScalar, S: DiffusionSource>(
             out_rect,
             kernel,
             inv_norm,
+            cached_shared_octant.as_deref().map(Vec::as_slice),
             full_dims,
             block_side,
             source,
@@ -470,6 +479,7 @@ fn convolve_windowed_ols_bundled<T: FftScalar, S: DiffusionSource>(
     out_rect: [u32; 4],
     kernel: &DiffusionKernel,
     inv_norm: [f64; 3],
+    cached_shared_octant: Option<&[T]>,
     full_dims: [u32; 2],
     block_side: usize,
     source: &S,
@@ -539,13 +549,18 @@ fn convolve_windowed_ols_bundled<T: FftScalar, S: DiffusionSource>(
     let [fw, fh] = full_dims;
 
     let octants: [Option<Vec<T>>; 3] = if kernel.shared_channels {
-        let oct = kernel
-            .octant_channel_budgeted::<T>(0, inv_norm[0], 1, cancelled)
-            .ok_or(DiffusionError::Cancelled)?;
-        if oct.is_some() {
+        if cached_shared_octant.is_some() {
             on_step();
+            [None, None, None]
+        } else {
+            let oct = kernel
+                .octant_channel_budgeted::<T>(0, inv_norm[0], 1, cancelled)
+                .ok_or(DiffusionError::Cancelled)?;
+            if oct.is_some() {
+                on_step();
+            }
+            [oct, None, None]
         }
-        [oct, None, None]
     } else {
         let mut arr = [None, None, None];
         for (c, slot) in arr.iter_mut().enumerate() {
@@ -560,8 +575,11 @@ fn convolve_windowed_ols_bundled<T: FftScalar, S: DiffusionSource>(
     };
 
     let octant_for = |c: usize| -> Option<&[T]> {
-        let idx = if kernel.shared_channels { 0 } else { c };
-        octants[idx].as_deref()
+        if kernel.shared_channels {
+            cached_shared_octant.or(octants[0].as_deref())
+        } else {
+            octants[c].as_deref()
+        }
     };
 
     for by0_blk in (0..by_count).step_by(MAX_ACC_H) {
@@ -917,6 +935,7 @@ fn convolve_windowed_ols_sequential<T: FftScalar, S: DiffusionSource>(
     out_rect: [u32; 4],
     kernel: &DiffusionKernel,
     inv_norm: [f64; 3],
+    cached_shared_octant: Option<&[T]>,
     full_dims: [u32; 2],
     block_side: usize,
     source: &S,
@@ -940,6 +959,7 @@ fn convolve_windowed_ols_sequential<T: FftScalar, S: DiffusionSource>(
         dims,
         kernel,
         inv_norm,
+        cached_shared_octant,
         block_side,
         WindowedOlsInput {
             out_rect,
@@ -1209,6 +1229,7 @@ fn convolve_ols_sequential<T: FftScalar, I: SequentialOlsInput<T>>(
     [width, height]: [usize; 2],
     kernel: &DiffusionKernel,
     inv_norm: [f64; 3],
+    cached_shared_octant: Option<&[T]>,
     b: usize,
     mut input: I,
     cancelled: &AtomicBool,
@@ -1241,13 +1262,18 @@ fn convolve_ols_sequential<T: FftScalar, I: SequentialOlsInput<T>>(
     let keep = 1.0 - kernel.p_s;
 
     let shared_octant = if kernel.shared_channels {
-        let octant = kernel
-            .octant_channel_budgeted::<T>(0, inv_norm[0], 1, cancelled)
-            .ok_or(DiffusionError::Cancelled)?;
-        if octant.is_some() {
+        if cached_shared_octant.is_some() {
             on_step();
+            None
+        } else {
+            let octant = kernel
+                .octant_channel_budgeted::<T>(0, inv_norm[0], 1, cancelled)
+                .ok_or(DiffusionError::Cancelled)?;
+            if octant.is_some() {
+                on_step();
+            }
+            octant
         }
-        octant
     } else {
         None
     };
@@ -1268,7 +1294,10 @@ fn convolve_ols_sequential<T: FftScalar, I: SequentialOlsInput<T>>(
             }
             octant
         };
-        let octant = shared_octant.as_deref().or(owned_octant.as_deref());
+        let octant = cached_shared_octant
+            .filter(|_| kernel.shared_channels)
+            .or(shared_octant.as_deref())
+            .or(owned_octant.as_deref());
 
         for by0_blk in (0..by_count).step_by(MAX_ACC_H) {
             let h_blocks = (by_count - by0_blk).min(MAX_ACC_H);
@@ -1418,6 +1447,7 @@ pub(super) fn apply_in_place_ols<T: FftScalar>(
         [width, height],
         kernel,
         inv_norm,
+        None,
         block_side,
         InPlaceOlsInput {
             width,
@@ -1999,6 +2029,7 @@ mod tests {
                 rect,
                 &kernel,
                 norm,
+                None,
                 dims,
                 16,
                 &source,
@@ -2015,6 +2046,7 @@ mod tests {
                     rect,
                     &kernel,
                     norm,
+                    None,
                     dims,
                     16,
                     &source,
@@ -2033,6 +2065,7 @@ mod tests {
                 rect,
                 &kernel,
                 norm,
+                None,
                 dims,
                 16,
                 &source,
@@ -2099,6 +2132,7 @@ mod tests {
                     [0, 0, w, h],
                     &kernel,
                     inv_norm,
+                    None,
                     DIMS,
                     BLOCK,
                     &source,
@@ -2170,6 +2204,7 @@ mod tests {
             [0, 0, w, h],
             &kernel,
             inv_norm,
+            None,
             DIMS,
             BLOCK,
             &source,
@@ -2219,6 +2254,7 @@ mod tests {
                 rect,
                 &kernel,
                 inv_norm,
+                None,
                 full_dims,
                 BLOCK,
                 &source,
@@ -2251,6 +2287,7 @@ mod tests {
                 rect,
                 &kernel,
                 inv_norm,
+                None,
                 full_dims,
                 BLOCK,
                 &source,

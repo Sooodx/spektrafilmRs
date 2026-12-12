@@ -2,7 +2,7 @@ use super::*;
 use std::cmp::Reverse;
 
 pub(super) const TILE_SCRATCH_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
-pub(super) const FULL_FRAME_SCRATCH_BUDGET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub(super) const FULL_FRAME_SCRATCH_BUDGET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 pub(super) fn full_frame_scratch_budget(available: u64, live_image_bytes: u64) -> u64 {
     // Leave half the currently available memory for the system and concurrent jobs,
@@ -472,8 +472,30 @@ pub(super) struct NegativePlan {
 }
 
 impl NegativePlan {
-    fn peak(self, engine: &Engine, nested_quota: bool) -> u64 {
+    fn retained_cache_bytes(self, full_dims: [u32; 2]) -> u64 {
+        self.camera.map_or(0, |camera| {
+            let blocks = if camera.uses_exact_f64_ols() {
+                diffusion::sample_cache_bytes(full_dims, MAX_CACHED_SAMPLE_BLOCKS as u64)
+            } else {
+                0
+            };
+            blocks.saturating_add(camera.ols_kernel_cache_bytes())
+        })
+    }
+
+    fn peak(
+        self,
+        engine: &Engine,
+        nested_quota: bool,
+        full_dims: [u32; 2],
+        retain_camera_cache: bool,
+    ) -> u64 {
         let film = engine.film_stage_scratch_bytes(self.padded);
+        let retained = if retain_camera_cache {
+            self.retained_cache_bytes(full_dims)
+        } else {
+            0
+        };
         self.camera.map_or(film, |camera| {
             // A nested multiscale camera takes its own quota reservation.
             if nested_quota && camera.is_multiscale() {
@@ -481,7 +503,9 @@ impl NegativePlan {
             } else if camera.is_multiscale() {
                 film.max(camera.windowed_scratch_bytes(0, false))
             } else {
-                film.max(rgb_bytes(self.padded) + camera.windowed_scratch_bytes(0, false))
+                let use_block_cache = camera.uses_exact_f64_ols();
+                (film + retained)
+                    .max(rgb_bytes(self.padded) + camera.windowed_scratch_bytes(0, use_block_cache))
             }
         })
     }
@@ -746,7 +770,7 @@ impl SpatialTilePlan {
         };
         Ok((
             PrintPullPlan { camera, blocks },
-            negative.peak(engine, false),
+            negative.peak(engine, false, self.dims(), false),
         ))
     }
 
@@ -777,7 +801,7 @@ impl SpatialTilePlan {
                 ScanSource::Scratch(window),
                 ScanScratch {
                     develop_peak_bytes: peak,
-                    retained_bytes: cache_bytes,
+                    retained_bytes: cache_bytes.saturating_add(window.ols_kernel_cache_bytes()),
                 },
             ));
         }
@@ -786,8 +810,8 @@ impl SpatialTilePlan {
             return Ok((
                 ScanSource::Negative(negative),
                 ScanScratch {
-                    develop_peak_bytes: negative.peak(engine, false),
-                    retained_bytes: 0,
+                    develop_peak_bytes: negative.peak(engine, false, self.dims(), true),
+                    retained_bytes: negative.retained_cache_bytes(self.dims()),
                 },
             ));
         }
@@ -810,7 +834,7 @@ impl SpatialTilePlan {
                         .filter(|camera| camera.is_multiscale())
                         .map_or(0, |camera| camera.windowed_scratch_bytes(0, false));
                     let fill = if engine.has_active_film_spatial_effects() {
-                        negative.peak(engine, true)
+                        negative.peak(engine, true, self.dims(), false)
                     } else {
                         0
                     };
@@ -856,7 +880,7 @@ impl SpatialTilePlan {
             },
             ScanScratch {
                 develop_peak_bytes: peak,
-                retained_bytes: cache_bytes,
+                retained_bytes: cache_bytes.saturating_add(window.ols_kernel_cache_bytes()),
             },
         ))
     }
@@ -884,7 +908,7 @@ impl SpatialTilePlan {
             } => rgb_bytes(rect),
             _ => 0,
         };
-        let develop_peak_bytes = negative.peak(engine, false).max(
+        let develop_peak_bytes = negative.peak(engine, false, self.dims(), false).max(
             retained_bytes
                 .saturating_add(rgb_bytes(rect))
                 .saturating_add(enlarger.in_place_scratch_bytes().max(crop)),
@@ -916,9 +940,11 @@ impl SpatialTilePlan {
             return Err(DiffusionError::WindowTooLarge);
         }
         let prepare_bytes = prepare.map_or(0, |negative| {
-            negative
-                .peak(engine, false)
-                .max(rgb_bytes(interior) + diffusion::sample_cache_bytes(self.dims(), 1))
+            negative.peak(engine, false, self.dims(), true).max(
+                rgb_bytes(interior)
+                    + diffusion::sample_cache_bytes(self.dims(), 1)
+                    + negative.retained_cache_bytes(self.dims()),
+            )
         });
         let job = TileJob {
             prepare,
@@ -1002,7 +1028,7 @@ pub(super) struct FullFramePlan {
 }
 
 impl FullFramePlan {
-    fn new(
+    pub(super) fn new(
         spatial: SpatialTilePlan,
         engine: &Engine,
         [camera, enlarger]: [InPlaceDiffusionPlan; 2],
@@ -1036,9 +1062,170 @@ impl FullFramePlan {
     }
 }
 
+pub(super) struct StagedCameraTile {
+    pub scan_rect: CropRect,
+    pub padded: CropRect,
+    pub finish: Finish,
+}
+
+impl StagedCameraTile {
+    fn weight(&self) -> Weight {
+        Stage::Film.weight(self.padded) + Stage::Glare.weight(self.scan_rect) + self.finish.weight()
+    }
+}
+
+/// Run camera optical diffusion once at full frame, then execute post-camera
+/// film/DIR/grain/glare/USM stages in bounded bands or tiles from the diffused
+/// exposure buffer.
+pub(super) struct StagedCameraPlan {
+    pub camera: InPlaceDiffusionPlan,
+    pub full_rect: CropRect,
+    pub tile_dims: [u32; 2],
+    pub tiles: Vec<StagedCameraTile>,
+}
+
+impl StagedCameraPlan {
+    fn admit(
+        spatial: SpatialTilePlan,
+        engine: &Engine,
+        budget: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<Self>, RenderError> {
+        check_cancelled(cancelled)?;
+        if spatial.camera_exact_pad() == 0 || spatial.enlarger_exact_pad() > 0 {
+            return Ok(None);
+        }
+        let dims @ [width, height] = spatial.dims();
+        let full_rect = CropRect::full(width, height);
+        let raw_bytes = rgb_bytes(full_rect);
+        if raw_bytes >= budget {
+            return Ok(None);
+        }
+        let remaining = budget - raw_bytes;
+        let camera = DiffusionPlan::for_in_place(
+            engine.active_camera_diffusion(),
+            spatial.pixel_um,
+            dims,
+            dims,
+            diffusion::BoundaryReflect::ALL,
+            DiffusionBudget {
+                scratch_bytes: remaining,
+                precision: PrecisionPolicy::ExactF64,
+            },
+        );
+        if !camera.is_active() {
+            return Ok(None);
+        }
+        let camera_peak = raw_bytes.saturating_add(camera.in_place_scratch_bytes());
+        if camera_peak > budget {
+            return Ok(None);
+        }
+        // Prefer full-width horizontal bands first to avoid horizontal halo
+        // duplication (especially wide DIR tails), then progressively smaller
+        // 2D tiles if a full-width band does not fit in the remaining budget.
+        let candidates = [
+            [width, height.min(1024)],
+            [width, height.min(512)],
+            [width, height.min(256)],
+            [width.min(2048), height.min(1024)],
+            [width.min(1536), height.min(1024)],
+            [width.min(1024), height.min(1024)],
+            [width.min(1024), height.min(512)],
+            [width.min(512), height.min(512)],
+        ];
+        let mut seen = Vec::with_capacity(candidates.len());
+        for tile_dims in candidates {
+            check_cancelled(cancelled)?;
+            if seen.contains(&tile_dims) {
+                continue;
+            }
+            seen.push(tile_dims);
+            let grid = TileGrid {
+                full_dims: dims,
+                tile_dims,
+            };
+            let mut tiles = Vec::with_capacity(grid.count() as usize);
+            let mut fits = true;
+            for interior in grid.interiors() {
+                let scan_rect = interior.padded(spatial.scan_pad, (width, height));
+                let padded = scan_rect.padded(spatial.post_camera_neg_pad, (width, height));
+                let tile_peak = engine
+                    .film_stage_scratch_bytes(padded)
+                    .max(engine.spatial_export_finish_bytes(scan_rect, dims));
+                if tile_peak > remaining {
+                    fits = false;
+                    break;
+                }
+                tiles.push(StagedCameraTile {
+                    scan_rect,
+                    padded,
+                    finish: Finish {
+                        interior,
+                        unsharp: spatial.unsharp,
+                    },
+                });
+            }
+            if fits {
+                return Ok(Some(Self {
+                    camera,
+                    full_rect,
+                    tile_dims,
+                    tiles,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    fn weight(&self) -> Weight {
+        Stage::Sample.weight(self.full_rect)
+            + Stage::Camera.weight(self.full_rect)
+            + self
+                .tiles
+                .iter()
+                .map(StagedCameraTile::weight)
+                .sum::<Weight>()
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(
+        spatial: SpatialTilePlan,
+        camera: InPlaceDiffusionPlan,
+        tile_dims: [u32; 2],
+    ) -> Self {
+        let dims @ [width, height] = spatial.dims();
+        let grid = TileGrid {
+            full_dims: dims,
+            tile_dims,
+        };
+        let tiles = grid
+            .interiors()
+            .map(|interior| {
+                let scan_rect = interior.padded(spatial.scan_pad, (width, height));
+                let padded = scan_rect.padded(spatial.post_camera_neg_pad, (width, height));
+                StagedCameraTile {
+                    scan_rect,
+                    padded,
+                    finish: Finish {
+                        interior,
+                        unsharp: spatial.unsharp,
+                    },
+                }
+            })
+            .collect();
+        Self {
+            camera,
+            full_rect: CropRect::full(width, height),
+            tile_dims,
+            tiles,
+        }
+    }
+}
+
 pub(super) enum ExportPlan {
     Pointwise(CropRect),
     FullFrame(SpatialTilePlan, Box<FullFramePlan>),
+    StagedCamera(SpatialTilePlan, Box<StagedCameraPlan>),
     Tiled(SpatialTilePlan, TiledPlan),
 }
 
@@ -1076,6 +1263,9 @@ impl ExportPlan {
                     plan,
                     Box::new(FullFramePlan::new(plan, engine, diffusion)),
                 ));
+            }
+            if let Some(staged) = StagedCameraPlan::admit(plan, engine, budget, cancelled)? {
+                return Ok(Self::StagedCamera(plan, Box::new(staged)));
             }
         }
         let separate =
@@ -1115,6 +1305,7 @@ impl ExportPlan {
         match self {
             Self::Pointwise(rect) => Stage::Pointwise.weight(*rect),
             Self::FullFrame(_, plan) => plan.weight(),
+            Self::StagedCamera(_, plan) => plan.weight(),
             Self::Tiled(_, plan) => plan.jobs.iter().map(TileJob::weight).sum(),
         }
     }
@@ -1274,6 +1465,9 @@ mod tests {
             .unwrap()
             {
                 ExportPlan::FullFrame(..) => assert!(expect_full_frame),
+                ExportPlan::StagedCamera(..) => {
+                    panic!("dual optical stages cannot use camera-only staging")
+                }
                 ExportPlan::Tiled(_, tiled) => assert!(!expect_full_frame && tiled.separate),
                 ExportPlan::Pointwise(_) => panic!("active spatial effects"),
             }
@@ -1441,5 +1635,119 @@ mod tests {
         assert_eq!(hint.enlarger, support.exact_pad());
         let roomy = plan.viewport_padding_hint(&engine, TILE_SCRATCH_BUDGET_BYTES);
         assert_eq!(roomy.enlarger, near);
+    }
+
+    #[test]
+    fn staged_camera_and_raised_full_frame_admission() {
+        use crate::engine::ScannerSettings;
+        let cancelled = AtomicBool::new(false);
+        let gib = 1024_u64.pow(3);
+        let engine = Engine::new(Settings {
+            spatial: SpatialSettings {
+                camera_diffusion: DiffusionFilterSettings {
+                    enabled: true,
+                    family: DiffusionFilterFamily::CineBloom,
+                    strength: 0.75,
+                    spatial_scale: 1.0,
+                    halo_warmth: 0.25,
+                },
+                dir_diffusion_enabled: true,
+                grain_enabled: true,
+                grain_sublayers: true,
+                ..SpatialSettings::default()
+            },
+            scanner: ScannerSettings {
+                unsharp_enabled: true,
+                unsharp_sigma: 1.4,
+                unsharp_amount: 0.65,
+                ..ScannerSettings::default()
+            },
+            ..Settings::default()
+        })
+        .unwrap();
+
+        let make_plan = |dims: [u32; 2], available: u64| {
+            let pixel_um = 36_000.0 / f64::from(dims[0]);
+            let pixels = u64::from(dims[0]) * u64::from(dims[1]);
+            let info = GridInfo {
+                dims,
+                pixel_um,
+                origin: SpatialOrigin::default(),
+                view_tag: 0,
+                resident_input_bytes: pixels * 12,
+            };
+            let grid = SampleGrid {
+                native_dims: dims,
+                origin: info.origin,
+                stride: 1,
+            };
+            ExportPlan::new(
+                &engine,
+                grid,
+                info,
+                || Some(available),
+                pixels * 6,
+                &cancelled,
+            )
+            .unwrap()
+        };
+
+        // 33 MP and 45 MP on a 16 GiB-headroom machine fit FullFrame under the 4 GiB ceiling.
+        assert!(matches!(
+            make_plan([7008, 4672], 16 * gib),
+            ExportPlan::FullFrame(..)
+        ));
+        assert!(matches!(
+            make_plan([8192, 5464], 16 * gib),
+            ExportPlan::FullFrame(..)
+        ));
+
+        // 45 MP on moderate headroom (8 GiB available) exceeds FullFrame DIR+USM scratch,
+        // so it promotes into StagedCamera with full-width horizontal bands instead of 2D tiles.
+        match make_plan([8192, 5464], 8 * gib) {
+            ExportPlan::StagedCamera(_, staged) => {
+                assert_eq!(staged.tile_dims[0], 8192);
+            }
+            _ => panic!("expected 45 MP camera+DIR+USM at 8 GiB headroom to select StagedCamera"),
+        }
+
+        // 60 MP on 16 GiB headroom exceeds FullFrame DIR scratch (> 4 GiB), so StagedCamera
+        // runs a single full-frame DirectFft camera pass and tiles post-camera stages in bands.
+        match make_plan([9504, 6336], 16 * gib) {
+            ExportPlan::StagedCamera(_, staged) => {
+                assert!(!staged.camera.uses_ols());
+                assert_eq!(staged.tile_dims[0], 9504);
+                assert!(!staged.tiles.is_empty());
+            }
+            _ => panic!("expected 60 MP camera+DIR+USM at 16 GiB headroom to select StagedCamera"),
+        }
+
+        // 60 MP on moderate headroom (8 GiB available) cannot fit full-frame DirectFft alongside
+        // the exposure buffer, so StagedCamera falls back to full-frame in-place OLS (zero overlap)
+        // while keeping post-camera stages in bounded bands/tiles.
+        match make_plan([9504, 6336], 8 * gib) {
+            ExportPlan::StagedCamera(_, staged) => {
+                assert!(staged.camera.uses_ols());
+                assert!(!staged.tiles.is_empty());
+            }
+            _ => panic!("expected 60 MP camera+DIR+USM at 8 GiB headroom to select StagedCamera"),
+        }
+
+        // Tight-RAM 24 MP (4 GiB available) cannot fit FullFrame DIR scratch (~1.92 GiB),
+        // so it promotes into StagedCamera with full-width horizontal bands.
+        match make_plan([6000, 4000], 4 * gib) {
+            ExportPlan::StagedCamera(_, staged) => {
+                assert_eq!(staged.tile_dims[0], 6000);
+            }
+            _ => panic!("expected tight-RAM 24 MP camera+DIR+USM to select StagedCamera"),
+        }
+
+        // Unknown / zero headroom still falls back to bounded Tiled export.
+        match make_plan([6000, 4000], 0) {
+            ExportPlan::Tiled(_, tiled) => {
+                assert!(!tiled.separate);
+            }
+            _ => panic!("expected zero headroom to fall back to Tiled"),
+        }
     }
 }

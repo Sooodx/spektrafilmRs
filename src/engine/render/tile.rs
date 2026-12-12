@@ -235,9 +235,14 @@ struct CameraGridSource<'a, G> {
     input: &'a Input<G>,
     grid: SampleGrid,
     engine: &'a Engine,
+    use_block_cache: bool,
 }
 
 impl<G: PixelGrid> DiffusionSource for CameraGridSource<'_, G> {
+    fn is_expensive(&self) -> bool {
+        self.use_block_cache
+    }
+
     fn fill_rect(
         &self,
         [rx, ry, rw, rh]: [u32; 4],
@@ -327,6 +332,7 @@ impl<G: PixelGrid> DiffusionSource for OnDemandPrintSource<'_, G> {
             None,
             self.diffusion_cache,
             None,
+            None,
         )?;
         let mut strip_raw = Arc::unwrap_or_clone(densities);
         self.engine
@@ -402,6 +408,7 @@ impl<G: PixelGrid> Input<G> {
         engine: &Engine,
         cancelled: &AtomicBool,
         preview_cache: Option<&PreviewCache>,
+        camera_cache: Option<&mut InternalBlockCache>,
         progress: Option<&Progress<'_>>,
     ) -> Result<Arc<Vec<Channels>>, DiffusionError> {
         self.develop_tile_negative_with_caches(
@@ -411,6 +418,7 @@ impl<G: PixelGrid> Input<G> {
             cancelled,
             preview_cache,
             preview_cache.map(|c| &c.diffusion),
+            camera_cache,
             progress,
         )
     }
@@ -424,6 +432,7 @@ impl<G: PixelGrid> Input<G> {
         cancelled: &AtomicBool,
         detail_cache: Option<&PreviewCache>,
         diffusion_cache: Option<&DiffusionCache>,
+        camera_cache: Option<&mut InternalBlockCache>,
         progress: Option<&Progress<'_>>,
     ) -> Result<Arc<Vec<Channels>>, DiffusionError> {
         let grid = plan.grid;
@@ -434,6 +443,7 @@ impl<G: PixelGrid> Input<G> {
                     input: self,
                     grid,
                     engine,
+                    use_block_cache: window.uses_exact_f64_ols(),
                 };
                 let sample_native = |x, y| engine.film_raw_exposure(self.grid.sample(x, y));
                 let far_field = diffusion_cache
@@ -451,7 +461,7 @@ impl<G: PixelGrid> Input<G> {
                 let raw = window.execute_windowed(
                     &source,
                     far_field,
-                    None,
+                    camera_cache,
                     cancelled,
                     &mut |fraction| {
                         report(camera_share * fraction);
@@ -534,13 +544,23 @@ impl<G: PixelGrid> Input<G> {
     ) -> Result<SpatialTile, DiffusionError> {
         let grid = plan.grid;
         let stage = match *source {
-            ScanSource::Negative(negative) => SpatialTileStage::Negative(
-                self.develop_tile_negative(plan, negative, engine, cancelled, cache, progress)?,
-            ),
+            ScanSource::Negative(negative) => {
+                SpatialTileStage::Negative(self.develop_tile_negative(
+                    plan,
+                    negative,
+                    engine,
+                    cancelled,
+                    cache,
+                    Some(&mut caches.camera_raw),
+                    progress,
+                )?)
+            }
             ScanSource::Materialized(negative, enlarger) => {
+                caches.camera_raw.clear();
                 caches.print_raw.clear();
-                let densities =
-                    self.develop_tile_negative(plan, negative, engine, cancelled, cache, progress)?;
+                let densities = self.develop_tile_negative(
+                    plan, negative, engine, cancelled, cache, None, progress,
+                )?;
                 return SpatialTile::from_negative(
                     densities,
                     Some(enlarger),

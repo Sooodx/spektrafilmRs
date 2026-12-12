@@ -195,11 +195,83 @@ struct SampleBlockEntry {
     samples: Arc<Vec<Channels>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OlsKernelKey {
+    family: DiffusionFilterFamily,
+    spatial_scale: u64,
+    halo_warmth: u64,
+    pixel_um: u64,
+    full_dims: [u32; 2],
+    is_f32: bool,
+}
+
+impl OlsKernelKey {
+    fn new(
+        settings: DiffusionFilterSettings,
+        pixel_um: f64,
+        full_dims: [u32; 2],
+        is_f32: bool,
+    ) -> Self {
+        Self {
+            family: settings.family,
+            spatial_scale: (settings.spatial_scale + 0.0).to_bits(),
+            halo_warmth: (settings.halo_warmth + 0.0).to_bits(),
+            pixel_um: (pixel_um + 0.0).to_bits(),
+            full_dims,
+            is_f32,
+        }
+    }
+}
+
+enum OlsOctantData {
+    F32(Arc<Vec<f32>>),
+    F64(Arc<Vec<f64>>),
+}
+
+trait OlsOctantScalar: FftScalar {
+    fn wrap_octant(octant: Arc<Vec<Self>>) -> OlsOctantData;
+    fn unwrap_octant(data: &OlsOctantData) -> Option<Arc<Vec<Self>>>;
+}
+
+impl OlsOctantScalar for f32 {
+    fn wrap_octant(octant: Arc<Vec<Self>>) -> OlsOctantData {
+        OlsOctantData::F32(octant)
+    }
+
+    fn unwrap_octant(data: &OlsOctantData) -> Option<Arc<Vec<Self>>> {
+        match data {
+            OlsOctantData::F32(octant) => Some(Arc::clone(octant)),
+            OlsOctantData::F64(_) => None,
+        }
+    }
+}
+
+impl OlsOctantScalar for f64 {
+    fn wrap_octant(octant: Arc<Vec<Self>>) -> OlsOctantData {
+        OlsOctantData::F64(octant)
+    }
+
+    fn unwrap_octant(data: &OlsOctantData) -> Option<Arc<Vec<Self>>> {
+        match data {
+            OlsOctantData::F64(octant) => Some(Arc::clone(octant)),
+            OlsOctantData::F32(_) => None,
+        }
+    }
+}
+
+struct OlsKernelEntry {
+    key: OlsKernelKey,
+    inv_norm: [f64; 3],
+    shared_octant: Option<OlsOctantData>,
+}
+
 /// Bounded LRU cache of `SAMPLE_BLOCK_SIDE × SAMPLE_BLOCK_SIDE` tiles hidden behind
-/// the `engine::diffusion` seam for expensive `DiffusionSource` implementations.
+/// the `engine::diffusion` seam for expensive `DiffusionSource` implementations,
+/// together with reusable per-filter OLS PSF normalization and shared octant data.
 #[derive(Default)]
 pub(super) struct InternalBlockCache {
     entries: Vec<SampleBlockEntry>,
+    ols_kernel: Option<OlsKernelEntry>,
 }
 
 pub(super) struct BlockWindow {
@@ -221,9 +293,61 @@ impl BlockWindow {
     }
 }
 
+struct CachedOlsKernel<T> {
+    inv_norm: [f64; 3],
+    shared_octant: Option<Arc<Vec<T>>>,
+}
+
 impl InternalBlockCache {
     pub(super) fn clear(&mut self) {
         self.entries.clear();
+        self.ols_kernel = None;
+    }
+
+    pub(super) fn clear_ols_kernel(&mut self) {
+        self.ols_kernel = None;
+    }
+
+    fn get_or_build_ols_kernel<T: OlsOctantScalar>(
+        &mut self,
+        key: OlsKernelKey,
+        kernel: &DiffusionKernel,
+        cancelled: &AtomicBool,
+    ) -> Option<CachedOlsKernel<T>> {
+        if let Some(entry) = &self.ols_kernel
+            && entry.key == key
+        {
+            let shared_octant = entry.shared_octant.as_ref().and_then(T::unwrap_octant);
+            return Some(CachedOlsKernel {
+                inv_norm: entry.inv_norm,
+                shared_octant,
+            });
+        }
+        // Release any stale cached octant before allocating a new one.
+        self.ols_kernel = None;
+        let inv_norm = if kernel.shared_channels {
+            [kernel.normalization::<1>(cancelled)?[0]; 3]
+        } else {
+            kernel.normalization::<3>(cancelled)?
+        };
+        let shared_octant = if kernel.shared_channels {
+            kernel
+                .octant_channel_budgeted::<T>(0, inv_norm[0], 1, cancelled)?
+                .map(Arc::new)
+        } else {
+            None
+        };
+        self.ols_kernel = Some(OlsKernelEntry {
+            key,
+            inv_norm,
+            shared_octant: shared_octant
+                .as_ref()
+                .map(|oct| T::wrap_octant(Arc::clone(oct))),
+        });
+        Some(CachedOlsKernel {
+            inv_norm,
+            shared_octant,
+        })
     }
 
     fn contains(&self, bx: u32, by: u32) -> bool {
@@ -1747,6 +1871,23 @@ impl<M> DiffusionPlan<M> {
         matches!(self.strategy, Strategy::PartitionedOls { .. })
     }
 
+    pub(super) fn uses_exact_f64_ols(self) -> bool {
+        matches!(self.strategy, Strategy::PartitionedOls { .. }) && !self.budget.precision.is_f32()
+    }
+
+    pub(super) fn ols_kernel_cache_bytes(self) -> u64 {
+        match self.strategy {
+            Strategy::PartitionedOls { radius } if effective_warmth(self.settings) == 0.0 => {
+                if self.budget.precision.is_f32() {
+                    DiffusionKernel::octant_bytes_for_channels::<f32>(radius as usize, 1)
+                } else {
+                    DiffusionKernel::octant_bytes_for_channels::<f64>(radius as usize, 1)
+                }
+            }
+            _ => 0,
+        }
+    }
+
     pub(super) fn local_pad_px(self) -> u32 {
         match self.strategy {
             Strategy::Inactive => 0,
@@ -1872,6 +2013,9 @@ impl WindowDiffusionPlan {
             ..
         } = self.strategy
         {
+            if let Some(cache) = cache {
+                cache.clear();
+            }
             let far_ctx = far_field.ok_or(DiffusionError::InvalidPlan)?;
             if far_ctx.source_id.native_dims != split.native_dims {
                 return Err(DiffusionError::InvalidPlan);
@@ -1907,7 +2051,7 @@ impl WindowDiffusionPlan {
         }
     }
 
-    fn execute_windowed_typed<T: HasPsfCache, S: DiffusionSource>(
+    fn execute_windowed_typed<T: HasPsfCache + OlsOctantScalar, S: DiffusionSource>(
         self,
         source: &S,
         cache: &mut InternalBlockCache,
@@ -1915,6 +2059,14 @@ impl WindowDiffusionPlan {
         report: &mut dyn FnMut(f64),
     ) -> Result<Vec<Channels>, DiffusionError> {
         check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
+        // Drop any cached OLS octant or sample blocks not used by this window's strategy
+        // before allocating output or FFT buffers so serial tile reuse obeys per-tile budgets.
+        if !self.uses_ols() {
+            cache.clear_ols_kernel();
+        }
+        if !source.is_expensive() {
+            cache.entries.clear();
+        }
         let [ox, oy, ow, oh] = self.out_rect;
         let len = (ow as usize)
             .checked_mul(oh as usize)
@@ -1944,8 +2096,12 @@ impl WindowDiffusionPlan {
         let mut out = vec![[0.0; 3]; len];
 
         if self.uses_ols() {
-            let inv_norm = kernel
-                .normalization::<3>(cancelled)
+            let key = OlsKernelKey::new(self.settings, self.pixel_um, self.full_dims, T::IS_F32);
+            let CachedOlsKernel {
+                inv_norm,
+                shared_octant,
+            } = cache
+                .get_or_build_ols_kernel::<T>(key, &kernel, cancelled)
                 .ok_or(DiffusionError::Cancelled)?;
             report(0.1);
             ols::convolve_windowed_ols::<T, S>(
@@ -1953,6 +2109,7 @@ impl WindowDiffusionPlan {
                 self.out_rect,
                 &kernel,
                 inv_norm,
+                shared_octant,
                 self.full_dims,
                 ols::DEFAULT_OLS_BLOCK,
                 source,
@@ -2124,7 +2281,11 @@ impl InPlaceDiffusionPlan {
         };
         sanitize_exposure(pixels, cancelled).ok()?;
         if self.uses_ols() {
-            let inv_norm = kernel.normalization::<3>(cancelled)?;
+            let inv_norm = if kernel.shared_channels {
+                [kernel.normalization::<1>(cancelled)?[0]; 3]
+            } else {
+                kernel.normalization::<3>(cancelled)?
+            };
             report(0.1);
             let mut report_pass = |fraction| report(0.1 + 0.9 * fraction);
             return match self.budget.precision {
@@ -3056,6 +3217,7 @@ mod tests {
                         rect,
                         &kernel,
                         inv_norm,
+                        None,
                         full_dims,
                         16,
                         &source_f64,
@@ -3081,6 +3243,7 @@ mod tests {
                         rect,
                         &kernel,
                         inv_norm,
+                        None,
                         full_dims,
                         16,
                         &source_f32,
@@ -3313,6 +3476,7 @@ mod tests {
                     [512, 512, 512, 1024],
                     &kernel,
                     norm,
+                    None,
                     dims,
                     512,
                     &source,
@@ -3326,6 +3490,7 @@ mod tests {
                     [512, 512, 512, 512],
                     &kernel,
                     norm,
+                    None,
                     dims,
                     512,
                     &source,
@@ -3398,6 +3563,7 @@ mod tests {
                     out_rect,
                     &kernel,
                     inv_norm,
+                    None,
                     full_dims,
                     16,
                     &source,
@@ -3649,5 +3815,404 @@ mod tests {
             assert_normalized_progress(&progress);
             assert!(out.iter().all(|p| p.iter().all(|v| v.is_finite())));
         }
+    }
+
+    #[test]
+    fn ols_block_cache_reuses_kernel_and_exposure_blocks_across_windows() {
+        let dims @ [w, h] = [64_u32, 48];
+        let pixel_um = 40.0;
+        let cancelled = AtomicBool::new(false);
+        let src: Vec<Channels> = (0..(w * h) as usize)
+            .map(|i| {
+                let x = (i as u32 % w) as f64;
+                let y = (i as u32 / w) as f64;
+                [0.1 + 0.01 * x, 0.2 + 0.01 * y, 0.15 + 0.005 * (x + y)]
+            })
+            .collect();
+        let tight = DiffusionBudget {
+            scratch_bytes: 1,
+            precision: PrecisionPolicy::ExactF64,
+        };
+
+        for (family, warmth, expect_shared) in [
+            (DiffusionFilterFamily::Glimmerglass, 0.0_f64, true),
+            (DiffusionFilterFamily::CineBloom, 0.4_f64, false),
+        ] {
+            let settings = DiffusionFilterSettings {
+                enabled: true,
+                family,
+                strength: 0.75,
+                spatial_scale: 0.5,
+                halo_warmth: warmth,
+            };
+            let mut direct = src.clone();
+            DiffusionPlan::for_in_place(
+                settings,
+                pixel_um,
+                dims,
+                dims,
+                BoundaryReflect::ALL,
+                DiffusionBudget::full_frame(PrecisionPolicy::ExactF64),
+            )
+            .execute_in_place(&mut direct, &cancelled, &mut |_| {})
+            .unwrap();
+
+            let win_a = test_window(DiffusionSpec {
+                settings,
+                pixel_um,
+                full_dims: dims,
+                out_rect: [0, 0, 32, 48],
+                mode: DiffusionMode::Exact,
+                budget: tight,
+            });
+            let win_b = test_window(DiffusionSpec {
+                settings,
+                pixel_um,
+                full_dims: dims,
+                out_rect: [32, 0, 32, 48],
+                mode: DiffusionMode::Exact,
+                budget: tight,
+            });
+            assert!(win_a.uses_exact_f64_ols() && win_b.uses_exact_f64_ols());
+            assert_eq!(win_a.ols_kernel_cache_bytes() > 0, expect_shared);
+
+            let cached_source = SliceSource {
+                pixels: &src,
+                width: w,
+                expensive: true,
+                calls: AtomicUsize::new(0),
+            };
+            let mut cache = InternalBlockCache::default();
+            let out_a = win_a
+                .execute_windowed(
+                    &cached_source,
+                    None,
+                    Some(&mut cache),
+                    &cancelled,
+                    &mut |_| {},
+                )
+                .unwrap();
+            let first_entry = cache.ols_kernel.as_ref().expect("OLS kernel cached");
+            let first_octant = first_entry.shared_octant.as_ref().map(|oct| match oct {
+                OlsOctantData::F64(arc) => Arc::clone(arc),
+                OlsOctantData::F32(_) => panic!("expected f64 octant"),
+            });
+            assert_eq!(first_octant.is_some(), expect_shared);
+
+            let out_b = win_b
+                .execute_windowed(
+                    &cached_source,
+                    None,
+                    Some(&mut cache),
+                    &cancelled,
+                    &mut |_| {},
+                )
+                .unwrap();
+            let second_entry = cache.ols_kernel.as_ref().expect("OLS kernel retained");
+            if let Some(first_arc) = first_octant {
+                let Some(OlsOctantData::F64(second_arc)) = &second_entry.shared_octant else {
+                    panic!("expected shared f64 octant to stay cached");
+                };
+                assert!(
+                    Arc::ptr_eq(&first_arc, second_arc),
+                    "second window must reuse cached shared octant allocation"
+                );
+            }
+
+            let uncached_source = SliceSource {
+                pixels: &src,
+                width: w,
+                expensive: false,
+                calls: AtomicUsize::new(0),
+            };
+            let uncached_a = win_a
+                .execute_windowed(&uncached_source, None, None, &cancelled, &mut |_| {})
+                .unwrap();
+            let uncached_b = win_b
+                .execute_windowed(&uncached_source, None, None, &cancelled, &mut |_| {})
+                .unwrap();
+
+            assert_eq!(out_a, uncached_a);
+            assert_eq!(out_b, uncached_b);
+            assert!(
+                cached_source.calls.load(Ordering::Relaxed)
+                    < uncached_source.calls.load(Ordering::Relaxed),
+                "cached source calls={} should be fewer than uncached calls={}",
+                cached_source.calls.load(Ordering::Relaxed),
+                uncached_source.calls.load(Ordering::Relaxed),
+            );
+            for (rect, out) in [([0_u32, 0, 32, 48], &out_a), ([32, 0, 32, 48], &out_b)] {
+                let [ox, oy, ow, oh] = rect;
+                for dy in 0..oh {
+                    for dx in 0..ow {
+                        let got = out[(dy * ow + dx) as usize];
+                        let exp = direct[((oy + dy) * w + (ox + dx)) as usize];
+                        for c in 0..3 {
+                            assert!((got[c] - exp[c]).abs() < 1e-12);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ols_cache_clears_on_strategy_switch_key_change_and_f32_range_retry() {
+        let dims @ [w, h] = [64_u32, 40];
+        let pixel_um = 40.0;
+        let cancelled = AtomicBool::new(false);
+        let src: Vec<Channels> = (0..(w * h) as usize)
+            .map(|i| {
+                let x = (i as u32 % w) as f64;
+                let y = (i as u32 / w) as f64;
+                [0.1 + 0.005 * x, 0.2 + 0.004 * y, 0.15 + 0.003 * (x + y)]
+            })
+            .collect();
+        let settings = DiffusionFilterSettings {
+            enabled: true,
+            family: DiffusionFilterFamily::Glimmerglass,
+            strength: 0.75,
+            spatial_scale: 0.5,
+            halo_warmth: 0.0,
+        };
+
+        let mut direct_ref = src.clone();
+        DiffusionPlan::for_in_place(
+            settings,
+            pixel_um,
+            dims,
+            dims,
+            BoundaryReflect::ALL,
+            DiffusionBudget::full_frame(PrecisionPolicy::ExactF64),
+        )
+        .execute_in_place(&mut direct_ref, &cancelled, &mut |_| {})
+        .unwrap();
+
+        let ols_win = test_window(DiffusionSpec {
+            settings,
+            pixel_um,
+            full_dims: dims,
+            out_rect: [0, 0, 32, 40],
+            mode: DiffusionMode::Exact,
+            budget: DiffusionBudget {
+                scratch_bytes: 1,
+                precision: PrecisionPolicy::ExactF64,
+            },
+        });
+        let direct_win = test_window(DiffusionSpec {
+            settings,
+            pixel_um,
+            full_dims: dims,
+            out_rect: [32, 0, 32, 40],
+            mode: DiffusionMode::Exact,
+            budget: DiffusionBudget::full_frame(PrecisionPolicy::ExactF64),
+        });
+        assert!(ols_win.uses_exact_f64_ols() && !direct_win.uses_ols());
+
+        let expensive_src = SliceSource {
+            pixels: &src,
+            width: w,
+            expensive: true,
+            calls: AtomicUsize::new(0),
+        };
+        let cheap_src = SliceSource {
+            pixels: &src,
+            width: w,
+            expensive: false,
+            calls: AtomicUsize::new(0),
+        };
+
+        // 1. OLS -> DirectFft(cheap) clears both ols_kernel and sample entries; -> OLS rebuilds cleanly.
+        let mut cache = InternalBlockCache::default();
+        let _ = ols_win
+            .execute_windowed(
+                &expensive_src,
+                None,
+                Some(&mut cache),
+                &cancelled,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert!(cache.ols_kernel.is_some() && !cache.entries.is_empty());
+
+        let direct_out = direct_win
+            .execute_windowed(&cheap_src, None, Some(&mut cache), &cancelled, &mut |_| {})
+            .unwrap();
+        assert!(cache.ols_kernel.is_none());
+        assert!(cache.entries.is_empty());
+        for dy in 0..40 {
+            for dx in 0..32 {
+                let got = direct_out[(dy * 32 + dx) as usize];
+                let exp = direct_ref[(dy * w + (32 + dx)) as usize];
+                for c in 0..3 {
+                    assert!((got[c] - exp[c]).abs() < 1e-12);
+                }
+            }
+        }
+
+        // 2. OLS -> DirectFft(expensive) drops ols_kernel while preserving sample entries for expensive source.
+        let ols_out = ols_win
+            .execute_windowed(
+                &expensive_src,
+                None,
+                Some(&mut cache),
+                &cancelled,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert!(cache.ols_kernel.is_some() && !cache.entries.is_empty());
+        let _ = direct_win
+            .execute_windowed(
+                &expensive_src,
+                None,
+                Some(&mut cache),
+                &cancelled,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert!(cache.ols_kernel.is_none());
+        assert!(!cache.entries.is_empty());
+        for dy in 0..40 {
+            for dx in 0..32 {
+                let got = ols_out[(dy * 32 + dx) as usize];
+                let exp = direct_ref[(dy * w + dx) as usize];
+                for c in 0..3 {
+                    assert!((got[c] - exp[c]).abs() < 1e-12);
+                }
+            }
+        }
+
+        // 3. Key change (family / precision) replaces cached kernel; clear() empties both caches.
+        let kernel_a = DiffusionKernel::new(settings, pixel_um, dims).unwrap();
+        let key_f64 = OlsKernelKey::new(settings, pixel_um, dims, false);
+        let key_f32 = OlsKernelKey::new(settings, pixel_um, dims, true);
+        let hit_f64 = cache
+            .get_or_build_ols_kernel::<f64>(key_f64, &kernel_a, &cancelled)
+            .unwrap();
+        assert!(hit_f64.shared_octant.is_some());
+        let hit_f32 = cache
+            .get_or_build_ols_kernel::<f32>(key_f32, &kernel_a, &cancelled)
+            .unwrap();
+        assert!(hit_f32.shared_octant.is_some());
+        assert_eq!(cache.ols_kernel.as_ref().unwrap().key, key_f32);
+        let alt_settings = DiffusionFilterSettings {
+            family: DiffusionFilterFamily::BlackProMist,
+            halo_warmth: 0.35,
+            ..settings
+        };
+        let kernel_b = DiffusionKernel::new(alt_settings, pixel_um, dims).unwrap();
+        let key_alt = OlsKernelKey::new(alt_settings, pixel_um, dims, false);
+        let hit_alt = cache
+            .get_or_build_ols_kernel::<f64>(key_alt, &kernel_b, &cancelled)
+            .unwrap();
+        assert!(hit_alt.shared_octant.is_none());
+        assert_eq!(cache.ols_kernel.as_ref().unwrap().key, key_alt);
+        cache.clear();
+        assert!(cache.ols_kernel.is_none() && cache.entries.is_empty());
+
+        // 4. PreviewF32 F32Range retry with a cached shared f32 octant drops the cached octant
+        //    before the f64 sequential pass, matches f64 bitwise, and preserves progress/cancellation.
+        let hdr_settings = DiffusionFilterSettings {
+            enabled: true,
+            family: DiffusionFilterFamily::Glimmerglass,
+            strength: 0.75,
+            spatial_scale: 1.0,
+            halo_warmth: 0.0,
+        };
+        let hdr_kernel = DiffusionKernel::new(hdr_settings, 6.0, dims).unwrap();
+        assert!(hdr_kernel.shared_channels);
+        let mut hdr_pixels = vec![[1e-12, 0.3, -2e-7]; (w * h) as usize];
+        hdr_pixels[(17 * w + 24) as usize] = [1e40, 3.0, -1e30];
+        let hdr_src = SliceSource {
+            pixels: &hdr_pixels,
+            width: w,
+            expensive: true,
+            calls: AtomicUsize::new(0),
+        };
+        let rect = [8_u32, 2, 33, 35];
+        let mut retry_cache = InternalBlockCache::default();
+        let hdr_key_f32 = OlsKernelKey::new(hdr_settings, 6.0, dims, true);
+        let CachedOlsKernel {
+            inv_norm,
+            shared_octant,
+        } = retry_cache
+            .get_or_build_ols_kernel::<f32>(hdr_key_f32, &hdr_kernel, &cancelled)
+            .unwrap();
+        assert!(shared_octant.is_some());
+        assert!(retry_cache.ols_kernel.is_some());
+
+        let mut retry_out = vec![[0.0; 3]; (33 * 35) as usize];
+        let mut progress = Vec::new();
+        ols::convolve_windowed_ols::<f32, _>(
+            &mut retry_out,
+            rect,
+            &hdr_kernel,
+            inv_norm,
+            shared_octant,
+            dims,
+            16,
+            &hdr_src,
+            &mut retry_cache,
+            &cancelled,
+            &mut |fraction| progress.push(fraction),
+        )
+        .unwrap();
+        assert!(
+            retry_cache.ols_kernel.is_none(),
+            "F32Range retry must clear cached f32 octant before running f64 pass"
+        );
+        assert_normalized_progress(&progress);
+        assert_eq!(progress.last(), Some(&1.0));
+
+        let mut exact_out = vec![[0.0; 3]; (33 * 35) as usize];
+        ols::convolve_windowed_ols::<f64, _>(
+            &mut exact_out,
+            rect,
+            &hdr_kernel,
+            inv_norm,
+            None,
+            dims,
+            16,
+            &hdr_src,
+            &mut InternalBlockCache::default(),
+            &cancelled,
+            &mut |_| {},
+        )
+        .unwrap();
+        for (a, b) in retry_out.iter().zip(&exact_out) {
+            for c in 0..3 {
+                assert_eq!(a[c].to_bits(), b[c].to_bits());
+            }
+        }
+
+        // Mid-retry cancellation with cached shared f32 octant.
+        let cancel_retry = AtomicBool::new(false);
+        let CachedOlsKernel {
+            inv_norm,
+            shared_octant,
+        } = retry_cache
+            .get_or_build_ols_kernel::<f32>(hdr_key_f32, &hdr_kernel, &cancel_retry)
+            .unwrap();
+        let mut stopped = Vec::new();
+        let err = ols::convolve_windowed_ols::<f32, _>(
+            &mut retry_out,
+            rect,
+            &hdr_kernel,
+            inv_norm,
+            shared_octant,
+            dims,
+            16,
+            &hdr_src,
+            &mut retry_cache,
+            &cancel_retry,
+            &mut |fraction| {
+                stopped.push(fraction);
+                if fraction > 0.5 {
+                    cancel_retry.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+        assert!(matches!(err, Err(DiffusionError::Cancelled)));
+        assert_normalized_progress(&stopped);
     }
 }

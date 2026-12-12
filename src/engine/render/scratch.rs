@@ -10,6 +10,7 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct TileSampleCaches {
+    pub camera_raw: InternalBlockCache,
     pub print_raw: InternalBlockCache,
 }
 
@@ -132,6 +133,7 @@ impl PrintExposureScratch<'_> {
             directory,
             dims: plan.grid.dimensions(),
         };
+        let mut camera_cache = InternalBlockCache::default();
         for job in jobs {
             check_cancelled(cancelled)?;
             let negative = job.prepare.expect("scratch jobs have a preparation stage");
@@ -141,6 +143,7 @@ impl PrintExposureScratch<'_> {
                 engine,
                 cancelled,
                 None,
+                Some(&mut camera_cache),
                 Some(progress),
             )?);
             engine

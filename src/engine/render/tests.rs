@@ -190,7 +190,7 @@ fn film_tile_without_camera_matches_in_place_before_halo_crop() {
         let rect = negative.padded;
         assert!(rect.x > 0 && rect.y > 0 && rect.x < interior.x && rect.y < interior.y);
         let actual = input
-            .develop_tile_negative(plan, negative, &engine, &cancelled, None, None)
+            .develop_tile_negative(plan, negative, &engine, &cancelled, None, None, None)
             .unwrap();
         let mut reference = input.sample_grid(grid, rect, &cancelled).unwrap();
         let origin = SpatialOrigin {
@@ -267,7 +267,7 @@ fn post_negative_only_tiles_apply_exposure_once() {
         assert!(!engine.has_active_film_spatial_effects());
         let plan = SpatialTilePlan::new(grid, input.info.pixel_um, &engine);
         let actual = input
-            .develop_tile_negative(plan, negative, &engine, &cancelled, None, None)
+            .develop_tile_negative(plan, negative, &engine, &cancelled, None, None, None)
             .unwrap();
         let expected: Vec<_> = input
             .sample_grid(grid, interior, &cancelled)
@@ -2419,4 +2419,458 @@ fn enlarger_and_dual_multiscale_track_exact_with_dark_isolated_hdr_highlights() 
             "enable_camera={enable_camera}: multiscale vs exact rmse={rmse:.3} (limit {max_rmse}), peak_diff={peak_diff} (limit {max_abs_diff})"
         );
     }
+}
+
+#[test]
+fn staged_camera_matches_full_frame_and_supports_bands_2d_tiles_and_cancellation() {
+    use super::plan::{FullFramePlan, StagedCameraPlan};
+    use crate::engine::diffusion;
+
+    let [w, h] = [192_u32, 144];
+    let pixel_um = 48.0;
+    let grid = Grid {
+        info: GridInfo {
+            origin: SpatialOrigin {
+                x: 5,
+                y: 9,
+                coord_step: 1,
+            },
+            view_tag: 7,
+            ..grid_info([w, h], pixel_um)
+        },
+        pixel: |x, y| {
+            let spike = if (x == 64 && y == 48) || (x == 132 && y == 96) {
+                8.0
+            } else {
+                0.0
+            };
+            [
+                0.08 + 0.003 * f64::from(x) + spike,
+                0.06 + 0.004 * f64::from(y) + spike * 0.7,
+                0.05 + 0.002 * f64::from((x ^ y) & 63) + spike * 0.4,
+            ]
+        },
+    };
+    let engine = Engine::new_with_seed(
+        Settings {
+            spatial: SpatialSettings {
+                camera_diffusion: DiffusionFilterSettings {
+                    enabled: true,
+                    family: DiffusionFilterFamily::CineBloom,
+                    strength: 0.8,
+                    spatial_scale: 0.6,
+                    halo_warmth: 0.25,
+                },
+                halation_enabled: true,
+                halation_amount: 3.0,
+                scatter_enabled: true,
+                dir_diffusion_enabled: true,
+                grain_enabled: true,
+                grain_sublayers: true,
+                print_glare_enabled: true,
+                print_glare_percent: 0.1,
+                ..SpatialSettings::default()
+            },
+            scanner: ScannerSettings {
+                unsharp_enabled: true,
+                unsharp_sigma: 1.3,
+                unsharp_amount: 0.7,
+                ..ScannerSettings::default()
+            },
+            ..Settings::default()
+        },
+        0x57a6_ed01,
+    )
+    .unwrap();
+    let pipeline = SpatialRender::bind(&engine, grid).unwrap();
+    let spatial = SpatialTilePlan::new(pipeline.input.sampling(1), pixel_um, &engine);
+    let cancelled = AtomicBool::new(false);
+    let dir = tempfile::tempdir().unwrap();
+
+    let full_diffusion = engine
+        .full_frame_diffusion_export_plans([w, h], pixel_um, u64::MAX)
+        .unwrap();
+    let full_updates = Mutex::new(Vec::new());
+    let expected = pipeline
+        .execute_frame(
+            linear_target(),
+            ExportPlan::FullFrame(
+                spatial,
+                Box::new(FullFramePlan::new(spatial, &engine, full_diffusion)),
+            ),
+            dir.path(),
+            &cancelled,
+            &|p| full_updates.lock().unwrap().push(p),
+        )
+        .unwrap();
+    assert_reports(&full_updates.into_inner().unwrap(), h, true);
+
+    let direct_camera = DiffusionPlan::for_in_place(
+        engine.active_camera_diffusion(),
+        pixel_um,
+        [w, h],
+        [w, h],
+        diffusion::BoundaryReflect::ALL,
+        DiffusionBudget::full_frame(PrecisionPolicy::ExactF64),
+    );
+    assert!(!direct_camera.uses_ols());
+    let ols_camera = DiffusionPlan::for_in_place(
+        engine.active_camera_diffusion(),
+        pixel_um,
+        [w, h],
+        [w, h],
+        diffusion::BoundaryReflect::ALL,
+        DiffusionBudget {
+            scratch_bytes: 1,
+            precision: PrecisionPolicy::ExactF64,
+        },
+    );
+    assert!(ols_camera.uses_ols());
+
+    // Verify both full-width horizontal bands and 2D tiles, with both DirectFft and in-place OLS.
+    for (camera, tile_dims) in [
+        (direct_camera, [w, 64]),
+        (direct_camera, [96, 64]),
+        (ols_camera, [96, 64]),
+    ] {
+        let updates = Mutex::new(Vec::new());
+        let staged = StagedCameraPlan::for_test(spatial, camera, tile_dims);
+        let actual = pipeline
+            .execute_frame(
+                linear_target(),
+                ExportPlan::StagedCamera(spatial, Box::new(staged)),
+                dir.path(),
+                &cancelled,
+                &|p| updates.lock().unwrap().push(p),
+            )
+            .unwrap();
+        assert_eq!(actual.dimensions(), (w, h));
+        assert_linear_agrees(actual.as_raw(), expected.as_raw());
+        assert_reports(&updates.into_inner().unwrap(), h, true);
+    }
+
+    // Verify clean cancellation mid-stage during StagedCamera execution.
+    let cancel_mid = AtomicBool::new(false);
+    let cancel_updates = Mutex::new(Vec::new());
+    let staged = StagedCameraPlan::for_test(spatial, direct_camera, [96, 64]);
+    let aborted = pipeline.execute_frame(
+        linear_target(),
+        ExportPlan::StagedCamera(spatial, Box::new(staged)),
+        dir.path(),
+        &cancel_mid,
+        &|p| {
+            cancel_updates.lock().unwrap().push(p);
+            if p.per_mille >= 200 {
+                cancel_mid.store(true, Ordering::Relaxed);
+            }
+        },
+    );
+    assert!(matches!(aborted, Err(RenderError::Cancelled)));
+    assert_reports(&cancel_updates.into_inner().unwrap(), h, false);
+}
+
+#[test]
+fn staged_camera_covers_zero_pad_variants_cross_512_ols_and_band_cancellation() {
+    use super::plan::{FullFramePlan, StagedCameraPlan};
+    use crate::engine::diffusion;
+
+    let cancelled = AtomicBool::new(false);
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Zero post-camera padding variants: camera-only, camera + USM, camera + glare,
+    //    with non-divisible tile dimensions and non-zero spatial origin.
+    let [zw, zh] = [137_u32, 97];
+    let z_pixel_um = 45.0;
+    let z_grid = Grid {
+        info: GridInfo {
+            origin: SpatialOrigin {
+                x: 11,
+                y: 13,
+                coord_step: 1,
+            },
+            view_tag: 90,
+            ..grid_info([zw, zh], z_pixel_um)
+        },
+        pixel: |x, y| {
+            let spike = if x == 70 && y == 41 { 7.5 } else { 0.0 };
+            [
+                0.07 + 0.004 * f64::from(x) + spike,
+                0.05 + 0.005 * f64::from(y) + spike * 0.6,
+                0.04 + 0.003 * f64::from((x + 2 * y) & 31) + spike * 0.3,
+            ]
+        },
+    };
+    for (unsharp, glare) in [(false, false), (true, false), (false, true)] {
+        let engine = Engine::new_with_seed(
+            Settings {
+                spatial: SpatialSettings {
+                    camera_diffusion: DiffusionFilterSettings {
+                        enabled: true,
+                        family: DiffusionFilterFamily::Glimmerglass,
+                        strength: 0.75,
+                        spatial_scale: 0.5,
+                        halo_warmth: 0.0,
+                    },
+                    print_glare_enabled: glare,
+                    print_glare_percent: 0.15,
+                    ..SpatialSettings::default()
+                },
+                scanner: ScannerSettings {
+                    unsharp_enabled: unsharp,
+                    unsharp_sigma: 1.5,
+                    unsharp_amount: 0.7,
+                    ..ScannerSettings::default()
+                },
+                ..Settings::default()
+            },
+            0x57a6_ed02,
+        )
+        .unwrap();
+        let pipeline = SpatialRender::bind(&engine, z_grid).unwrap();
+        let spatial = SpatialTilePlan::new(pipeline.input.sampling(1), z_pixel_um, &engine);
+        let full_diffusion = engine
+            .full_frame_diffusion_export_plans([zw, zh], z_pixel_um, u64::MAX)
+            .unwrap();
+        let expected = pipeline
+            .execute_frame(
+                linear_target(),
+                ExportPlan::FullFrame(
+                    spatial,
+                    Box::new(FullFramePlan::new(spatial, &engine, full_diffusion)),
+                ),
+                dir.path(),
+                &cancelled,
+                &|_| {},
+            )
+            .unwrap();
+        let direct_camera = DiffusionPlan::for_in_place(
+            engine.active_camera_diffusion(),
+            z_pixel_um,
+            [zw, zh],
+            [zw, zh],
+            diffusion::BoundaryReflect::ALL,
+            DiffusionBudget::full_frame(PrecisionPolicy::ExactF64),
+        );
+        let updates = Mutex::new(Vec::new());
+        let staged = StagedCameraPlan::for_test(spatial, direct_camera, [67, 43]);
+        assert!(staged.tiles.iter().all(|t| t.padded == t.scan_rect));
+        let actual = pipeline
+            .execute_frame(
+                linear_target(),
+                ExportPlan::StagedCamera(spatial, Box::new(staged)),
+                dir.path(),
+                &cancelled,
+                &|p| updates.lock().unwrap().push(p),
+            )
+            .unwrap();
+        assert_linear_agrees(actual.as_raw(), expected.as_raw());
+        assert_reports(&updates.into_inner().unwrap(), zh, true);
+    }
+
+    // 2. Cross-512px OLS block boundary with non-divisible tiles, non-zero origin,
+    //    and cancellation during the final post-camera band.
+    let [w, h] = [577_u32, 145];
+    let pixel_um = 36_000.0 / f64::from(w);
+    let grid = Grid {
+        info: GridInfo {
+            origin: SpatialOrigin {
+                x: 17,
+                y: 23,
+                coord_step: 1,
+            },
+            view_tag: 270,
+            ..grid_info([w, h], pixel_um)
+        },
+        pixel: |x: u32, y: u32| {
+            let near_seam = x.abs_diff(512) < 4 && y == 72;
+            let spike = if near_seam || (x == 288 && y == 36) {
+                6.0
+            } else {
+                0.0
+            };
+            [
+                0.06 + 0.001 * f64::from(x) + spike,
+                0.05 + 0.002 * f64::from(y) + spike * 0.8,
+                0.04 + 0.0015 * f64::from((x ^ y) & 63) + spike * 0.5,
+            ]
+        },
+    };
+    let engine = Engine::new_with_seed(
+        Settings {
+            spatial: SpatialSettings {
+                camera_diffusion: DiffusionFilterSettings {
+                    enabled: true,
+                    family: DiffusionFilterFamily::BlackProMist,
+                    strength: 0.75,
+                    spatial_scale: 0.5,
+                    halo_warmth: 0.3,
+                },
+                dir_diffusion_enabled: true,
+                grain_enabled: true,
+                grain_sublayers: true,
+                ..SpatialSettings::default()
+            },
+            scanner: ScannerSettings {
+                unsharp_enabled: true,
+                unsharp_sigma: 1.2,
+                unsharp_amount: 0.6,
+                ..ScannerSettings::default()
+            },
+            ..Settings::default()
+        },
+        0x57a6_ed03,
+    )
+    .unwrap();
+    let pipeline = SpatialRender::bind(&engine, grid).unwrap();
+    let spatial = SpatialTilePlan::new(pipeline.input.sampling(1), pixel_um, &engine);
+    let full_diffusion = engine
+        .full_frame_diffusion_export_plans([w, h], pixel_um, u64::MAX)
+        .unwrap();
+    let expected = pipeline
+        .execute_frame(
+            linear_target(),
+            ExportPlan::FullFrame(
+                spatial,
+                Box::new(FullFramePlan::new(spatial, &engine, full_diffusion)),
+            ),
+            dir.path(),
+            &cancelled,
+            &|_| {},
+        )
+        .unwrap();
+
+    let ols_camera = DiffusionPlan::for_in_place(
+        engine.active_camera_diffusion(),
+        pixel_um,
+        [w, h],
+        [w, h],
+        diffusion::BoundaryReflect::ALL,
+        DiffusionBudget {
+            scratch_bytes: 1,
+            precision: PrecisionPolicy::ExactF64,
+        },
+    );
+    assert!(ols_camera.uses_ols());
+
+    let updates = Mutex::new(Vec::new());
+    let staged = StagedCameraPlan::for_test(spatial, ols_camera, [289, 73]);
+    let actual = pipeline
+        .execute_frame(
+            linear_target(),
+            ExportPlan::StagedCamera(spatial, Box::new(staged)),
+            dir.path(),
+            &cancelled,
+            &|p| updates.lock().unwrap().push(p),
+        )
+        .unwrap();
+    assert_reports(&updates.into_inner().unwrap(), h, true);
+
+    // Cross-512px in-place OLS must match full-frame DirectFft under identical post-camera tiling
+    // within exact f64 tolerance (< 1e-8), while interior DIR tile truncation matches spatial::filter_padding_weighted.
+    let direct_camera = DiffusionPlan::for_in_place(
+        engine.active_camera_diffusion(),
+        pixel_um,
+        [w, h],
+        [w, h],
+        diffusion::BoundaryReflect::ALL,
+        DiffusionBudget::full_frame(PrecisionPolicy::ExactF64),
+    );
+    let staged_direct = pipeline
+        .execute_frame(
+            linear_target(),
+            ExportPlan::StagedCamera(
+                spatial,
+                Box::new(StagedCameraPlan::for_test(
+                    spatial,
+                    direct_camera,
+                    [289, 73],
+                )),
+            ),
+            dir.path(),
+            &cancelled,
+            &|_| {},
+        )
+        .unwrap();
+    assert_linear_agrees(actual.as_raw(), staged_direct.as_raw());
+    let dir_max_err = actual
+        .as_raw()
+        .iter()
+        .zip(expected.as_raw())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        dir_max_err < 1e-4,
+        "interior DIR tile boundary error {dir_max_err:e} exceeds budget"
+    );
+
+    // Without recursive DIR boundary truncation, cross-512px OLS + grain + USM agrees with FullFrame < 1e-8.
+    let no_dir_engine = Engine::new_with_seed(
+        Settings {
+            spatial: SpatialSettings {
+                dir_diffusion_enabled: false,
+                ..engine.spatial
+            },
+            scanner: engine.scanner,
+            ..Settings::default()
+        },
+        0x57a6_ed03,
+    )
+    .unwrap();
+    let no_dir_pipeline = SpatialRender::bind(&no_dir_engine, grid).unwrap();
+    let no_dir_spatial =
+        SpatialTilePlan::new(no_dir_pipeline.input.sampling(1), pixel_um, &no_dir_engine);
+    let no_dir_full = no_dir_pipeline
+        .execute_frame(
+            linear_target(),
+            ExportPlan::FullFrame(
+                no_dir_spatial,
+                Box::new(FullFramePlan::new(
+                    no_dir_spatial,
+                    &no_dir_engine,
+                    no_dir_engine
+                        .full_frame_diffusion_export_plans([w, h], pixel_um, u64::MAX)
+                        .unwrap(),
+                )),
+            ),
+            dir.path(),
+            &cancelled,
+            &|_| {},
+        )
+        .unwrap();
+    let no_dir_staged = no_dir_pipeline
+        .execute_frame(
+            linear_target(),
+            ExportPlan::StagedCamera(
+                no_dir_spatial,
+                Box::new(StagedCameraPlan::for_test(
+                    no_dir_spatial,
+                    ols_camera,
+                    [289, 73],
+                )),
+            ),
+            dir.path(),
+            &cancelled,
+            &|_| {},
+        )
+        .unwrap();
+    assert_linear_agrees(no_dir_staged.as_raw(), no_dir_full.as_raw());
+
+    // Cancel after the first band completes (inside the final post-camera band).
+    let cancel_last_band = AtomicBool::new(false);
+    let cancel_updates = Mutex::new(Vec::new());
+    let staged_cancel = StagedCameraPlan::for_test(spatial, direct_camera, [w, 73]);
+    let aborted = pipeline.execute_frame(
+        linear_target(),
+        ExportPlan::StagedCamera(spatial, Box::new(staged_cancel)),
+        dir.path(),
+        &cancel_last_band,
+        &|p| {
+            cancel_updates.lock().unwrap().push(p);
+            if p.rows_completed >= 73 {
+                cancel_last_band.store(true, Ordering::Relaxed);
+            }
+        },
+    );
+    assert!(matches!(aborted, Err(RenderError::Cancelled)));
+    assert_reports(&cancel_updates.into_inner().unwrap(), h, false);
 }

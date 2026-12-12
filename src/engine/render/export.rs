@@ -1,6 +1,6 @@
 use super::*;
 use super::{
-    plan::{ExportPlan, Finish, FullFramePlan, TiledPlan},
+    plan::{ExportPlan, Finish, FullFramePlan, StagedCameraPlan, TiledPlan},
     progress::{Progress, ROWS_PER_GROUP, Stage},
     scratch::PrintExposureScratch,
 };
@@ -66,7 +66,7 @@ impl<Q: PixelMap> RenderRequest<&Engine> for Frame<'_, Q> {
 }
 
 impl<G: PixelGrid> SpatialRender<G, &Engine> {
-    fn execute_frame<Q: PixelMap>(
+    pub(super) fn execute_frame<Q: PixelMap>(
         &self,
         target: ExportTarget<Q>,
         plan: ExportPlan,
@@ -91,6 +91,9 @@ impl<G: PixelGrid> SpatialRender<G, &Engine> {
             }
             ExportPlan::FullFrame(spatial, plan) => {
                 frame.full_frame(&self.input, spatial, &plan, output.as_mut())?;
+            }
+            ExportPlan::StagedCamera(spatial, plan) => {
+                frame.staged_camera(&self.input, spatial, &plan, output.as_mut())?;
             }
             ExportPlan::Tiled(spatial, plan) => {
                 frame.tiled(&self.input, spatial, plan, scratch_dir, output.as_mut())?;
@@ -225,6 +228,92 @@ impl<Q: PixelMap> FrameOutput<'_, Q> {
         self.encode(full.finish, tile, &mut rows, true)
     }
 
+    fn staged_camera(
+        &self,
+        input: &Input<impl PixelGrid>,
+        spatial: SpatialTilePlan,
+        staged: &StagedCameraPlan,
+        output: &mut [Subpixel<Q>],
+    ) -> Result<(), RenderError> {
+        let rect = staged.full_rect;
+        let width = rect.width;
+        let engine = self.engine;
+        let progress = self.progress;
+        let cancelled = progress.cancelled;
+        let mut raw = vec![[0.0; 3]; rect.pixels() as usize];
+        raw.par_chunks_mut(width as usize * ROWS_PER_GROUP)
+            .enumerate()
+            .try_for_each(|(group, pixels)| {
+                let y0 = group * ROWS_PER_GROUP;
+                for (dy, row) in pixels.chunks_exact_mut(width as usize).enumerate() {
+                    check_cancelled(cancelled)?;
+                    for (x, dst) in row.iter_mut().enumerate() {
+                        *dst =
+                            engine.film_raw_exposure(input.grid.sample(x as u32, (y0 + dy) as u32));
+                    }
+                }
+                Stage::Sample.rows(progress, width, (pixels.len() / width as usize) as u32, 0);
+                Ok::<_, ()>(())
+            })?;
+        Stage::Camera.run(rect, Some(progress), |report| {
+            staged
+                .camera
+                .execute_in_place(&mut raw, cancelled, report)
+                .ok_or_else(|| DiffusionError::missing_result(cancelled))
+        })?;
+
+        let tw = staged.tile_dims[0];
+        let channels = usize::from(Q::Pixel::CHANNEL_COUNT);
+        let row_stride = width as usize * channels;
+        let tiles_per_band = width.div_ceil(tw) as usize;
+        for job in &staged.tiles {
+            check_cancelled(cancelled)?;
+            let padded = job.padded;
+            let mut buf = vec![[0.0; 3]; padded.pixels() as usize];
+            buf.par_chunks_exact_mut(padded.width as usize)
+                .enumerate()
+                .try_for_each(|(dy, dst)| {
+                    check_cancelled(cancelled)?;
+                    let src_start = (padded.y as usize + dy) * width as usize + padded.x as usize;
+                    dst.copy_from_slice(&raw[src_start..src_start + padded.width as usize]);
+                    Ok::<_, ()>(())
+                })?;
+            let densities = Stage::Film.run(padded, Some(progress), |report| {
+                engine
+                    .develop_post_camera_tile(
+                        buf,
+                        padded,
+                        job.scan_rect,
+                        spatial.pixel_um,
+                        spatial.grid.origin(),
+                        cancelled,
+                        report,
+                    )
+                    .ok_or_else(|| DiffusionError::missing_result(cancelled))
+            })?;
+            let tile = SpatialTile {
+                rect: job.scan_rect,
+                stage: SpatialTileStage::Negative(Arc::new(densities)),
+                glare: None,
+            }
+            .with_glare(spatial.grid, engine, cancelled, Some(progress))?;
+            let interior = job.finish.interior;
+            let x0 = interior.x as usize * channels;
+            let x1 = (interior.x + interior.width) as usize * channels;
+            let start = interior.y as usize * row_stride;
+            let end = (interior.y + interior.height) as usize * row_stride;
+            let mut rows: Vec<&mut [Subpixel<Q>]> = output[start..end]
+                .chunks_exact_mut(row_stride)
+                .map(|row| &mut row[x0..x1])
+                .collect();
+            self.encode(job.finish, tile, &mut rows, tiles_per_band == 1)?;
+            if tiles_per_band > 1 && interior.x + interior.width == width {
+                progress.complete_rows(interior.height);
+            }
+        }
+        Ok(())
+    }
+
     fn tiled(
         &self,
         input: &Input<impl PixelGrid>,
@@ -236,30 +325,13 @@ impl<Q: PixelMap> FrameOutput<'_, Q> {
         let [width, _] = spatial.dims();
         let [tw, th] = plan.tile_dims;
         let channels = usize::from(Q::Pixel::CHANNEL_COUNT);
-        let row_samples = width as usize * channels;
-        let tile_row_samples = tw as usize * channels;
         let tiles_per_band = width.div_ceil(tw) as usize;
         let progress = self.progress;
         let cancelled = progress.cancelled;
 
         // These are disjoint views into the final encoder buffer, not separate pixel allocations.
-        let mut tiles = Vec::with_capacity(plan.jobs.len());
-        let mut tiles_left_in_band = Vec::new();
-        for rows in output.chunks_mut(row_samples * th as usize) {
-            check_cancelled(cancelled)?;
-            let first_tile = tiles.len();
-            let height = rows.len() / row_samples;
-            tiles.extend((0..tiles_per_band).map(|_| Vec::with_capacity(height)));
-            tiles_left_in_band.push(AtomicU32::new(tiles_per_band as u32));
-            for row in rows.chunks_exact_mut(row_samples) {
-                for (tile_rows, fragment) in tiles[first_tile..]
-                    .iter_mut()
-                    .zip(row.chunks_mut(tile_row_samples))
-                {
-                    tile_rows.push(fragment);
-                }
-            }
-        }
+        let (mut tiles, tiles_left_in_band) =
+            slice_output_tiles(output, width, tw, th, channels, plan.jobs.len(), cancelled)?;
         let print_scratch = plan
             .separate
             .then(|| {
@@ -362,4 +434,38 @@ impl<Q: PixelMap> FrameOutput<'_, Q> {
             })?;
         Ok(())
     }
+}
+
+type TileOutputRows<'a, S> = Vec<Vec<&'a mut [S]>>;
+
+fn slice_output_tiles<'a, S>(
+    output: &'a mut [S],
+    width: u32,
+    tw: u32,
+    th: u32,
+    channels: usize,
+    tile_count: usize,
+    cancelled: &AtomicBool,
+) -> Result<(TileOutputRows<'a, S>, Vec<AtomicU32>), RenderError> {
+    let row_samples = width as usize * channels;
+    let tile_row_samples = tw as usize * channels;
+    let tiles_per_band = width.div_ceil(tw) as usize;
+    let mut tiles = Vec::with_capacity(tile_count);
+    let mut tiles_left_in_band = Vec::new();
+    for rows in output.chunks_mut(row_samples * th as usize) {
+        check_cancelled(cancelled)?;
+        let first_tile = tiles.len();
+        let height = rows.len() / row_samples;
+        tiles.extend((0..tiles_per_band).map(|_| Vec::with_capacity(height)));
+        tiles_left_in_band.push(AtomicU32::new(tiles_per_band as u32));
+        for row in rows.chunks_exact_mut(row_samples) {
+            for (tile_rows, fragment) in tiles[first_tile..]
+                .iter_mut()
+                .zip(row.chunks_mut(tile_row_samples))
+            {
+                tile_rows.push(fragment);
+            }
+        }
+    }
+    Ok((tiles, tiles_left_in_band))
 }
