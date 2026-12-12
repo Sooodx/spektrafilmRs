@@ -16,7 +16,7 @@ mod spatial;
 mod tests;
 
 pub use geometry::CropRect;
-pub use metering::MeteringMethod;
+pub use metering::{MeteringMethod, measure_auto_exposure_ev};
 use rayon::prelude::*;
 use std::array;
 use std::borrow::Cow;
@@ -27,10 +27,6 @@ use calibration::{
     ENLARGER, FILM_CALIBRATIONS, NEUTRAL_FILTERS, OUTPUT_CALIBRATIONS, PAPER_CALIBRATIONS,
 };
 use gamut::{BoundaryTable, ScanGamut, signed_power};
-
-pub(crate) fn linear_srgb_luminance(rgb: [f64; 3]) -> f64 {
-    dot(calibration::SRGB_TO_XYZ[1], rgb)
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OutputPath {

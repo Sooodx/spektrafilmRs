@@ -1,10 +1,10 @@
 pub use crate::engine::CropRect;
-pub use crate::engine::MeteringMethod;
 pub use crate::engine::render::PreviewRegion;
 use crate::engine::render::{
     Export, ExportResources, ExportTarget, GridInfo, PixelGrid, Preview, PreviewCache, RenderError,
 };
 use crate::engine::{Engine, OutputColorSpace, SpatialOrigin, check_cancelled};
+pub use crate::engine::{MeteringMethod, measure_auto_exposure_ev};
 use image::{
     DynamicImage, ImageBuffer, ImageDecoder, ImageFormat, ImageReader, Rgb, Rgb32FImage, RgbaImage,
     metadata::Orientation,
@@ -26,9 +26,7 @@ use encode::{CancellableWriter, ImageOutput, persist_export, validate_dimensions
 pub(crate) use encode::{ExportDestination, ExportError, export_encoded_rgb16};
 pub use encode::{ExportFormat, ExportProgress};
 use exif::PhotoExif;
-mod meter;
 mod openexr;
-pub use meter::measure_auto_exposure_ev;
 mod raw;
 pub(crate) mod thumb;
 pub(crate) use raw::{RawMetadata, RawWhiteBalance, is_raw_path};

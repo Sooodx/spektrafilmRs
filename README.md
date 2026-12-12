@@ -155,6 +155,7 @@ src/
 │   ├── diffusion.rs     # 镜头与放大机光学柔光滤镜（混合基数 2D R2C FFT + PSF 缓存）
 │   ├── gamut.rs         # 5 种输出色域矩阵、CCTF 编码与 CAM16-UCS 色域压缩
 │   ├── grain.rs         # 单层颗粒、3 亚层染料云与微结构采样
+│   ├── metering.rs      # 测光模式与 7 种自动曝光测光算法
 │   ├── morph.rs         # 相纸 s023 耦合伽马曲线形变与显影液耗竭求解
 │   ├── rng.rs           # 坐标寻址确定性 Philox4x32-10 随机数生成器
 │   └── spatial.rs       # 乳剂散射、多级晕光、DIR 偶合剂扩散与 USM 锐化（FIR + 并行 YVV）
@@ -163,8 +164,7 @@ src/
 │   ├── raw.rs / libraw_bridge.c  # LibRaw 原生 RAW 解码与白平衡转换
 │   ├── openexr.rs       # OpenEXR (f16/f32) 导入导出与色度适应
 │   ├── display.rs       # 显示器 ICC 配置解析与画布 RGBA 色彩转换
-│   ├── exif.rs          # JPEG / TIFF / RAW EXIF 元数据读写与方向规范化
-│   └── meter.rs         # 7 种自动曝光测光算法
+│   └── exif.rs          # JPEG / TIFF / RAW EXIF 元数据读写与方向规范化
 ├── edit.rs              # 版本化单图编辑记录 (.spektrafilm.json) 与参数范围校验
 ├── edit/
 │   ├── history.rs       # 128 步手势合并撤销／重做状态机
