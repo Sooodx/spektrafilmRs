@@ -90,6 +90,24 @@ pub(super) fn dir_diffusion_padding_px(settings: SpatialSettings, pixel_um: f64)
         .fold(core, u32::max)
 }
 
+pub(super) fn zip_pixels_mut<T: Send, U: Sync>(
+    dst: &mut [T],
+    src: &[U],
+    cancelled: &AtomicBool,
+    apply: impl Fn(&mut T, &U) + Sync,
+) -> Option<()> {
+    assert_eq!(dst.len(), src.len());
+    dst.par_chunks_mut(4096)
+        .zip(src.par_chunks(4096))
+        .try_for_each(|(dst, src)| {
+            check_cancelled(cancelled).ok()?;
+            for (out, input) in dst.iter_mut().zip(src) {
+                apply(out, input);
+            }
+            Some(())
+        })
+}
+
 pub(super) fn diffuse_dir_correction_cancellable(
     correction: &mut [f64],
     width: usize,
@@ -100,13 +118,16 @@ pub(super) fn diffuse_dir_correction_cancellable(
     check_cancelled(cancelled).ok()?;
     // Filter deviations around a constant so recursive round-off cannot
     // accumulate on the constant part of the inhibitor in flat patches.
-    let baseline = correction[0];
-    for chunk in correction.chunks_mut(4096) {
+    let Some(&baseline) = correction.first() else {
+        return Some(Vec::new());
+    };
+    correction.par_chunks_mut(4096).try_for_each(|chunk| {
         check_cancelled(cancelled).ok()?;
         for value in chunk {
             *value -= baseline;
         }
-    }
+        Some(())
+    })?;
     let mut core = gaussian_filter_2d_channel_cancellable(
         correction,
         width,
@@ -126,13 +147,10 @@ pub(super) fn diffuse_dir_correction_cancellable(
             .iter()
             .map(|(weight, _)| weight)
             .sum::<f64>();
-    for (core, tail) in core.chunks_mut(4096).zip(tail.chunks(4096)) {
-        check_cancelled(cancelled).ok()?;
-        for (core, &tail) in core.iter_mut().zip(tail) {
-            *core = (1.0 - DIR_DIFFUSION_TAIL_WEIGHT) * (*core + baseline)
-                + DIR_DIFFUSION_TAIL_WEIGHT * (tail + tail_baseline);
-        }
-    }
+    zip_pixels_mut(&mut core, &tail, cancelled, |core, &tail| {
+        *core = (1.0 - DIR_DIFFUSION_TAIL_WEIGHT) * (*core + baseline)
+            + DIR_DIFFUSION_TAIL_WEIGHT * (tail + tail_baseline);
+    })?;
     Some(core)
 }
 
@@ -227,18 +245,14 @@ pub(super) fn apply_cancellable(
     if !scatter && !halation {
         return Some(());
     }
-    let mut channel = Vec::with_capacity(raw.len());
+    let mut channel = vec![0.0; raw.len()];
     for c in 0..3 {
         check_cancelled(cancelled).ok()?;
         let strength = film.halation_strength[c] * settings.halation_amount;
         if !scatter && (!halation || strength <= 0.0) {
             continue;
         }
-        channel.clear();
-        for chunk in raw.chunks(4096) {
-            check_cancelled(cancelled).ok()?;
-            channel.extend(chunk.iter().map(|pixel| pixel[c]));
-        }
+        zip_pixels_mut(&mut channel, raw, cancelled, |v, pixel| *v = pixel[c])?;
         if scatter {
             let core_um = SCATTER_CORE_UM[c] * settings.scatter_scale;
             let tail_um = SCATTER_TAIL_UM[c] * settings.scatter_scale;
@@ -257,18 +271,19 @@ pub(super) fn apply_cancellable(
                 core_um / pixel_um,
                 cancelled,
             )?;
-            for ((raw, core), tail) in channel
-                .chunks_mut(4096)
-                .zip(core.chunks(4096))
-                .zip(tail.chunks(4096))
-            {
-                check_cancelled(cancelled).ok()?;
-                for ((raw, &core), &tail) in raw.iter_mut().zip(core).zip(tail) {
-                    let scattered = (1.0 - tail_weight) * core + tail_weight * tail;
-                    *raw = (1.0 - settings.scatter_amount) * *raw
-                        + settings.scatter_amount * scattered;
-                }
-            }
+            channel
+                .par_chunks_mut(4096)
+                .zip(core.par_chunks(4096))
+                .zip(tail.par_chunks(4096))
+                .try_for_each(|((raw, core), tail)| {
+                    check_cancelled(cancelled).ok()?;
+                    for ((raw, &core), &tail) in raw.iter_mut().zip(core).zip(tail) {
+                        let scattered = (1.0 - tail_weight) * core + tail_weight * tail;
+                        *raw = (1.0 - settings.scatter_amount) * *raw
+                            + settings.scatter_amount * scattered;
+                    }
+                    Some(())
+                })?;
         }
         if halation && strength > 0.0 {
             let sigma = film.halation_first_sigma_um[c] * settings.halation_scale / pixel_um;
@@ -282,19 +297,11 @@ pub(super) fn apply_cancellable(
                     .map(|(k, weight)| (weight, sigma * ((k + 1) as f64).sqrt())),
                 cancelled,
             )?;
-            for (raw, halo) in channel.chunks_mut(4096).zip(halo.chunks(4096)) {
-                check_cancelled(cancelled).ok()?;
-                for (raw, &halo) in raw.iter_mut().zip(halo) {
-                    *raw = (*raw + strength * halo) / (1.0 + strength);
-                }
-            }
+            zip_pixels_mut(&mut channel, &halo, cancelled, |raw, &halo| {
+                *raw = (*raw + strength * halo) / (1.0 + strength);
+            })?;
         }
-        for (pixels, values) in raw.chunks_mut(4096).zip(channel.chunks(4096)) {
-            check_cancelled(cancelled).ok()?;
-            for (pixel, &value) in pixels.iter_mut().zip(values) {
-                pixel[c] = value;
-            }
-        }
+        zip_pixels_mut(raw, &channel, cancelled, |pixel, &value| pixel[c] = value)?;
     }
     check_cancelled(cancelled).ok()
 }
@@ -327,21 +334,19 @@ fn gaussian_mixture(
         .next()
         .expect("a Gaussian mixture has components");
     let mut result = gaussian_filter_2d_channel_cancellable(data, width, height, sigma, cancelled)?;
-    for chunk in result.chunks_mut(4096) {
+    result.par_chunks_mut(4096).try_for_each(|chunk| {
         check_cancelled(cancelled).ok()?;
         for value in chunk {
             *value *= weight;
         }
-    }
+        Some(())
+    })?;
     for (weight, sigma) in components {
         let filtered =
             gaussian_filter_2d_channel_cancellable(data, width, height, sigma, cancelled)?;
-        for (sums, values) in result.chunks_mut(4096).zip(filtered.chunks(4096)) {
-            check_cancelled(cancelled).ok()?;
-            for (sum, &value) in sums.iter_mut().zip(values) {
-                *sum += weight * value;
-            }
-        }
+        zip_pixels_mut(&mut result, &filtered, cancelled, |sum, &value| {
+            *sum += weight * value;
+        })?;
     }
     Some(result)
 }
@@ -391,11 +396,8 @@ pub(super) fn apply_unsharp_mask_cancellable(
     let blurred = (0..3)
         .into_par_iter()
         .map(|c| {
-            let mut channel = Vec::with_capacity(pixels.len());
-            for chunk in pixels.chunks(4096) {
-                check_cancelled(cancelled).ok()?;
-                channel.extend(chunk.iter().map(|pixel| pixel[c]));
-            }
+            let mut channel = vec![0.0; pixels.len()];
+            zip_pixels_mut(&mut channel, pixels, cancelled, |v, pixel| *v = pixel[c])?;
             gaussian_filter_2d_channel_cancellable(&channel, width, height, sigma, cancelled)
         })
         .collect::<Option<Vec<_>>>()?;
@@ -594,6 +596,43 @@ fn yvv_filter_cancellable(
 mod tests {
     use super::*;
     use crate::engine::{FILM_CALIBRATIONS, FILM_INFOS};
+
+    #[test]
+    fn empty_dir_correction_respects_cancellation() {
+        for cancelled in [false, true] {
+            let result =
+                diffuse_dir_correction_cancellable(&mut [], 0, 0, 1.0, &AtomicBool::new(cancelled));
+            assert_eq!(result, (!cancelled).then(Vec::new));
+        }
+    }
+
+    #[test]
+    fn mixture_preserves_component_order_through_partial_chunk() {
+        let data: Vec<_> = (0..8193).map(|i| i as f64 / 13.0).collect();
+        let result = gaussian_mixture(
+            &data,
+            data.len(),
+            1,
+            [(0.1, 0.0), (0.3, 0.0), (0.6, 0.0)],
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(result.len(), data.len());
+        for (actual, v) in result.iter().zip(data.iter().copied()) {
+            assert_eq!(actual.to_bits(), (v * 0.1 + 0.3 * v + 0.6 * v).to_bits());
+        }
+    }
+
+    #[test]
+    fn cancelled_parallel_zip_leaves_pixels_untouched() {
+        let data = vec![1.0; 4097];
+        let mut dst = vec![0.0; data.len()];
+        assert_eq!(
+            zip_pixels_mut(&mut dst, &data, &AtomicBool::new(true), |v, &x| *v = x),
+            None
+        );
+        assert!(dst.iter().all(|&v| v == 0.0));
+    }
 
     #[test]
     fn parallel_yvv_matches_sequential_sweeps_bit_for_bit() {

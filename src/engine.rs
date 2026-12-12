@@ -831,6 +831,7 @@ impl OutputTransform {
         self.gamut.compress(rgb)
     }
 
+    #[inline]
     fn encode_rgb(&self, linear: Channels) -> Channels {
         if let Some(encode) = self.encode {
             // The reference encodes with RGB_to_RGB, which composes the
@@ -1150,6 +1151,7 @@ impl Engine {
         map_pixels(pixels, cancelled, |pixel| self.film_raw_exposure(pixel))
     }
 
+    #[inline]
     fn develop_negative(&self, linear_srgb: Channels) -> Channels {
         self.negative_density(self.film_log_exposure(linear_srgb))
     }
@@ -1172,6 +1174,7 @@ impl Engine {
             .compress(self.scan_negative(film_density, glare_amount))
     }
 
+    #[inline]
     fn print_negative_with_output(
         &self,
         film_density: [f64; 3],
@@ -1181,6 +1184,7 @@ impl Engine {
         output.encode_rgb(self.linear_output_in(film_density, glare_amount, output))
     }
 
+    #[inline]
     fn linear_output_in(
         &self,
         film_density: Channels,
@@ -1262,6 +1266,7 @@ impl Engine {
         )
     }
 
+    #[inline]
     fn scan_negative_xyz(&self, film_density: Channels, glare_amount: Option<f64>) -> Channels {
         let correct = |xyz| {
             self.color_reference
@@ -1626,6 +1631,7 @@ impl SpectralBand {
     }
 }
 
+#[inline]
 fn integrate(bands: &[SpectralBand], density: Channels) -> Channels {
     let mut sum = [0.0; 3];
     for band in bands {
@@ -1681,6 +1687,7 @@ fn encoding_curve(color_space: OutputColorSpace) -> fn(f64) -> f64 {
     }
 }
 
+#[inline]
 pub(crate) fn encode_srgb(linear: f64) -> f64 {
     if linear <= 0.003_130_8 {
         12.92 * linear

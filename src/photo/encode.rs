@@ -87,6 +87,8 @@ impl ExportFormat {
     }
 }
 
+const EXPORT_WRITE_BUFFER_BYTES: usize = 256 * 1024;
+
 const EXPORT_WRITING: u8 = 0;
 const EXPORT_CANCELLED: u8 = 1;
 const EXPORT_COMMITTING: u8 = 2;
@@ -187,7 +189,7 @@ impl<'a, W: Write> CancellableWriter<'a, W> {
         encode: impl FnOnce(&mut Self) -> Result<(), String>,
     ) -> Result<(), String> {
         let mut writer = Self {
-            inner: BufWriter::new(writer),
+            inner: BufWriter::with_capacity(EXPORT_WRITE_BUFFER_BYTES, writer),
             progress,
         };
         let result = encode(&mut writer).and_then(|()| writer.flush().map_err(|e| e.to_string()));

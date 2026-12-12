@@ -81,6 +81,7 @@ impl ScanGamut {
         view
     }
 
+    #[inline]
     pub(super) fn compress(&self, rgb: Channels) -> Channels {
         let xyz = matrix_vector(&self.calibration.rgb_to_xyz, rgb);
         let (j, chroma, hue) = self.to_ucs(self.cone_responses(xyz));

@@ -24,6 +24,7 @@ tempfile = "3"
 tiff = "0.11.3"
 
 [target.'cfg(windows)'.dependencies]
+mimalloc = "0.1"
 same-file = "1"
 
 [build-dependencies]
@@ -32,3 +33,7 @@ pkg-config = "0.3"
 
 [profile.dev]
 debug = 0
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

@@ -6,7 +6,7 @@ use std::{array, sync::atomic::AtomicBool};
 use super::{
     Channels, Curve, FilmCalibration, SpatialOrigin, SpatialSettings, check_cancelled, read_f32,
     rng::Rng,
-    spatial::{filter_padding, gaussian_filter_2d_channel_cancellable},
+    spatial::{filter_padding, gaussian_filter_2d_channel_cancellable, zip_pixels_mut},
 };
 
 const BASE_PARTICLE_AREA_UM2: f64 = 0.2;
@@ -96,6 +96,9 @@ impl Grain {
         seed: u64,
         cancelled: &AtomicBool,
     ) -> Option<()> {
+        if density.is_empty() {
+            return check_cancelled(cancelled).ok();
+        }
         let area_ratio = pixel_um.powi(2) / self.particle_area_um2;
 
         for c in 0..3 {
@@ -169,12 +172,9 @@ impl Grain {
                             particle.cloud_sigma(),
                             cancelled,
                         )?;
-                        for (sums, values) in channel.chunks_mut(4096).zip(filtered.chunks(4096)) {
-                            check_cancelled(cancelled).ok()?;
-                            for (sum, &value) in sums.iter_mut().zip(values) {
-                                *sum += value;
-                            }
-                        }
+                        zip_pixels_mut(&mut channel, &filtered, cancelled, |sum, &value| {
+                            *sum += value;
+                        })?;
                     }
                     if let Some((sigma, blur)) = micro_structure(pixel_um) {
                         let mut clumping = vec![0.0; density.len()];
@@ -197,35 +197,28 @@ impl Grain {
                                 &clumping, width, height, blur, cancelled,
                             )?;
                         }
-                        for (samples, factors) in
-                            channel.chunks_mut(4096).zip(clumping.chunks(4096))
-                        {
-                            check_cancelled(cancelled).ok()?;
-                            for (sample, &factor) in samples.iter_mut().zip(factors) {
-                                *sample *= factor;
-                            }
-                        }
+                        zip_pixels_mut(&mut channel, &clumping, cancelled, |sample, &factor| {
+                            *sample *= factor;
+                        })?;
                     }
                     channel
                 }
             };
-            for chunk in channel.chunks_mut(4096) {
+            channel.par_chunks_mut(4096).try_for_each(|chunk| {
                 check_cancelled(cancelled).ok()?;
                 for value in chunk {
                     *value -= DENSITY_MIN[c];
                 }
-            }
+                Some(())
+            })?;
             if self.blur > 0.0 {
                 channel = gaussian_filter_2d_channel_cancellable(
                     &channel, width, height, self.blur, cancelled,
                 )?;
             }
-            for (pixels, values) in density.chunks_mut(4096).zip(channel.chunks(4096)) {
-                check_cancelled(cancelled).ok()?;
-                for (pixel, &value) in pixels.iter_mut().zip(values) {
-                    pixel[c] = value;
-                }
-            }
+            zip_pixels_mut(density, &channel, cancelled, |pixel, &value| {
+                pixel[c] = value
+            })?;
         }
         check_cancelled(cancelled).ok()
     }
@@ -328,6 +321,27 @@ mod tests {
     use crate::engine::{Engine, FILM_INFOS, Settings, tests::patch_stats};
 
     const SIDE: usize = 512;
+
+    #[test]
+    fn empty_grain_field_respects_cancellation() {
+        let grain = Grain {
+            model: GrainModel::Single([1.0; 3]),
+            particle_area_um2: BASE_PARTICLE_AREA_UM2,
+            blur: 0.0,
+        };
+        for cancelled in [false, true] {
+            let result = grain.apply_cancellable(
+                &mut [],
+                0,
+                0,
+                1.0,
+                SpatialOrigin::default(),
+                0,
+                &AtomicBool::new(cancelled),
+            );
+            assert_eq!(result, (!cancelled).then_some(()));
+        }
+    }
 
     #[test]
     fn uniform_patches_match_python_grain_statistics() {

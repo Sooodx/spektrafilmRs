@@ -203,7 +203,8 @@ impl<F> Seek for ObservedCursor<F> {
 #[test]
 fn cancellation_during_each_codec_takes_precedence() {
     let source = PhotoExif::default();
-    let rgb8 = RgbImage::from_fn(256, 256, |x, y| Rgb([(x * y) as u8, x as u8, y as u8]));
+    // Force a sink write before JPEG encoding returns, even with the export buffer.
+    let rgb8 = RgbImage::from_fn(768, 768, |x, y| Rgb([(x * y) as u8, x as u8, y as u8]));
     let rgb16 = Rgb16Image::new(8, 8);
     let rgb32 = Rgb32FImage::new(8, 8);
     for output in [
@@ -255,6 +256,7 @@ fn cancellation_during_internal_flush_blocks_the_next_write() {
     };
     let error = CancellableWriter::encode(&mut sink, &progress, |writer| {
         writer.write_all(b"pending").unwrap();
+        assert_eq!(writer.inner.capacity(), EXPORT_WRITE_BUFFER_BYTES);
         let bytes = vec![1; writer.inner.capacity()];
         assert_ne!(
             writer.write(&bytes).unwrap_err().kind(),

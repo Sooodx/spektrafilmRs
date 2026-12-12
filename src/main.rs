@@ -16,6 +16,10 @@ use gpui::{
 use std::{path::PathBuf, process::ExitCode};
 use ui::Darkroom;
 
+#[cfg(windows)]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const TITLE: &str = "spektrafilm · 暗房";
 
 fn main() -> ExitCode {
