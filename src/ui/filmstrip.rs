@@ -245,7 +245,7 @@ fn prefetch_order(
 
 impl Darkroom {
     pub(super) fn choose_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.has_open_dialog() || self.crop_editor.is_some() {
+        if !self.capabilities().can_choose_directory {
             return;
         }
         self.commit_edit_gesture(window, cx);
@@ -340,16 +340,8 @@ impl Darkroom {
         }
     }
 
-    fn roll_controls_enabled(&self) -> bool {
-        self.session.roll().is_some() && !self.has_open_dialog()
-    }
-
-    pub(super) fn can_navigate_roll(&self) -> bool {
-        self.session.can_navigate_roll() && !self.has_open_dialog() && self.crop_editor.is_none()
-    }
-
     fn select_roll_frame(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.can_navigate_roll() {
+        if self.capabilities().can_navigate_roll {
             self.commit_edit_gesture(window, cx);
             self.update_session(window, cx, |session| {
                 session.select_roll_frame(index, Instant::now())
@@ -358,7 +350,7 @@ impl Darkroom {
     }
 
     pub(super) fn step_roll(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.can_navigate_roll() {
+        if self.capabilities().can_navigate_roll {
             self.commit_edit_gesture(window, cx);
             self.update_session(window, cx, |session| {
                 session.step_roll(forward, Instant::now())
@@ -367,7 +359,7 @@ impl Darkroom {
     }
 
     fn filter_roll(&mut self, filter: RollFilter, window: &mut Window, cx: &mut Context<Self>) {
-        if self.can_navigate_roll() {
+        if self.capabilities().can_navigate_roll {
             self.commit_edit_gesture(window, cx);
             self.update_session(window, cx, |session| {
                 session.filter_roll(filter, Instant::now())
@@ -376,13 +368,13 @@ impl Darkroom {
     }
 
     fn sort_roll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.can_navigate_roll() {
+        if self.capabilities().can_navigate_roll {
             self.update_session(window, cx, DarkroomSession::sort_roll);
         }
     }
 
     pub(super) fn toggle_filmstrip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.roll_controls_enabled()
+        if self.capabilities().roll_controls_enabled
             && let Some(strip) = &mut self.filmstrip
         {
             strip.open = !strip.open;
@@ -400,7 +392,7 @@ impl Darkroom {
     }
 
     fn toggle_roll_star(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.roll_controls_enabled() {
+        if self.capabilities().roll_controls_enabled {
             self.update_session(window, cx, |session| session.toggle_star(index));
         }
     }
@@ -592,7 +584,7 @@ impl Darkroom {
                         } else {
                             ButtonStyle::Normal
                         },
-                        self.roll_controls_enabled(),
+                        self.capabilities().roll_controls_enabled,
                         cx.listener(move |this, _, window, cx| {
                             this.toggle_roll_star(index, window, cx)
                         }),
@@ -606,7 +598,8 @@ impl Darkroom {
     pub(super) fn filmstrip(&self, window: &Window, cx: &Context<Self>) -> Option<Div> {
         let session = self.session.roll()?;
         let strip = self.filmstrip.as_ref()?;
-        let enabled = self.can_navigate_roll();
+        let actions = self.capabilities();
+        let enabled = actions.can_navigate_roll;
         let filters = [
             (
                 RollFilter::All,
@@ -695,7 +688,7 @@ impl Darkroom {
                             "roll-contact-sheet",
                             "接触印相…",
                             ButtonStyle::Normal,
-                            self.can_contact_sheet(),
+                            actions.can_contact_sheet,
                             cx.listener(|this, _, window, cx| this.open_contact_sheet(window, cx)),
                         )
                         .h(px(24.))
@@ -706,7 +699,7 @@ impl Darkroom {
                             "roll-batch-export",
                             "批量导出…",
                             ButtonStyle::Normal,
-                            self.can_batch_export(),
+                            actions.can_batch_export,
                             cx.listener(|this, _, window, cx| this.open_batch_export(window, cx)),
                         )
                         .h(px(24.))
@@ -721,7 +714,7 @@ impl Darkroom {
                                 "展开底片条 ▸"
                             },
                             ButtonStyle::Normal,
-                            self.roll_controls_enabled(),
+                            actions.roll_controls_enabled,
                             cx.listener(|this, _, window, cx| this.toggle_filmstrip(window, cx)),
                         )
                         .h(px(24.))
@@ -732,7 +725,7 @@ impl Darkroom {
                             "roll-close",
                             "关闭目录",
                             ButtonStyle::Normal,
-                            self.roll_controls_enabled(),
+                            actions.roll_controls_enabled,
                             cx.listener(|this, _, window, cx| this.close_roll(window, cx)),
                         )
                         .h(px(24.))
@@ -781,7 +774,14 @@ impl Darkroom {
                         tiles
                             .children(strip_spacer(first))
                             .children(visible[first..end].iter().map(|&index| {
-                                self.filmstrip_tile(session, strip, index, enabled, cx)
+                                self.filmstrip_tile(
+                                    session,
+                                    strip,
+                                    index,
+                                    enabled,
+                                    actions.roll_controls_enabled,
+                                    cx,
+                                )
                             }))
                             .children(strip_spacer(visible.len() - end))
                     })
@@ -795,6 +795,7 @@ impl Darkroom {
         strip: &FilmstripState,
         index: usize,
         enabled: bool,
+        star_enabled: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let frame = &session.roll.frames[index];
@@ -851,7 +852,7 @@ impl Darkroom {
                     } else {
                         ButtonStyle::Normal
                     },
-                    self.roll_controls_enabled(),
+                    star_enabled,
                     cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.toggle_roll_star(index, window, cx);

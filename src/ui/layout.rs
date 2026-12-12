@@ -5,14 +5,13 @@ mod slider;
 mod spatial;
 
 pub(super) use materials::{FilmCategory, PaperCategory, sync_film_category, sync_paper_category};
-pub(super) use print_advanced::print_advanced_controls_disabled_transition;
-pub(super) use scanner::{scanner_bw_applicable, scanner_controls_disabled_transition};
-pub(super) use spatial::{next_effect_seed, spatial_controls_disabled_transition};
+pub(super) use spatial::next_effect_seed;
 
 use super::{
     Darkroom, EditSaveState, ExportFormat, PresetState, ViewMode,
     crop::{CropAspect, CropEditor},
     file_name,
+    policy::InspectorPolicy,
     preview::{
         BaseKind, DetailProgress, DetailStatus, Failure, OverviewStatus, PreviewPresentation,
     },
@@ -222,7 +221,8 @@ impl Darkroom {
         if key == "tab" {
             self.commit_edit_gesture(window, cx);
         }
-        let can_zoom = self.session.photo().is_some() && self.crop_editor.is_none();
+        let actions = self.capabilities();
+        let can_zoom = actions.can_zoom;
         if key == "tab" && !modifiers.control && !modifiers.alt && !modifiers.platform {
             if modifiers.shift {
                 window.focus_prev();
@@ -236,7 +236,7 @@ impl Darkroom {
         } else if !event.is_held
             && !modifiers.modified()
             && key.eq_ignore_ascii_case("c")
-            && self.can_edit_crop()
+            && actions.can_edit_crop
         {
             if self.crop_editor.is_some() {
                 self.cancel_crop_mode(window, cx);
@@ -256,7 +256,7 @@ impl Darkroom {
                     self.redo(window, cx);
                 }
                 ("o" | "O", false) if !event.is_held => self.choose_photo(window, cx),
-                ("o" | "O", true) if !event.is_held && self.crop_editor.is_none() => {
+                ("o" | "O", true) if !event.is_held && actions.can_choose_directory => {
                     self.choose_directory(window, cx);
                 }
                 ("s", false) if !event.is_held => self.open_export_dialog(window, cx),
@@ -281,6 +281,7 @@ impl Darkroom {
     }
 
     fn toolbar(&self, cx: &Context<Self>) -> Div {
+        let actions = self.capabilities();
         div()
             .flex()
             .items_center()
@@ -315,7 +316,7 @@ impl Darkroom {
                             "open-photo",
                             "打开…",
                             ButtonStyle::Normal,
-                            !self.has_open_dialog(),
+                            actions.can_choose_file,
                             cx.listener(|this, _, window, cx| this.choose_photo(window, cx)),
                         )
                         .px_2(),
@@ -325,7 +326,7 @@ impl Darkroom {
                             "open-directory",
                             "打开目录…",
                             ButtonStyle::Normal,
-                            !self.has_open_dialog() && self.crop_editor.is_none(),
+                            actions.can_choose_directory,
                             cx.listener(|this, _, window, cx| this.choose_directory(window, cx)),
                         )
                         .px_2(),
@@ -340,7 +341,7 @@ impl Darkroom {
                                     "undo-edit",
                                     "撤销",
                                     ButtonStyle::Normal,
-                                    self.can_undo(),
+                                    actions.can_undo,
                                     cx.listener(|this, _, window, cx| this.undo(window, cx)),
                                 )
                                 .px_2(),
@@ -350,7 +351,7 @@ impl Darkroom {
                                     "redo-edit",
                                     "重做",
                                     ButtonStyle::Normal,
-                                    self.can_redo(),
+                                    actions.can_redo,
                                     cx.listener(|this, _, window, cx| this.redo(window, cx)),
                                 )
                                 .px_2(),
@@ -367,7 +368,7 @@ impl Darkroom {
                             "toolbar-contact-sheet",
                             "接触印相…",
                             ButtonStyle::Normal,
-                            self.can_contact_sheet(),
+                            actions.can_contact_sheet,
                             cx.listener(|this, _, window, cx| this.open_contact_sheet(window, cx)),
                         )
                         .px_2(),
@@ -377,7 +378,7 @@ impl Darkroom {
                             "toolbar-batch-export",
                             "批量导出…",
                             ButtonStyle::Normal,
-                            self.can_batch_export(),
+                            actions.can_batch_export,
                             cx.listener(|this, _, window, cx| this.open_batch_export(window, cx)),
                         )
                         .px_2(),
@@ -387,7 +388,7 @@ impl Darkroom {
                             "save-edit",
                             "保存编辑记录…",
                             ButtonStyle::Normal,
-                            self.can_save_edit(),
+                            actions.can_save_edit,
                             cx.listener(|this, _, window, cx| this.choose_save_edit(window, cx)),
                         )
                         .px_2(),
@@ -401,7 +402,7 @@ impl Darkroom {
                                 "导出成片…"
                             },
                             ButtonStyle::Primary,
-                            self.can_export(),
+                            actions.can_export,
                             cx.listener(|this, _, window, cx| this.open_export_dialog(window, cx)),
                         )
                         .px_2(),
@@ -440,8 +441,7 @@ impl Darkroom {
             None => ("照片预览".into(), "适应窗口".into()),
         };
         let has_photo = self.session.photo().is_some();
-        let editing_crop = self.crop_editor.is_some();
-        let can_zoom = has_photo && !editing_crop;
+        let can_zoom = self.capabilities().can_zoom;
         let presentation = self.preview.present();
         let compare = segmented_group().children(
             [
@@ -647,6 +647,7 @@ impl Darkroom {
             .read(cx)
             .clone();
         let editing_crop = self.crop_editor.is_some();
+        let can_edit_crop = self.capabilities().can_edit_crop;
         let header = div()
             .flex()
             .items_center()
@@ -673,7 +674,7 @@ impl Darkroom {
                         "inspector-tab-crop",
                         crop_tab_label(self.session.crop().is_some(), self.session.rotation()),
                         editing_crop,
-                        self.can_edit_crop(),
+                        can_edit_crop,
                         cx.listener(|this, _, window, cx| {
                             if this.crop_editor.is_none() {
                                 this.enter_crop_mode(window, cx);
@@ -686,7 +687,7 @@ impl Darkroom {
                     "crop-reset",
                     "重置裁切",
                     ButtonStyle::Normal,
-                    self.can_edit_crop(),
+                    can_edit_crop,
                     cx.listener(|this, _, window, cx| this.reset_crop(window, cx)),
                 )
             } else {
@@ -740,7 +741,7 @@ impl Darkroom {
     }
 
     fn crop_inspector(&self, editor: &CropEditor, cx: &Context<Self>) -> Div {
-        let enabled = self.can_edit_crop();
+        let enabled = self.capabilities().can_edit_crop;
         let can_swap = self.session.photo().is_some_and(|loaded| {
             let (width, height) = loaded.photo.rotated_dimensions(editor.rotation);
             editor.can_swap([width, height])
@@ -938,7 +939,8 @@ impl Darkroom {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let printing = self.session.settings().output_path == OutputPath::Print;
+        let actions = self.capabilities();
+        let printing = InspectorPolicy::for_settings(self.session.settings()).print_enabled;
         let camera = self.adjustment(Adjustment::Camera, true, scroll, window, cx);
         let [print, yellow, magenta] = [Adjustment::Print, Adjustment::Yellow, Adjustment::Magenta]
             .map(|adjustment| self.adjustment(adjustment, printing, scroll, window, cx));
@@ -974,7 +976,7 @@ impl Darkroom {
                             "apply-preset",
                             "应用预设…",
                             ButtonStyle::Normal,
-                            self.can_apply_preset(),
+                            actions.can_apply_preset(),
                             cx.listener(|this, _, window, cx| this.choose_apply_preset(window, cx)),
                         )
                         .flex_1(),
@@ -984,7 +986,7 @@ impl Darkroom {
                             "save-preset",
                             "保存预设…",
                             ButtonStyle::Normal,
-                            self.can_save_preset(),
+                            actions.can_save_preset,
                             cx.listener(|this, _, window, cx| this.choose_save_preset(window, cx)),
                         )
                         .flex_1(),
@@ -1252,8 +1254,9 @@ impl Darkroom {
         if !self.print_advanced_expanded {
             return header;
         }
-        let printing = output_path == OutputPath::Print;
-        let preflash_filter_enabled = printing && preflash.is_active();
+        let policy = InspectorPolicy::for_settings(self.session.settings());
+        let printing = policy.print_enabled;
+        let preflash_filter_enabled = policy.preflash_filters_enabled;
         let preflash_block = div()
             .mt_1()
             .pt_2()
@@ -1445,8 +1448,9 @@ impl Darkroom {
         if !self.spatial_expanded {
             return header;
         }
-        let printing = output_path == OutputPath::Print;
-        let enabled = !spatial.bypass;
+        let policy = InspectorPolicy::for_settings(self.session.settings());
+        let printing = policy.print_enabled;
+        let enabled = policy.spatial_enabled;
         let selected_format = FilmFormatPreset::from_mm(spatial.film_format_mm);
         let custom_format = custom_film_format_label(spatial.film_format_mm);
         let format_buttons = FilmFormatPreset::ALL.map(|preset| {
@@ -1499,7 +1503,7 @@ impl Darkroom {
                 false,
                 "镜头柔光滤镜",
                 spatial.camera_diffusion,
-                enabled,
+                policy,
                 [
                     Adjustment::CameraDiffusionStrength,
                     Adjustment::CameraDiffusionScale,
@@ -1518,8 +1522,20 @@ impl Darkroom {
             ));
         if spatial.halation_enabled {
             capture_stage = capture_stage
-                .child(self.adjustment(Adjustment::HalationAmount, enabled, scroll, window, cx))
-                .child(self.adjustment(Adjustment::HalationScale, enabled, scroll, window, cx));
+                .child(self.adjustment(
+                    Adjustment::HalationAmount,
+                    policy.halation_controls_enabled,
+                    scroll,
+                    window,
+                    cx,
+                ))
+                .child(self.adjustment(
+                    Adjustment::HalationScale,
+                    policy.halation_controls_enabled,
+                    scroll,
+                    window,
+                    cx,
+                ));
         }
         capture_stage = capture_stage.child(toggle_row(
             "spatial-scatter-toggle",
@@ -1530,8 +1546,20 @@ impl Darkroom {
         ));
         if spatial.scatter_enabled {
             capture_stage = capture_stage
-                .child(self.adjustment(Adjustment::ScatterAmount, enabled, scroll, window, cx))
-                .child(self.adjustment(Adjustment::ScatterScale, enabled, scroll, window, cx));
+                .child(self.adjustment(
+                    Adjustment::ScatterAmount,
+                    policy.scatter_controls_enabled,
+                    scroll,
+                    window,
+                    cx,
+                ))
+                .child(self.adjustment(
+                    Adjustment::ScatterScale,
+                    policy.scatter_controls_enabled,
+                    scroll,
+                    window,
+                    cx,
+                ));
         }
 
         let develop_hint = match (
@@ -1588,7 +1616,7 @@ impl Darkroom {
         if spatial.dir_diffusion_enabled {
             develop_stage = develop_stage.child(self.adjustment(
                 Adjustment::DirDiffusionScale,
-                enabled,
+                policy.dir_diffusion_controls_enabled,
                 scroll,
                 window,
                 cx,
@@ -1607,14 +1635,26 @@ impl Darkroom {
                     "spatial-grain-sublayers-toggle",
                     "亚层与染料云",
                     spatial.grain_sublayers,
-                    enabled,
+                    policy.grain_controls_enabled,
                     cx.listener(|this, _, window, cx| this.toggle_grain_sublayers(window, cx)),
                 ))
-                .child(self.adjustment(Adjustment::GrainSize, enabled, scroll, window, cx))
-                .child(self.adjustment(Adjustment::GrainBlur, enabled, scroll, window, cx));
+                .child(self.adjustment(
+                    Adjustment::GrainSize,
+                    policy.grain_controls_enabled,
+                    scroll,
+                    window,
+                    cx,
+                ))
+                .child(self.adjustment(
+                    Adjustment::GrainBlur,
+                    policy.grain_controls_enabled,
+                    scroll,
+                    window,
+                    cx,
+                ));
         }
 
-        let print_enabled = enabled && printing;
+        let print_enabled = policy.spatial_print_enabled;
         let print_hint = if !printing {
             "直扫模式已停用"
         } else {
@@ -1667,7 +1707,7 @@ impl Darkroom {
                 true,
                 "放大机柔光滤镜",
                 spatial.enlarger_diffusion,
-                print_enabled,
+                policy,
                 [
                     Adjustment::EnlargerDiffusionStrength,
                     Adjustment::EnlargerDiffusionScale,
@@ -1688,14 +1728,14 @@ impl Darkroom {
             print_stage = print_stage
                 .child(self.adjustment(
                     Adjustment::PrintGlarePercent,
-                    print_enabled,
+                    policy.print_glare_controls_enabled,
                     scroll,
                     window,
                     cx,
                 ))
                 .child(self.adjustment(
                     Adjustment::PrintGlareRoughness,
-                    print_enabled,
+                    policy.print_glare_controls_enabled,
                     scroll,
                     window,
                     cx,
@@ -1809,12 +1849,23 @@ impl Darkroom {
         is_enlarger: bool,
         title: &'static str,
         settings: DiffusionFilterSettings,
-        enabled: bool,
+        policy: InspectorPolicy,
         adjustments: [Adjustment; 3],
         scroll: &ScrollHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let (enabled, controls_enabled) = if is_enlarger {
+            (
+                policy.spatial_print_enabled,
+                policy.enlarger_diffusion_controls_enabled,
+            )
+        } else {
+            (
+                policy.spatial_enabled,
+                policy.camera_diffusion_controls_enabled,
+            )
+        };
         let toggle_id = if is_enlarger {
             "spatial-enlarger-diffusion-toggle"
         } else {
@@ -1854,7 +1905,7 @@ impl Darkroom {
                         } else {
                             ButtonStyle::Normal
                         },
-                        enabled,
+                        controls_enabled,
                         cx.listener(move |this, _, window, cx| {
                             if is_enlarger {
                                 this.select_enlarger_diffusion_family(family, window, cx);
@@ -1871,9 +1922,9 @@ impl Darkroom {
             }
             container = container
                 .child(family_grid)
-                .child(self.adjustment(adjustments[0], enabled, scroll, window, cx))
-                .child(self.adjustment(adjustments[1], enabled, scroll, window, cx))
-                .child(self.adjustment(adjustments[2], enabled, scroll, window, cx));
+                .child(self.adjustment(adjustments[0], controls_enabled, scroll, window, cx))
+                .child(self.adjustment(adjustments[1], controls_enabled, scroll, window, cx))
+                .child(self.adjustment(adjustments[2], controls_enabled, scroll, window, cx));
         }
         container
     }
@@ -1900,7 +1951,8 @@ impl Darkroom {
             return header;
         }
 
-        let bw_applicable = scanner_bw_applicable(output_path, film_kind);
+        let policy = InspectorPolicy::for_settings(self.session.settings());
+        let bw_applicable = policy.scanner_bw_enabled;
         let bw_hint = if !bw_applicable {
             "负片直扫已停用"
         } else {
@@ -1957,7 +2009,7 @@ impl Darkroom {
             ))
             .child(self.adjustment(
                 Adjustment::ScannerWhiteLevel,
-                bw_applicable && scanner.white_correction,
+                policy.scanner_white_level_enabled,
                 scroll,
                 window,
                 cx,
@@ -1971,7 +2023,7 @@ impl Darkroom {
             ))
             .child(self.adjustment(
                 Adjustment::ScannerBlackLevel,
-                bw_applicable && scanner.black_correction,
+                policy.scanner_black_level_enabled,
                 scroll,
                 window,
                 cx,
@@ -2025,14 +2077,14 @@ impl Darkroom {
             ))
             .child(self.adjustment(
                 Adjustment::ScannerUnsharpSigma,
-                scanner.unsharp_enabled,
+                policy.scanner_unsharp_controls_enabled,
                 scroll,
                 window,
                 cx,
             ))
             .child(self.adjustment(
                 Adjustment::ScannerUnsharpAmount,
-                scanner.unsharp_enabled,
+                policy.scanner_unsharp_controls_enabled,
                 scroll,
                 window,
                 cx,
@@ -2111,7 +2163,7 @@ impl Darkroom {
                             } else {
                                 ButtonStyle::Normal
                             },
-                            self.can_toggle_auto_exposure(),
+                            self.capabilities().can_toggle_auto_exposure,
                             cx.listener(|this, _, window, cx| {
                                 this.toggle_auto_exposure(window, cx)
                             }),
@@ -2273,6 +2325,7 @@ impl Darkroom {
     }
 
     fn display_profile_controls(&self, cx: &Context<Self>) -> Div {
+        let actions = self.capabilities();
         let status_color = if self.display_profile_loading {
             ACCENT
         } else if self.display_profile.is_some() {
@@ -2301,7 +2354,7 @@ impl Darkroom {
                             "choose-display-icc",
                             "选择 ICC…",
                             ButtonStyle::Normal,
-                            !self.has_open_dialog() && !self.display_profile_loading,
+                            actions.can_choose_display_profile,
                             cx.listener(|this, _, window, cx| {
                                 this.choose_display_profile(window, cx)
                             }),
@@ -2313,7 +2366,7 @@ impl Darkroom {
                             "reset-display-icc",
                             "恢复默认",
                             ButtonStyle::Normal,
-                            !self.has_open_dialog() && self.display_profile.is_some(),
+                            actions.can_reset_display_profile,
                             cx.listener(|this, _, window, cx| {
                                 this.reset_display_profile(window, cx)
                             }),
@@ -2342,6 +2395,7 @@ impl Darkroom {
     }
 
     fn status_bar(&self, cx: &Context<Self>) -> Div {
+        let actions = self.capabilities();
         let preview = self.preview.present();
         let (status, color) = if let Some(error) = self.session.load_error() {
             (error.to_owned(), ERROR)
@@ -2416,14 +2470,14 @@ impl Darkroom {
                         "relocate-source",
                         "重新定位原片…",
                         ButtonStyle::Normal,
-                        self.can_relocate(),
+                        actions.can_relocate,
                         cx.listener(|this, _, window, cx| this.choose_relocation(window, cx)),
                     ))
                     .child(button(
                         "cancel-relocation",
                         "取消",
                         ButtonStyle::Normal,
-                        self.can_relocate(),
+                        actions.can_relocate,
                         cx.listener(|this, _, window, cx| this.cancel_relocation(window, cx)),
                     ))
             }))
@@ -2499,7 +2553,7 @@ impl Darkroom {
                             "view-export-report",
                             "查看明细",
                             ButtonStyle::Normal,
-                            !self.has_open_dialog() && self.crop_editor.is_none(),
+                            actions.can_open_job_dialog,
                             cx.listener(|this, _, window, cx| this.open_job_report(window, cx)),
                         ))
                     })

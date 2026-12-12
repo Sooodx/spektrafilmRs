@@ -4,6 +4,7 @@ mod filmstrip;
 mod layout;
 mod load;
 mod modals;
+mod policy;
 mod preview;
 mod preview_adapter;
 mod session;
@@ -31,13 +32,12 @@ use filmstrip::{FilmstripState, PendingMetadata};
 use gpui::{Context, FocusHandle, PathPromptOptions, Point, RenderImage, ScrollHandle, Window};
 use image::{Frame, RgbaImage};
 use layout::{
-    FilmCategory, PaperCategory, is_icc_profile_path, next_effect_seed,
-    print_advanced_controls_disabled_transition, scanner_bw_applicable,
-    scanner_controls_disabled_transition, spatial_controls_disabled_transition, sync_film_category,
+    FilmCategory, PaperCategory, is_icc_profile_path, next_effect_seed, sync_film_category,
     sync_paper_category,
 };
 use load::{PREVIEW_MAX_SIDE, file_name, white_balance_label};
 use modals::{ActiveModal, BatchExportDialogState, ContactSheetDialogState};
+use policy::{ActionCapabilities, InspectorPolicy, UiActionState, reset_settings_for_path};
 use preview::{PreviewEvent, PreviewScheduler, ViewMode};
 use session::DarkroomSession;
 use std::{
@@ -233,18 +233,39 @@ impl Darkroom {
         self.choose_input_file(OpenSelection::File, window, cx);
     }
 
-    fn can_relocate(&self) -> bool {
-        !self.has_open_dialog() && self.session.can_relocate()
+    fn capabilities(&self) -> ActionCapabilities {
+        let roll = self.session.roll();
+        UiActionState {
+            has_photo: self.session.photo().is_some(),
+            load_pending: self.session.load_pending(),
+            roll_frame_unsettled: self.session.roll_frame_unsettled(),
+            can_edit_photo: self.session.can_edit_photo(),
+            can_undo: self.session.can_undo(),
+            can_redo: self.session.can_redo(),
+            can_relocate: self.session.can_relocate(),
+            can_navigate_roll: self.session.can_navigate_roll(),
+            has_roll: roll.is_some(),
+            has_roll_frames: roll.is_some_and(|session| !session.roll.frames.is_empty()),
+            has_open_dialog: self.has_open_dialog(),
+            editing_crop: self.crop_editor.is_some(),
+            load_running: self.load_running,
+            export_running: self.export.is_running(),
+            edit_save_running: matches!(self.edit_save, EditSaveState::Running),
+            preset_busy: matches!(self.preset, PresetState::Saving | PresetState::Loading),
+            display_profile_loading: self.display_profile_loading,
+            has_display_profile: self.display_profile.is_some(),
+        }
+        .capabilities()
     }
 
     fn choose_relocation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.can_relocate() {
+        if self.capabilities().can_relocate {
             self.choose_input_file(OpenSelection::Relocate, window, cx);
         }
     }
 
     fn cancel_relocation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.can_relocate() {
+        if self.capabilities().can_relocate {
             self.update_session(window, cx, DarkroomSession::cancel_relocation);
         }
     }
@@ -255,7 +276,7 @@ impl Darkroom {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_open_dialog() {
+        if !self.capabilities().can_choose_file {
             return;
         }
         self.commit_edit_gesture(window, cx);
@@ -336,32 +357,15 @@ impl Darkroom {
             return;
         }
         if is_preset_path(&path) {
-            if self.can_apply_preset() {
-                self.apply_preset_path(path, window, cx);
+            if let Some(reason) = self.capabilities().preset_apply_block_reason() {
+                self.set_load_error(Some(reason.into()), window, cx);
             } else {
-                self.set_load_error(
-                    Some(
-                        if self.has_open_dialog() {
-                            "请先关闭当前对话框后再应用预设"
-                        } else if self.crop_editor.is_some() {
-                            "请先完成裁切，再应用预设"
-                        } else if matches!(self.preset, PresetState::Saving | PresetState::Loading)
-                        {
-                            "请等待当前预设操作完成后再应用预设"
-                        } else if self.session.photo().is_none() && !self.session.load_pending() {
-                            "请先打开照片，再应用预设"
-                        } else {
-                            "请等待当前照片加载完成后再应用预设"
-                        }
-                        .into(),
-                    ),
-                    window,
-                    cx,
-                );
+                self.apply_preset_path(path, window, cx);
             }
             return;
         }
-        if self.session.roll_frame_index(&path).is_some() && !self.can_navigate_roll() {
+        if self.session.roll_frame_index(&path).is_some() && !self.capabilities().can_navigate_roll
+        {
             return;
         }
         self.commit_edit_gesture(window, cx);
@@ -395,24 +399,16 @@ impl Darkroom {
         }
     }
 
-    fn can_undo(&self) -> bool {
-        !self.has_open_dialog() && self.session.can_undo()
-    }
-
-    fn can_redo(&self) -> bool {
-        !self.has_open_dialog() && self.session.can_redo()
-    }
-
     fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_edit_gesture(window, cx);
-        if self.can_undo() {
+        if self.capabilities().can_undo {
             self.update_session(window, cx, |session| session.undo(Instant::now()));
         }
     }
 
     fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_edit_gesture(window, cx);
-        if self.can_redo() {
+        if self.capabilities().can_redo {
             self.update_session(window, cx, |session| session.redo(Instant::now()));
         }
     }
@@ -450,7 +446,7 @@ impl Darkroom {
     }
 
     fn toggle_print_rgb_gamma_expanded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.settings().output_path == OutputPath::DirectScan {
+        if !InspectorPolicy::for_settings(self.session.settings()).print_enabled {
             return;
         }
         self.commit_edit_gesture(window, cx);
@@ -498,12 +494,8 @@ impl Darkroom {
         cx.notify();
     }
 
-    fn can_toggle_auto_exposure(&self) -> bool {
-        !self.has_open_dialog() && self.crop_editor.is_none()
-    }
-
     fn toggle_auto_exposure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_toggle_auto_exposure() {
+        if !self.capabilities().can_toggle_auto_exposure {
             return;
         }
         self.commit_edit_gesture(window, cx);
@@ -512,12 +504,8 @@ impl Darkroom {
         self.update_session(window, cx, |session| session.update_settings(settings));
     }
 
-    fn can_edit_crop(&self) -> bool {
-        !self.has_open_dialog() && self.session.can_edit_photo()
-    }
-
     fn enter_crop_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_edit_crop() || self.crop_editor.is_some() {
+        if !self.capabilities().can_edit_crop || self.crop_editor.is_some() {
             return;
         }
         self.commit_edit_gesture(window, cx);
@@ -531,7 +519,7 @@ impl Darkroom {
     }
 
     fn rotate_crop_draft(&mut self, clockwise: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_edit_crop() {
+        if !self.capabilities().can_edit_crop {
             return;
         }
         let (Some(loaded), Some(editor)) = (self.session.photo(), &mut self.crop_editor) else {
@@ -548,7 +536,7 @@ impl Darkroom {
     }
 
     fn apply_crop_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_edit_crop() {
+        if !self.capabilities().can_edit_crop {
             return;
         }
         if let Some(editor) = &self.crop_editor {
@@ -566,7 +554,7 @@ impl Darkroom {
     }
 
     fn reset_crop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_edit_crop() {
+        if !self.capabilities().can_edit_crop {
             return;
         }
         self.commit_edit_gesture(window, cx);
@@ -613,7 +601,7 @@ impl Darkroom {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if paper && self.session.settings().output_path == OutputPath::DirectScan {
+        if paper && !InspectorPolicy::for_settings(self.session.settings()).print_enabled {
             return;
         }
         self.commit_edit_gesture(window, cx);
@@ -638,7 +626,7 @@ impl Darkroom {
     }
 
     fn select_paper_category(&mut self, category: PaperCategory, cx: &mut Context<Self>) {
-        if self.session.settings().output_path == OutputPath::DirectScan {
+        if !InspectorPolicy::for_settings(self.session.settings()).print_enabled {
             return;
         }
         if self.paper_category != category {
@@ -674,22 +662,7 @@ impl Darkroom {
         if old == settings {
             return;
         }
-        if (old.output_path == OutputPath::Print && settings.output_path == OutputPath::DirectScan)
-            || spatial_controls_disabled_transition(
-                old.spatial,
-                settings.spatial,
-                old.output_path,
-                settings.output_path,
-            )
-            || (!keep_slider_focus
-                && print_advanced_controls_disabled_transition(
-                    old.preflash,
-                    settings.preflash,
-                    old.output_path,
-                    settings.output_path,
-                ))
-            || scanner_controls_disabled_transition(old, settings)
-        {
+        if InspectorPolicy::releases_control_focus(old, settings, keep_slider_focus) {
             window.focus(&self.focus);
         }
         let next_film_category =
@@ -715,7 +688,7 @@ impl Darkroom {
     }
 
     fn toggle_print_exposure_compensation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.settings().output_path == OutputPath::DirectScan {
+        if !InspectorPolicy::for_settings(self.session.settings()).print_enabled {
             return;
         }
         self.commit_edit_gesture(window, cx);
@@ -732,7 +705,7 @@ impl Darkroom {
     }
 
     fn select_film_format(&mut self, mm: f64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.settings().spatial.bypass
+        if !InspectorPolicy::for_settings(self.session.settings()).spatial_enabled
             || self.session.settings().spatial.film_format_mm == mm
         {
             return;
@@ -744,7 +717,7 @@ impl Darkroom {
     }
 
     fn toggle_camera_diffusion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.settings().spatial.bypass {
+        if !InspectorPolicy::for_settings(self.session.settings()).spatial_enabled {
             return;
         }
         self.commit_edit_gesture(window, cx);
@@ -759,8 +732,7 @@ impl Darkroom {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.session.settings().spatial.bypass
-            || !self.session.settings().spatial.camera_diffusion.enabled
+        if !InspectorPolicy::for_settings(self.session.settings()).camera_diffusion_controls_enabled
             || self.session.settings().spatial.camera_diffusion.family == family
         {
             return;
@@ -772,7 +744,7 @@ impl Darkroom {
     }
 
     fn toggle_halation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.settings().spatial.bypass {
+        if !InspectorPolicy::for_settings(self.session.settings()).spatial_enabled {
             return;
         }
         self.commit_edit_gesture(window, cx);
@@ -782,7 +754,7 @@ impl Darkroom {
     }
 
     fn toggle_scatter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.settings().spatial.bypass {
+        if !InspectorPolicy::for_settings(self.session.settings()).spatial_enabled {
             return;
         }
         self.commit_edit_gesture(window, cx);
@@ -792,7 +764,7 @@ impl Darkroom {
     }
 
     fn toggle_dir_diffusion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.settings().spatial.bypass {
+        if !InspectorPolicy::for_settings(self.session.settings()).spatial_enabled {
             return;
         }
         self.commit_edit_gesture(window, cx);
@@ -802,7 +774,7 @@ impl Darkroom {
     }
 
     fn toggle_grain(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.settings().spatial.bypass {
+        if !InspectorPolicy::for_settings(self.session.settings()).spatial_enabled {
             return;
         }
         self.commit_edit_gesture(window, cx);
@@ -812,7 +784,7 @@ impl Darkroom {
     }
 
     fn toggle_grain_sublayers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.settings().spatial.bypass {
+        if !InspectorPolicy::for_settings(self.session.settings()).grain_controls_enabled {
             return;
         }
         self.commit_edit_gesture(window, cx);
@@ -822,9 +794,7 @@ impl Darkroom {
     }
 
     fn toggle_enlarger_diffusion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.settings().spatial.bypass
-            || self.session.settings().output_path == OutputPath::DirectScan
-        {
+        if !InspectorPolicy::for_settings(self.session.settings()).spatial_print_enabled {
             return;
         }
         self.commit_edit_gesture(window, cx);
@@ -839,9 +809,8 @@ impl Darkroom {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.session.settings().spatial.bypass
-            || self.session.settings().output_path == OutputPath::DirectScan
-            || !self.session.settings().spatial.enlarger_diffusion.enabled
+        if !InspectorPolicy::for_settings(self.session.settings())
+            .enlarger_diffusion_controls_enabled
             || self.session.settings().spatial.enlarger_diffusion.family == family
         {
             return;
@@ -853,9 +822,7 @@ impl Darkroom {
     }
 
     fn toggle_print_glare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.settings().spatial.bypass
-            || self.session.settings().output_path == OutputPath::DirectScan
-        {
+        if !InspectorPolicy::for_settings(self.session.settings()).spatial_print_enabled {
             return;
         }
         self.commit_edit_gesture(window, cx);
@@ -865,7 +832,7 @@ impl Darkroom {
     }
 
     fn randomize_effect_seed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.settings().spatial.bypass {
+        if !InspectorPolicy::for_settings(self.session.settings()).spatial_enabled {
             return;
         }
         self.commit_edit_gesture(window, cx);
@@ -874,10 +841,7 @@ impl Darkroom {
     }
 
     fn toggle_white_correction(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !scanner_bw_applicable(
-            self.session.settings().output_path,
-            FILM_INFOS[self.session.settings().film].kind,
-        ) {
+        if !InspectorPolicy::for_settings(self.session.settings()).scanner_bw_enabled {
             return;
         }
         self.commit_edit_gesture(window, cx);
@@ -887,10 +851,7 @@ impl Darkroom {
     }
 
     fn toggle_black_correction(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !scanner_bw_applicable(
-            self.session.settings().output_path,
-            FILM_INFOS[self.session.settings().film].kind,
-        ) {
+        if !InspectorPolicy::for_settings(self.session.settings()).scanner_bw_enabled {
             return;
         }
         self.commit_edit_gesture(window, cx);
@@ -921,28 +882,13 @@ impl Darkroom {
         }
     }
 
-    fn can_export(&self) -> bool {
-        self.crop_editor.is_none()
-            && !self.has_open_dialog()
-            && !self.session.load_pending()
-            && !self.session.roll_frame_unsettled()
-            && self.session.photo().is_some()
-            && !self.export.is_running()
-    }
-
-    fn can_save_edit(&self) -> bool {
-        self.crop_editor.is_none()
-            && !self.has_open_dialog()
-            && !self.load_running
-            && !self.session.load_pending()
-            && !self.session.roll_frame_unsettled()
-            && self.session.photo().is_some()
-            && !matches!(self.edit_save, EditSaveState::Running)
-    }
-
     fn choose_save_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_edit_gesture(window, cx);
-        let Some(loaded) = self.session.photo().filter(|_| self.can_save_edit()) else {
+        let Some(loaded) = self
+            .session
+            .photo()
+            .filter(|_| self.capabilities().can_save_edit)
+        else {
             return;
         };
         let record = EditRecord {
@@ -1010,25 +956,13 @@ impl Darkroom {
         .detach();
     }
 
-    fn can_save_preset(&self) -> bool {
-        !self.has_open_dialog()
-            && !self.load_running
-            && !self.session.load_pending()
-            && !self.session.roll_frame_unsettled()
-            && self.session.photo().is_some()
-            && !matches!(self.preset, PresetState::Saving | PresetState::Loading)
-    }
-
-    fn can_apply_preset(&self) -> bool {
-        self.crop_editor.is_none()
-            && !self.has_open_dialog()
-            && self.session.can_edit_photo()
-            && !matches!(self.preset, PresetState::Saving | PresetState::Loading)
-    }
-
     fn choose_save_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_edit_gesture(window, cx);
-        let Some(loaded) = self.session.photo().filter(|_| self.can_save_preset()) else {
+        let Some(loaded) = self
+            .session
+            .photo()
+            .filter(|_| self.capabilities().can_save_preset)
+        else {
             return;
         };
         let source = loaded.path.clone();
@@ -1091,7 +1025,7 @@ impl Darkroom {
 
     fn choose_apply_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_edit_gesture(window, cx);
-        if !self.can_apply_preset() {
+        if !self.capabilities().can_apply_preset() {
             return;
         }
         let session = self.session.photo_session();
@@ -1114,7 +1048,9 @@ impl Darkroom {
             let _ = cx.update(|window, cx| {
                 view.update(cx, |this, cx| {
                     this.dialog_open = false;
-                    if this.session.photo_session() == session && this.can_apply_preset() {
+                    if this.session.photo_session() == session
+                        && this.capabilities().can_apply_preset()
+                    {
                         match result {
                             Ok(Some(path)) => this.apply_preset_path(path, window, cx),
                             Ok(None) => {}
@@ -1130,7 +1066,7 @@ impl Darkroom {
 
     fn apply_preset_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_edit_gesture(window, cx);
-        if !self.can_apply_preset() {
+        if !self.capabilities().can_apply_preset() {
             if self.session.photo().is_none() {
                 self.preset = PresetState::Failed("请先打开照片，再应用预设".into());
                 cx.notify();
@@ -1187,7 +1123,7 @@ impl Darkroom {
     }
 
     fn open_export_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.can_export() {
+        if self.capabilities().can_export {
             self.open_modal(ActiveModal::SingleExport, window, cx);
         }
     }
@@ -1229,7 +1165,7 @@ impl Darkroom {
                     cx.notify();
                     if this.session.photo_session() != photo_session
                         || this.modal_revision != modal_revision
-                        || !this.can_export()
+                        || !this.capabilities().can_export
                     {
                         return;
                     }
@@ -1278,7 +1214,7 @@ impl Darkroom {
     }
 
     fn choose_display_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.has_open_dialog() || self.display_profile_loading {
+        if !self.capabilities().can_choose_display_profile {
             return;
         }
         self.commit_edit_gesture(window, cx);
@@ -1461,38 +1397,6 @@ fn save_preset(preset: &EditPreset, source: &Path, mut path: PathBuf) -> Result<
     Ok(path)
 }
 
-fn reset_settings_for_path(mut settings: Settings) -> Settings {
-    let defaults = Settings::default();
-    settings.auto_exposure = defaults.auto_exposure;
-    settings.camera_ev = defaults.camera_ev;
-    if settings.output_path == OutputPath::Print {
-        settings.print_ev = defaults.print_ev;
-        settings.print_exposure_compensation = defaults.print_exposure_compensation;
-        settings.reset_filters();
-        settings.preflash = defaults.preflash;
-        settings.print_curve_morph = defaults.print_curve_morph;
-        settings.spatial = defaults.spatial;
-    } else {
-        let enlarger_diffusion = settings.spatial.enlarger_diffusion;
-        let print_glare_enabled = settings.spatial.print_glare_enabled;
-        let print_glare_percent = settings.spatial.print_glare_percent;
-        let print_glare_roughness = settings.spatial.print_glare_roughness;
-        settings.spatial = defaults.spatial;
-        settings.spatial.enlarger_diffusion = enlarger_diffusion;
-        settings.spatial.print_glare_enabled = print_glare_enabled;
-        settings.spatial.print_glare_percent = print_glare_percent;
-        settings.spatial.print_glare_roughness = print_glare_roughness;
-    }
-    if scanner_bw_applicable(settings.output_path, FILM_INFOS[settings.film].kind) {
-        settings.scanner = defaults.scanner;
-    } else {
-        settings.scanner.unsharp_enabled = defaults.scanner.unsharp_enabled;
-        settings.scanner.unsharp_sigma = defaults.scanner.unsharp_sigma;
-        settings.scanner.unsharp_amount = defaults.scanner.unsharp_amount;
-    }
-    settings
-}
-
 fn dialog_directory(path: &Path) -> &Path {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -1646,153 +1550,6 @@ mod tests {
             confirmed
         );
         assert_eq!(EditPreset::read(&confirmed).unwrap(), preset);
-    }
-
-    #[test]
-    fn reset_settings_resets_print_advanced_in_print_mode_and_preserves_it_in_direct_scan() {
-        use crate::engine::{
-            FilmKind, PreflashSettings, PrintCurveMorphSettings, ScannerSettings, SpatialSettings,
-        };
-
-        let custom_preflash = PreflashSettings {
-            exposure: 0.045,
-            yellow: 12.0,
-            magenta: -8.0,
-        };
-        let custom_morph = PrintCurveMorphSettings {
-            gamma_factor: 1.25,
-            gamma_factor_fast: 1.1,
-            gamma_factor_slow: 0.9,
-            gamma_factor_red: 1.04,
-            gamma_factor_green: 0.96,
-            gamma_factor_blue: 1.08,
-            developer_exhaustion: 0.2,
-        };
-        let custom_camera_diffusion = crate::engine::DiffusionFilterSettings {
-            enabled: true,
-            family: DiffusionFilterFamily::ProMist,
-            strength: 0.5,
-            spatial_scale: 1.4,
-            halo_warmth: 0.25,
-        };
-        let custom_enlarger_diffusion = crate::engine::DiffusionFilterSettings {
-            enabled: true,
-            family: DiffusionFilterFamily::CineBloom,
-            strength: 0.75,
-            spatial_scale: 1.2,
-            halo_warmth: -0.3,
-        };
-        let custom_spatial = SpatialSettings {
-            camera_diffusion: custom_camera_diffusion,
-            halation_enabled: true,
-            enlarger_diffusion: custom_enlarger_diffusion,
-            print_glare_enabled: true,
-            print_glare_percent: 0.12,
-            print_glare_roughness: 1.1,
-            ..SpatialSettings::default()
-        };
-        let custom_scanner = ScannerSettings {
-            white_correction: true,
-            black_correction: true,
-            white_level: 0.92,
-            black_level: 0.05,
-            unsharp_enabled: true,
-            unsharp_sigma: 1.4,
-            unsharp_amount: 1.1,
-        };
-
-        let print_edited = Settings {
-            film: 2,
-            paper: 3,
-            output_path: OutputPath::Print,
-            auto_exposure: crate::engine::AutoExposureSettings {
-                enabled: false,
-                method: MeteringMethod::HighlightWeighted,
-            },
-            camera_ev: 1.5,
-            print_ev: -0.75,
-            print_exposure_compensation: false,
-            yellow: 10.0,
-            magenta: -5.0,
-            preflash: custom_preflash,
-            print_curve_morph: custom_morph,
-            spatial: custom_spatial,
-            scanner: custom_scanner,
-        };
-        assert_eq!(FILM_INFOS[print_edited.film].kind, FilmKind::Negative);
-        let print_reset = reset_settings_for_path(print_edited);
-        assert_eq!(print_reset.film, 2);
-        assert_eq!(print_reset.paper, 3);
-        assert_eq!(print_reset.output_path, OutputPath::Print);
-        assert_eq!(
-            print_reset.auto_exposure,
-            crate::engine::AutoExposureSettings::default()
-        );
-        assert_eq!(print_reset.camera_ev, 0.0);
-        assert_eq!(print_reset.print_ev, 0.0);
-        assert!(print_reset.print_exposure_compensation);
-        assert_eq!(print_reset.yellow, 0.0);
-        assert_eq!(print_reset.magenta, 0.0);
-        assert_eq!(print_reset.preflash, PreflashSettings::default());
-        assert_eq!(
-            print_reset.print_curve_morph,
-            PrintCurveMorphSettings::default()
-        );
-        assert_eq!(print_reset.spatial, SpatialSettings::default());
-        assert_eq!(print_reset.scanner, ScannerSettings::default());
-
-        // Negative DirectScan preserves inactive print and B/W scanner fields, while resetting USM.
-        let scan_edited = Settings {
-            output_path: OutputPath::DirectScan,
-            ..print_edited
-        };
-        let scan_reset = reset_settings_for_path(scan_edited);
-        assert_eq!(scan_reset.output_path, OutputPath::DirectScan);
-        assert_eq!(scan_reset.camera_ev, 0.0);
-        assert_eq!(scan_reset.print_ev, -0.75);
-        assert!(!scan_reset.print_exposure_compensation);
-        assert_eq!(scan_reset.yellow, 10.0);
-        assert_eq!(scan_reset.magenta, -5.0);
-        assert_eq!(scan_reset.preflash, custom_preflash);
-        assert_eq!(scan_reset.print_curve_morph, custom_morph);
-        let expected_direct_scan_spatial = SpatialSettings {
-            enlarger_diffusion: custom_enlarger_diffusion,
-            print_glare_enabled: true,
-            print_glare_percent: 0.12,
-            print_glare_roughness: 1.1,
-            ..SpatialSettings::default()
-        };
-        assert_eq!(scan_reset.spatial, expected_direct_scan_spatial);
-        assert_eq!(
-            scan_reset.scanner,
-            ScannerSettings {
-                white_correction: true,
-                black_correction: true,
-                white_level: 0.92,
-                black_level: 0.05,
-                ..ScannerSettings::default()
-            }
-        );
-
-        // Positive DirectScan resets all scanner fields (both B/W and USM) while preserving print fields.
-        let positive_film = FILM_INFOS
-            .iter()
-            .position(|film| film.kind == FilmKind::Positive)
-            .unwrap();
-        let positive_scan_edited = Settings {
-            film: positive_film,
-            output_path: OutputPath::DirectScan,
-            ..print_edited
-        };
-        let positive_scan_reset = reset_settings_for_path(positive_scan_edited);
-        assert_eq!(positive_scan_reset.film, positive_film);
-        assert_eq!(positive_scan_reset.output_path, OutputPath::DirectScan);
-        assert_eq!(positive_scan_reset.camera_ev, 0.0);
-        assert_eq!(positive_scan_reset.print_ev, -0.75);
-        assert_eq!(positive_scan_reset.preflash, custom_preflash);
-        assert_eq!(positive_scan_reset.print_curve_morph, custom_morph);
-        assert_eq!(positive_scan_reset.spatial, expected_direct_scan_spatial);
-        assert_eq!(positive_scan_reset.scanner, ScannerSettings::default());
     }
 
     #[test]

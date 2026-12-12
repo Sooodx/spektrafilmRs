@@ -1,8 +1,5 @@
-use crate::engine::{FILM_INFOS, FilmKind, OutputPath, ScannerSettings, Settings};
-
-pub(in crate::ui) fn scanner_bw_applicable(output_path: OutputPath, film_kind: FilmKind) -> bool {
-    output_path == OutputPath::Print || film_kind == FilmKind::Positive
-}
+use crate::engine::{FilmKind, OutputPath, ScannerSettings};
+use crate::ui::policy::scanner_bw_applicable;
 
 pub(super) fn scanner_status_summary(
     scanner: ScannerSettings,
@@ -32,49 +29,9 @@ pub(super) fn scanner_status_summary(
     }
 }
 
-pub(in crate::ui) fn scanner_controls_disabled_transition(
-    old_settings: Settings,
-    next_settings: Settings,
-) -> bool {
-    let old_bw =
-        scanner_bw_applicable(old_settings.output_path, FILM_INFOS[old_settings.film].kind);
-    let next_bw = scanner_bw_applicable(
-        next_settings.output_path,
-        FILM_INFOS[next_settings.film].kind,
-    );
-    let white_disabled = (old_bw && old_settings.scanner.white_correction)
-        && !(next_bw && next_settings.scanner.white_correction);
-    let black_disabled = (old_bw && old_settings.scanner.black_correction)
-        && !(next_bw && next_settings.scanner.black_correction);
-    let unsharp_disabled =
-        old_settings.scanner.unsharp_enabled && !next_settings.scanner.unsharp_enabled;
-    white_disabled || black_disabled || unsharp_disabled
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn film_index_of(kind: FilmKind) -> usize {
-        FILM_INFOS
-            .iter()
-            .position(|film| film.kind == kind)
-            .expect("catalog should contain film of requested kind")
-    }
-
-    #[test]
-    fn scanner_bw_applicable_covers_all_output_path_and_film_kind_combinations() {
-        assert!(scanner_bw_applicable(OutputPath::Print, FilmKind::Negative));
-        assert!(scanner_bw_applicable(OutputPath::Print, FilmKind::Positive));
-        assert!(scanner_bw_applicable(
-            OutputPath::DirectScan,
-            FilmKind::Positive
-        ));
-        assert!(!scanner_bw_applicable(
-            OutputPath::DirectScan,
-            FilmKind::Negative
-        ));
-    }
 
     #[test]
     fn scanner_status_summary_covers_defaults_bw_usm_and_negative_direct_scan() {
@@ -202,110 +159,5 @@ mod tests {
             scanner_status_summary(white_and_usm, OutputPath::Print, FilmKind::Negative),
             "白点校正 · USM 0.70 / 0.70"
         );
-    }
-
-    #[test]
-    fn scanner_controls_disabled_transition_detects_bw_inapplicability_and_toggles() {
-        let neg = film_index_of(FilmKind::Negative);
-        let pos = film_index_of(FilmKind::Positive);
-        let base = Settings {
-            film: neg,
-            output_path: OutputPath::Print,
-            ..Settings::default()
-        };
-
-        let white_on = Settings {
-            scanner: ScannerSettings {
-                white_correction: true,
-                ..ScannerSettings::default()
-            },
-            ..base
-        };
-        let black_on = Settings {
-            scanner: ScannerSettings {
-                black_correction: true,
-                ..ScannerSettings::default()
-            },
-            ..base
-        };
-        let usm_on = Settings {
-            scanner: ScannerSettings {
-                unsharp_enabled: true,
-                ..ScannerSettings::default()
-            },
-            ..base
-        };
-
-        // Enabling controls is not a disabled transition.
-        assert!(!scanner_controls_disabled_transition(base, white_on));
-        assert!(!scanner_controls_disabled_transition(base, black_on));
-        assert!(!scanner_controls_disabled_transition(base, usm_on));
-
-        // Disabling active controls triggers focus restoration.
-        assert!(scanner_controls_disabled_transition(white_on, base));
-        assert!(scanner_controls_disabled_transition(black_on, base));
-        assert!(scanner_controls_disabled_transition(usm_on, base));
-
-        // Switching from Print to Negative DirectScan disables active B/W sliders.
-        let neg_scan_white = Settings {
-            output_path: OutputPath::DirectScan,
-            ..white_on
-        };
-        let neg_scan_black = Settings {
-            output_path: OutputPath::DirectScan,
-            ..black_on
-        };
-        assert!(scanner_controls_disabled_transition(
-            white_on,
-            neg_scan_white
-        ));
-        assert!(scanner_controls_disabled_transition(
-            black_on,
-            neg_scan_black
-        ));
-
-        // Switching from Print to Negative DirectScan when B/W was off does not disable scanner sliders.
-        let neg_scan_base = Settings {
-            output_path: OutputPath::DirectScan,
-            ..base
-        };
-        assert!(!scanner_controls_disabled_transition(base, neg_scan_base));
-
-        // Switching from Positive DirectScan to Negative DirectScan disables active B/W sliders.
-        let pos_scan_white = Settings {
-            film: pos,
-            output_path: OutputPath::DirectScan,
-            ..white_on
-        };
-        assert!(scanner_controls_disabled_transition(
-            pos_scan_white,
-            neg_scan_white
-        ));
-        // Staying in Positive DirectScan keeps B/W sliders enabled.
-        assert!(!scanner_controls_disabled_transition(
-            white_on,
-            pos_scan_white
-        ));
-
-        // Toggling B/W off while already in Negative DirectScan is not a disabled transition.
-        assert!(!scanner_controls_disabled_transition(
-            neg_scan_white,
-            neg_scan_base
-        ));
-        assert!(!scanner_controls_disabled_transition(
-            neg_scan_black,
-            neg_scan_base
-        ));
-
-        // USM remains active in Negative DirectScan, and disabling it there is detected.
-        let neg_scan_usm = Settings {
-            output_path: OutputPath::DirectScan,
-            ..usm_on
-        };
-        assert!(!scanner_controls_disabled_transition(usm_on, neg_scan_usm));
-        assert!(scanner_controls_disabled_transition(
-            neg_scan_usm,
-            neg_scan_base
-        ));
     }
 }

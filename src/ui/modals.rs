@@ -368,22 +368,6 @@ impl JobDialog {
 }
 
 impl Darkroom {
-    fn can_open_job_dialog(&self) -> bool {
-        !self.export.is_running() && !self.has_open_dialog() && self.crop_editor.is_none()
-    }
-
-    pub(super) fn can_contact_sheet(&self) -> bool {
-        self.can_open_job_dialog()
-            && self
-                .session
-                .roll()
-                .is_some_and(|session| !session.roll.frames.is_empty())
-    }
-
-    pub(super) fn can_batch_export(&self) -> bool {
-        self.can_open_job_dialog()
-    }
-
     pub(super) fn open_modal(
         &mut self,
         modal: ActiveModal,
@@ -412,13 +396,13 @@ impl Darkroom {
     }
 
     pub(super) fn open_contact_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.can_contact_sheet() {
+        if self.capabilities().can_contact_sheet {
             self.open_modal(ActiveModal::ContactSheet, window, cx);
         }
     }
 
     pub(super) fn open_batch_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.can_batch_export() {
+        if self.capabilities().can_batch_export {
             if self.session.roll().is_none()
                 && self.batch_dialog.options.recipe == RecipeChoice::PerFrame
             {
@@ -885,7 +869,7 @@ impl Darkroom {
     }
 
     pub(super) fn open_job_report(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_open_job_dialog() {
+        if !self.capabilities().can_open_job_dialog {
             return;
         }
         let report = match &self.export {

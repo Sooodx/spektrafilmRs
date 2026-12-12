@@ -53,16 +53,6 @@ pub(super) fn print_advanced_status_summary(
     }
 }
 
-pub(in crate::ui) fn print_advanced_controls_disabled_transition(
-    old_preflash: PreflashSettings,
-    next_preflash: PreflashSettings,
-    old_path: OutputPath,
-    next_path: OutputPath,
-) -> bool {
-    (old_path == OutputPath::Print && next_path == OutputPath::DirectScan)
-        || (old_path == OutputPath::Print && old_preflash.is_active() && !next_preflash.is_active())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,68 +220,5 @@ mod tests {
             }),
             "已调"
         );
-    }
-
-    #[test]
-    fn print_advanced_focus_transition_detects_direct_scan_and_preflash_deactivation() {
-        let off = PreflashSettings::default();
-        let on = PreflashSettings {
-            exposure: 0.02,
-            ..off
-        };
-        let higher = PreflashSettings {
-            exposure: 0.05,
-            ..off
-        };
-
-        assert!(print_advanced_controls_disabled_transition(
-            off,
-            off,
-            OutputPath::Print,
-            OutputPath::DirectScan
-        ));
-        assert!(print_advanced_controls_disabled_transition(
-            on,
-            on,
-            OutputPath::Print,
-            OutputPath::DirectScan
-        ));
-        assert!(print_advanced_controls_disabled_transition(
-            on,
-            off,
-            OutputPath::Print,
-            OutputPath::Print
-        ));
-
-        assert!(!print_advanced_controls_disabled_transition(
-            off,
-            on,
-            OutputPath::Print,
-            OutputPath::Print
-        ));
-        assert!(!print_advanced_controls_disabled_transition(
-            on,
-            higher,
-            OutputPath::Print,
-            OutputPath::Print
-        ));
-        assert!(!print_advanced_controls_disabled_transition(
-            on,
-            off,
-            OutputPath::DirectScan,
-            OutputPath::DirectScan
-        ));
-        assert!(!print_advanced_controls_disabled_transition(
-            on,
-            on,
-            OutputPath::DirectScan,
-            OutputPath::Print
-        ));
-        assert!(!print_advanced_controls_disabled_transition(
-            off,
-            off,
-            OutputPath::Print,
-            OutputPath::Print
-        ));
     }
 }
