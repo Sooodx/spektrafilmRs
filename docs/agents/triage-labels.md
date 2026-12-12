@@ -1,0 +1,5 @@
+- `needs-triage`: awaiting maintainer review
+- `needs-info`: awaiting reporter details
+- `ready-for-agent`: specified for unattended implementation
+- `ready-for-human`: requires human implementation
+- `wontfix`: no action planned

@@ -1,4 +1,10 @@
 /target/
-/docs/
+/docs/*
+!/docs/agents/
+!/docs/adr/
+/docs/agents/*
+/docs/adr/*
+!/docs/agents/*.md
+!/docs/adr/*.md
 /scripts/
 /.pi-lens.json

@@ -1,0 +1,3 @@
+- Before exploring domain code, read `docs/agents/domain.md`.
+- For GitHub issues and specs, follow `docs/agents/issue-tracker.md`.
+- For triage, use `docs/agents/triage-labels.md`.
