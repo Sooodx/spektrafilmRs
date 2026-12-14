@@ -1,3 +1,4 @@
 - Before exploring domain code, read `docs/agents/domain.md`.
+- Before running checks, benchmarks, release builds, or tracing the render/preview pipeline, read `docs/agents/dev-workflow.md`.
 - For GitHub issues and specs, follow `docs/agents/issue-tracker.md`.
 - For triage, use `docs/agents/triage-labels.md`.
