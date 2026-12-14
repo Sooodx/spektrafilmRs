@@ -1279,7 +1279,7 @@ mod tests {
         let support = DiffusionSupport::new(settings, spec.pixel_um, dims, spec.mode);
         let pad = support.near_pad().unwrap();
         let near = |scratch| {
-            WindowDiffusionPlan::admit_multiscale(spec, support, 0, |rect| {
+            WindowDiffusionPlan::admit_multiscale(spec, support, 0, |rect, _| {
                 assert_eq!(
                     [rect.x, rect.y, rect.width, rect.height],
                     [0, 0, 80 + pad, 48 + pad]
@@ -1304,7 +1304,10 @@ mod tests {
             })
             .is_none()
         );
-        assert!(WindowDiffusionPlan::admit_exact(spec, support, Some(1), |_| Ok(0)).is_ok());
+        assert!(
+            WindowDiffusionPlan::admit_exact(spec, support, Some(1), u64::MAX, |_, _| Ok(0))
+                .is_ok()
+        );
     }
 
     #[test]

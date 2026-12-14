@@ -6,6 +6,115 @@ mod fft;
 mod multiscale;
 mod ols;
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct OlsCounters {
+    pub input_ffts: usize,
+    pub psf_ffts: usize,
+    pub inv_ffts: usize,
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+pub(super) struct OlsTrace {
+    pub input_keys: std::collections::BTreeMap<(isize, isize, u8, bool), usize>,
+    pub psf_keys: std::collections::BTreeMap<(usize, usize, u8, bool), usize>,
+    pub inv_keys: std::collections::BTreeMap<(usize, usize, u8, bool), usize>,
+}
+
+#[cfg(test)]
+impl OlsTrace {
+    pub(super) fn summary(&self) -> (usize, usize, usize, usize, usize, usize) {
+        let in_total: usize = self.input_keys.values().sum();
+        let in_unique = self.input_keys.len();
+        let psf_total: usize = self.psf_keys.values().sum();
+        let psf_unique = self.psf_keys.len();
+        let inv_total: usize = self.inv_keys.values().sum();
+        let inv_unique = self.inv_keys.len();
+        (
+            in_total, in_unique, psf_total, psf_unique, inv_total, inv_unique,
+        )
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static OLS_PSF_FFTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static OLS_COUNTERS: std::cell::Cell<OlsCounters> = const {
+        std::cell::Cell::new(OlsCounters {
+            input_ffts: 0,
+            psf_ffts: 0,
+            inv_ffts: 0,
+        })
+    };
+    pub(super) static OLS_TRACE: std::cell::RefCell<Option<OlsTrace>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+#[cfg(test)]
+pub(super) fn reset_ols_counters() {
+    OLS_PSF_FFTS.set(0);
+    OLS_COUNTERS.set(OlsCounters::default());
+}
+
+#[cfg(test)]
+pub(super) fn ols_counters() -> OlsCounters {
+    OLS_COUNTERS.get()
+}
+
+#[cfg(test)]
+pub(super) fn with_ols_trace<R>(f: impl FnOnce() -> R) -> (R, OlsCounters, OlsTrace) {
+    reset_ols_counters();
+    OLS_TRACE.with(|cell| *cell.borrow_mut() = Some(OlsTrace::default()));
+    let result = f();
+    let trace = OLS_TRACE
+        .with(|cell| cell.borrow_mut().take())
+        .unwrap_or_default();
+    let counters = ols_counters();
+    (result, counters, trace)
+}
+
+#[cfg(test)]
+pub(super) fn record_ols_input_fft(ix_b: isize, iy_b: isize, c: usize, is_f32: bool) {
+    let mut cur = OLS_COUNTERS.get();
+    cur.input_ffts += 1;
+    OLS_COUNTERS.set(cur);
+    OLS_TRACE.with(|cell| {
+        if let Some(trace) = cell.borrow_mut().as_mut() {
+            *trace
+                .input_keys
+                .entry((ix_b, iy_b, c as u8, is_f32))
+                .or_insert(0) += 1;
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn record_ols_psf_fft(p: usize, q: usize, c: usize, is_f32: bool) {
+    OLS_PSF_FFTS.set(OLS_PSF_FFTS.get() + 1);
+    let mut cur = OLS_COUNTERS.get();
+    cur.psf_ffts += 1;
+    OLS_COUNTERS.set(cur);
+    OLS_TRACE.with(|cell| {
+        if let Some(trace) = cell.borrow_mut().as_mut() {
+            *trace.psf_keys.entry((p, q, c as u8, is_f32)).or_insert(0) += 1;
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn record_ols_inv_fft(bx: usize, by: usize, c: usize, is_f32: bool) {
+    let mut cur = OLS_COUNTERS.get();
+    cur.inv_ffts += 1;
+    OLS_COUNTERS.set(cur);
+    OLS_TRACE.with(|cell| {
+        if let Some(trace) = cell.borrow_mut().as_mut() {
+            *trace.inv_keys.entry((bx, by, c as u8, is_f32)).or_insert(0) += 1;
+        }
+    });
+}
+
 use rayon::prelude::*;
 use std::{
     array,
@@ -1650,6 +1759,7 @@ enum Strategy {
     },
     PartitionedOls {
         radius: u32,
+        config: ols::Config,
     },
     Multiscale {
         split: multiscale::MultiscaleSplit,
@@ -1712,7 +1822,7 @@ impl WindowDiffusionPlan {
         spec: DiffusionSpec,
         support: DiffusionSupport,
         coarse_bytes: u64,
-        fill: impl FnOnce(CropRect) -> Result<NearSourceScratch, DiffusionError>,
+        fill: impl FnOnce(CropRect, u64) -> Result<NearSourceScratch, DiffusionError>,
     ) -> Result<Option<Self>, DiffusionError> {
         let [x, y, w, h] = spec.out_rect;
         let Some(split) = support.split.filter(|_| {
@@ -1736,10 +1846,15 @@ impl WindowDiffusionPlan {
             height: h,
         }
         .padded(split.near_radius_px, (fw, fh));
+        // The source fill overlaps the halo and retained grids, not the FFT
+        // or the cold pass. Use the same peak model to isolate that overlap.
+        let overlap = split
+            .peak_bytes(0, split.near_peak_bytes([w, h], spec.full_dims, limit))
+            .saturating_sub(limit);
         let NearSourceScratch {
             fill_bytes,
             nested_quota_bytes: nested_quota,
-        } = match fill(pull) {
+        } = match fill(pull, limit.saturating_sub(overlap)) {
             Ok(bytes) => bytes,
             Err(DiffusionError::WindowTooLarge) => return Ok(None),
             Err(error) => return Err(error),
@@ -1768,7 +1883,8 @@ impl WindowDiffusionPlan {
         spec: DiffusionSpec,
         support: DiffusionSupport,
         blocks: Option<u32>,
-        fill: impl FnOnce([u32; 2]) -> Result<u64, DiffusionError>,
+        render_bytes: u64,
+        fill: impl FnOnce([u32; 2], u64) -> Result<u64, DiffusionError>,
     ) -> Result<(Self, u64), DiffusionError> {
         let plan = Self::exact(spec, support);
         let [_, _, w, h] = spec.out_rect;
@@ -1777,8 +1893,36 @@ impl WindowDiffusionPlan {
             [SAMPLE_BLOCK_SIDE.saturating_mul(span), SAMPLE_BLOCK_SIDE]
         });
         let clipped = std::array::from_fn(|i| dims[i].min(spec.full_dims[i]));
-        let scratch = plan.windowed_scratch_bytes(fill(clipped)?, blocks.is_some());
-        let out = u64::from(w) * u64::from(h) * size_of::<Channels>() as u64;
+        let out = (u64::from(w) * u64::from(h)).saturating_mul(size_of::<Channels>() as u64);
+        let limit = if spec.budget.precision.is_f32() {
+            render_bytes.min(spec.budget.scratch_bytes)
+        } else {
+            render_bytes
+        };
+        // Camera f64 OLS also pulls through the sample cache. Reserve this
+        // once, even when a nested print source is developing a camera window.
+        let expensive = blocks.is_some() || plan.uses_exact_f64_ols();
+        let available = limit.saturating_sub(out);
+        let overlap = if plan.uses_ols() {
+            plan.with_ols_limit(0).windowed_scratch_bytes(0, expensive)
+        } else if blocks.is_some() {
+            // Direct FFT and source development are disjoint; only blocks live across both.
+            plan.sample_bytes([w.saturating_add(pad), h.saturating_add(pad)])
+        } else {
+            0
+        };
+        let fill_bytes = fill(clipped, available.saturating_sub(overlap))?;
+        let plan = if plan.uses_ols() {
+            let cache = if expensive {
+                plan.sample_bytes([2 * SAMPLE_BLOCK_SIDE - 1; 2])
+            } else {
+                0
+            };
+            plan.with_ols_limit(available.saturating_sub(cache).saturating_sub(fill_bytes))
+        } else {
+            plan
+        };
+        let scratch = plan.windowed_scratch_bytes(fill_bytes, expensive);
         let peak = scratch.saturating_add(out);
         if spec.budget.precision.is_f32() && plan.is_active() && peak > spec.budget.scratch_bytes {
             // A smaller group can recover a cheap multiscale or direct pass.
@@ -1793,6 +1937,11 @@ impl WindowDiffusionPlan {
     /// its algorithm, precision, or reservation bound.
     pub(super) fn within(mut self, rect: [u32; 4]) -> Self {
         assert!(rect[2] <= self.out_rect[2] && rect[3] <= self.out_rect[3]);
+        // A smaller group can unlock full PSF caching. Replan inside the
+        // parent's actual reservation, not its potentially much looser limit.
+        if self.uses_ols() {
+            self = self.with_ols_limit(self.windowed_scratch_bytes(0, false));
+        }
         self.out_rect = rect;
         self
     }
@@ -1855,8 +2004,20 @@ impl<M> DiffusionPlan<M> {
         if direct <= budget.scratch_bytes {
             Strategy::DirectFft { radius }
         } else {
-            Strategy::PartitionedOls { radius }
+            Strategy::PartitionedOls {
+                radius,
+                config: ols::Config::new(u64::MAX),
+            }
         }
+    }
+
+    /// Limit optional storage only. The caller still compares the returned
+    /// base peak with its hard bound (export may allow a single over-budget tile).
+    pub(super) fn with_ols_limit(mut self, bytes: u64) -> Self {
+        if let Strategy::PartitionedOls { ref mut config, .. } = self.strategy {
+            config.limit = config.limit.min(bytes);
+        }
+        self
     }
 
     pub(super) fn is_active(&self) -> bool {
@@ -1877,7 +2038,7 @@ impl<M> DiffusionPlan<M> {
 
     pub(super) fn ols_kernel_cache_bytes(self) -> u64 {
         match self.strategy {
-            Strategy::PartitionedOls { radius } if effective_warmth(self.settings) == 0.0 => {
+            Strategy::PartitionedOls { radius, .. } if effective_warmth(self.settings) == 0.0 => {
                 if self.budget.precision.is_f32() {
                     DiffusionKernel::octant_bytes_for_channels::<f32>(radius as usize, 1)
                 } else {
@@ -1891,7 +2052,7 @@ impl<M> DiffusionPlan<M> {
     pub(super) fn local_pad_px(self) -> u32 {
         match self.strategy {
             Strategy::Inactive => 0,
-            Strategy::DirectFft { radius } | Strategy::PartitionedOls { radius } => radius,
+            Strategy::DirectFft { radius } | Strategy::PartitionedOls { radius, .. } => radius,
             Strategy::Multiscale { split, .. } => split.near_radius_px,
         }
     }
@@ -1911,7 +2072,7 @@ impl InPlaceDiffusionPlan {
                 let [buf_w, buf_h] = reflect.padded_dims([width as usize, height as usize], r);
                 direct_fft_working_bytes(buf_w, buf_h, r, shared, self.budget.precision)
             }
-            Strategy::PartitionedOls { radius } => ols::in_place_working_bytes(
+            Strategy::PartitionedOls { radius, config } => config.in_place_working_bytes(
                 width,
                 height,
                 radius as usize,
@@ -1952,31 +2113,22 @@ impl WindowDiffusionPlan {
                     let clipped_h = u64::from(halo[1].min(self.full_dims[1]));
                     return working + clipped_w * clipped_h * size_of::<Channels>() as u64;
                 }
-                let blocks = Self::window_cache_blocks(halo, self.full_dims);
-                working
-                    + sample_cache_bytes(
-                        self.full_dims,
-                        blocks.max(MAX_CACHED_SAMPLE_BLOCKS as u64),
-                    )
+                working.saturating_add(self.sample_bytes(halo))
             }
-            Strategy::PartitionedOls { radius } => {
-                let working = ols::working_bytes(
-                    width,
-                    height,
-                    radius as usize,
-                    shared,
-                    self.budget.precision.is_f32(),
-                ) + window_fill_bytes;
+            Strategy::PartitionedOls { radius, config } => {
+                let working = config
+                    .working_bytes(
+                        width,
+                        height,
+                        radius as usize,
+                        shared,
+                        self.budget.precision.is_f32(),
+                    )
+                    .saturating_add(window_fill_bytes);
                 if !expensive_source {
                     return working;
                 }
-                let blocks =
-                    Self::window_cache_blocks([2 * SAMPLE_BLOCK_SIDE - 1; 2], self.full_dims);
-                working
-                    + sample_cache_bytes(
-                        self.full_dims,
-                        blocks.max(MAX_CACHED_SAMPLE_BLOCKS as u64),
-                    )
+                working.saturating_add(self.sample_bytes([2 * SAMPLE_BLOCK_SIDE - 1; 2]))
             }
             Strategy::Multiscale {
                 split,
@@ -1985,6 +2137,11 @@ impl WindowDiffusionPlan {
                 nested_quota,
             } => split.peak_bytes(cold_peak, near_peak.saturating_add(nested_quota)),
         }
+    }
+
+    fn sample_bytes(self, window: [u32; 2]) -> u64 {
+        let blocks = Self::window_cache_blocks(window, self.full_dims);
+        sample_cache_bytes(self.full_dims, blocks.max(MAX_CACHED_SAMPLE_BLOCKS as u64))
     }
 
     fn window_cache_blocks(window: [u32; 2], full_dims: [u32; 2]) -> u64 {
@@ -2095,7 +2252,7 @@ impl WindowDiffusionPlan {
         let buf_h = oh_u + 2 * r;
         let mut out = vec![[0.0; 3]; len];
 
-        if self.uses_ols() {
+        if let Strategy::PartitionedOls { config, .. } = self.strategy {
             let key = OlsKernelKey::new(self.settings, self.pixel_um, self.full_dims, T::IS_F32);
             let CachedOlsKernel {
                 inv_norm,
@@ -2111,7 +2268,7 @@ impl WindowDiffusionPlan {
                 inv_norm,
                 shared_octant,
                 self.full_dims,
-                ols::DEFAULT_OLS_BLOCK,
+                config,
                 source,
                 cache,
                 cancelled,
@@ -2280,7 +2437,7 @@ impl InPlaceDiffusionPlan {
             return Some(());
         };
         sanitize_exposure(pixels, cancelled).ok()?;
-        if self.uses_ols() {
+        if let Strategy::PartitionedOls { config, .. } = self.strategy {
             let inv_norm = if kernel.shared_channels {
                 [kernel.normalization::<1>(cancelled)?[0]; 3]
             } else {
@@ -2296,7 +2453,7 @@ impl InPlaceDiffusionPlan {
                     &kernel,
                     inv_norm,
                     reflect,
-                    ols::DEFAULT_OLS_BLOCK,
+                    config,
                     cancelled,
                     &mut report_pass,
                 ),
@@ -2307,7 +2464,7 @@ impl InPlaceDiffusionPlan {
                     &kernel,
                     inv_norm,
                     reflect,
-                    ols::DEFAULT_OLS_BLOCK,
+                    config,
                     cancelled,
                     &mut report_pass,
                 ),
@@ -2426,7 +2583,7 @@ mod tests {
     ) -> WindowDiffusionPlan {
         let support =
             DiffusionSupport::new(spec.settings, spec.pixel_um, spec.full_dims, spec.mode);
-        WindowDiffusionPlan::admit_multiscale(spec, support, coarse_bytes, |_| {
+        WindowDiffusionPlan::admit_multiscale(spec, support, coarse_bytes, |_, _| {
             Ok(NearSourceScratch::default())
         })
         .unwrap()
@@ -3392,13 +3549,19 @@ mod tests {
                 let r = radius_px(settings, pixel_um, [w, h]);
                 assert!(r >= 1999, "expected large radius, got {r}");
                 for tile_w in [512, 1536, 3072, w] {
-                    let bytes = ols::working_bytes(tile_w, h.min(1024), r as usize, false, is_f32);
+                    let bytes = ols::Config::new(u64::MAX).working_bytes(
+                        tile_w,
+                        h.min(1024),
+                        r as usize,
+                        false,
+                        is_f32,
+                    );
                     assert!(
                         bytes <= DIRECT_FFT_BUDGET_BYTES,
                         "is_f32={is_f32} {w}x{h} tile_w={tile_w}: scratch_bytes={bytes} exceeds {DIRECT_FFT_BUDGET_BYTES}"
                     );
                     for threads in [1, 16, 64, 256] {
-                        let bytes = ols::working_bytes_with_threads(
+                        let bytes = ols::Config::new(u64::MAX).working_bytes_with_threads(
                             tile_w,
                             h.min(1024),
                             r as usize,

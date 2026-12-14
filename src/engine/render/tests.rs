@@ -2570,6 +2570,398 @@ fn staged_camera_matches_full_frame_and_supports_bands_2d_tiles_and_cancellation
 }
 
 #[test]
+#[ignore = "run separately in release with RENDER_CASE=overview|detail|export"]
+fn render_schedule_benchmark() {
+    use super::plan::StagedCameraPlan;
+    use crate::engine::diffusion;
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let case = std::env::var("RENDER_CASE").unwrap();
+    let dims = [2048, 768];
+    let pixel_um = 40.0;
+    let grid = Grid {
+        info: grid_info(dims, pixel_um),
+        pixel: |x: u32, y: u32| {
+            [
+                0.08 + f64::from(x % 97) / 100.,
+                0.12 + f64::from(y % 61) / 100.,
+                if x == 512 && y == 256 { 9.0 } else { 0.2 },
+            ]
+        },
+    };
+    let engine = Engine::new_with_seed(
+        Settings {
+            spatial: SpatialSettings {
+                camera_diffusion: DiffusionFilterSettings {
+                    enabled: true,
+                    family: DiffusionFilterFamily::Glimmerglass,
+                    strength: 0.75,
+                    spatial_scale: 0.5,
+                    halo_warmth: 0.0,
+                },
+                ..SpatialSettings::default()
+            },
+            ..Settings::default()
+        },
+        17,
+    )
+    .unwrap();
+    let pipeline = SpatialRender::bind(&engine, grid).unwrap();
+    let preview = Preview::bind(Some(&engine), grid).unwrap();
+    let cancel = AtomicBool::new(false);
+    let dir = tempfile::tempdir().unwrap();
+    let mut hash = DefaultHasher::new();
+    diffusion::OLS_PSF_FFTS.set(0);
+    let start = std::time::Instant::now();
+    let elapsed;
+    match case.as_str() {
+        "overview" | "detail" => {
+            let cache = PreviewCache::default();
+            let image = if case == "overview" {
+                preview.overview(768, Some(&cache), &cancel)
+            } else {
+                preview.region(
+                    PreviewRegion {
+                        x: 250,
+                        y: 100,
+                        width: 640,
+                        height: 480,
+                        stride: 1,
+                    },
+                    Some(&cache),
+                    &cancel,
+                )
+            }
+            .unwrap();
+            elapsed = start.elapsed();
+            image.as_raw().hash(&mut hash);
+        }
+        "export" => {
+            let spatial = SpatialTilePlan::new(pipeline.input.sampling(1), pixel_um, &engine);
+            let camera = DiffusionPlan::for_in_place(
+                engine.active_camera_diffusion(),
+                pixel_um,
+                dims,
+                dims,
+                diffusion::BoundaryReflect::ALL,
+                DiffusionBudget {
+                    scratch_bytes: 1,
+                    precision: PrecisionPolicy::ExactF64,
+                },
+            );
+            assert!(camera.uses_ols());
+            let plan = StagedCameraPlan::for_test(spatial, camera, [512, 384]);
+            let image = pipeline
+                .execute_frame(
+                    linear_target(),
+                    ExportPlan::StagedCamera(spatial, Box::new(plan)),
+                    dir.path(),
+                    &cancel,
+                    &|_| {},
+                )
+                .unwrap();
+            elapsed = start.elapsed();
+            for value in image.as_raw() {
+                value.to_bits().hash(&mut hash);
+            }
+        }
+        _ => panic!("unknown case"),
+    }
+    eprintln!(
+        "{case} us={} psf_fft={} hash={:x}",
+        elapsed.as_micros(),
+        diffusion::OLS_PSF_FFTS.get(),
+        hash.finish()
+    );
+}
+
+#[test]
+#[ignore = "run separately in release with OLS_BENCH_CASE=..."]
+fn ols_multipartition_benchmark() {
+    use super::plan::StagedCameraPlan;
+    use crate::engine::diffusion;
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let case = std::env::var("OLS_BENCH_CASE").unwrap();
+    let cancel = AtomicBool::new(false);
+
+    struct SynthSource {
+        width: u32,
+        pixels: Vec<[f64; 3]>,
+    }
+
+    impl diffusion::DiffusionSource for SynthSource {
+        fn fill_rect(
+            &self,
+            [x, y, w, h]: [u32; 4],
+            dst: &mut [[f64; 3]],
+            _: &AtomicBool,
+        ) -> Result<(), diffusion::DiffusionError> {
+            let stride = w as usize;
+            for (row, sy) in dst.chunks_exact_mut(stride).zip(y..y + h) {
+                let start = (sy * self.width + x) as usize;
+                row.copy_from_slice(&self.pixels[start..][..stride]);
+            }
+            Ok(())
+        }
+    }
+
+    let synth_pixel = |x: u32, y: u32| -> [f64; 3] {
+        [
+            0.08 + f64::from(x % 97) / 100.0,
+            0.12 + f64::from(y % 61) / 100.0,
+            if x == 512 && y == 256 { 9.0 } else { 0.2 },
+        ]
+    };
+    let make_pixels = |[w, h]: [u32; 2]| -> Vec<[f64; 3]> {
+        (0..h)
+            .flat_map(|y| (0..w).map(move |x| synth_pixel(x, y)))
+            .collect()
+    };
+    let make_settings = |warmth: f64| DiffusionFilterSettings {
+        enabled: true,
+        family: DiffusionFilterFamily::Glimmerglass,
+        strength: 0.75,
+        spatial_scale: 1.0,
+        halo_warmth: warmth,
+    };
+
+    let mut hash = DefaultHasher::new();
+    let flat_out: Vec<f64>;
+    let selection: &str;
+    let pixels_count: usize;
+    let scratch_est: u64;
+    let elapsed;
+
+    diffusion::reset_ols_counters();
+
+    match case.as_str() {
+        "ip_f64_2x2_shared"
+        | "ip_f64_2x2_tinted"
+        | "ip_f64_2x2_nat_shared"
+        | "ip_f64_3x3_shared"
+        | "ip_f64_4x4_shared"
+        | "ip_f64_4x4_tinted"
+        | "ip_f64_4x4_nat_tinted" => {
+            let (dims, pixel_um, warmth, expect_natural) = match case.as_str() {
+                "ip_f64_2x2_shared" => ([3072, 2048], 10.4, 0.0, false),
+                "ip_f64_2x2_tinted" => ([3072, 2048], 10.4, 0.6, false),
+                "ip_f64_2x2_nat_shared" => ([3584, 2560], 10.4, 0.0, true),
+                "ip_f64_3x3_shared" => ([2048, 1536], 8.0, 0.0, false),
+                "ip_f64_4x4_shared" => ([2048, 2048], 5.78, 0.0, true),
+                "ip_f64_4x4_tinted" => ([2048, 2048], 5.78, 0.6, false),
+                "ip_f64_4x4_nat_tinted" => ([2560, 2560], 5.4, 0.6, true),
+                _ => unreachable!(),
+            };
+            let settings = make_settings(warmth);
+            let natural = DiffusionPlan::for_in_place(
+                settings,
+                pixel_um,
+                dims,
+                dims,
+                diffusion::BoundaryReflect::ALL,
+                DiffusionBudget::EXPORT_TILE,
+            );
+            let (plan, sel) = if natural.uses_ols() {
+                (natural, "natural")
+            } else {
+                assert!(!expect_natural, "expected natural OLS for {case}");
+                (
+                    DiffusionPlan::for_in_place(
+                        settings,
+                        pixel_um,
+                        dims,
+                        dims,
+                        diffusion::BoundaryReflect::ALL,
+                        DiffusionBudget {
+                            scratch_bytes: 1,
+                            precision: PrecisionPolicy::ExactF64,
+                        },
+                    ),
+                    "forced",
+                )
+            };
+            assert!(plan.uses_ols());
+            selection = sel;
+            scratch_est = plan.in_place_scratch_bytes();
+            pixels_count = dims[0] as usize * dims[1] as usize;
+            let mut buf = make_pixels(dims);
+            let start = std::time::Instant::now();
+            plan.execute_in_place(&mut buf, &cancel, &mut |_| {})
+                .unwrap();
+            elapsed = start.elapsed();
+            flat_out = buf.into_iter().flatten().collect();
+        }
+        "win_f64_4x4_shared" | "win_f64_4x4_tinted" => {
+            let (dims, out_rect, pixel_um, warmth) = if case.ends_with("shared") {
+                ([2560, 2048], [0, 0, 2048, 1536], 5.1, 0.0)
+            } else {
+                ([2560, 2560], [0, 0, 2560, 2048], 5.1, 0.6)
+            };
+            let settings = make_settings(warmth);
+            let support =
+                diffusion::DiffusionSupport::new(settings, pixel_um, dims, DiffusionMode::Exact);
+            let natural = WindowDiffusionPlan::exact(
+                diffusion::DiffusionSpec {
+                    settings,
+                    pixel_um,
+                    full_dims: dims,
+                    out_rect,
+                    mode: DiffusionMode::Exact,
+                    budget: DiffusionBudget::EXPORT_TILE,
+                },
+                support,
+            );
+            assert!(natural.uses_ols(), "expected natural OLS for {case}");
+            selection = "natural";
+            scratch_est = natural.windowed_scratch_bytes(0, false);
+            pixels_count = out_rect[2] as usize * out_rect[3] as usize;
+            let source = SynthSource {
+                width: dims[0],
+                pixels: make_pixels(dims),
+            };
+            let start = std::time::Instant::now();
+            let out = natural
+                .execute_windowed(&source, None, None, &cancel, &mut |_| {})
+                .unwrap();
+            elapsed = start.elapsed();
+            flat_out = out.into_iter().flatten().collect();
+        }
+        "win_f32_2x2_shared" | "win_f32_3x3_shared" | "win_f32_3x3_tinted"
+        | "win_f32_4x4_shared" => {
+            let (dims, pixel_um, warmth) = match case.as_str() {
+                "win_f32_2x2_shared" => ([3072, 2048], 10.4, 0.0),
+                "win_f32_3x3_shared" => ([2048, 1536], 8.0, 0.0),
+                "win_f32_3x3_tinted" => ([2048, 1536], 8.0, 0.6),
+                "win_f32_4x4_shared" => ([2048, 2048], 5.78, 0.0),
+                _ => unreachable!(),
+            };
+            let out_rect = [0, 0, dims[0], dims[1]];
+            let settings = make_settings(warmth);
+            let support =
+                diffusion::DiffusionSupport::new(settings, pixel_um, dims, DiffusionMode::Exact);
+            let plan = WindowDiffusionPlan::exact(
+                diffusion::DiffusionSpec {
+                    settings,
+                    pixel_um,
+                    full_dims: dims,
+                    out_rect,
+                    mode: DiffusionMode::Exact,
+                    budget: DiffusionBudget {
+                        scratch_bytes: 1,
+                        precision: PrecisionPolicy::PreviewF32,
+                    },
+                },
+                support,
+            );
+            assert!(plan.uses_ols());
+            selection = "forced";
+            scratch_est = plan.windowed_scratch_bytes(0, false);
+            pixels_count = dims[0] as usize * dims[1] as usize;
+            let source = SynthSource {
+                width: dims[0],
+                pixels: make_pixels(dims),
+            };
+            let start = std::time::Instant::now();
+            let out = plan
+                .execute_windowed(&source, None, None, &cancel, &mut |_| {})
+                .unwrap();
+            elapsed = start.elapsed();
+            flat_out = out.into_iter().flatten().collect();
+        }
+        "export_staged_2x2_shared" | "export_staged_4x4_tinted" => {
+            let (dims, pixel_um, warmth) = if case == "export_staged_2x2_shared" {
+                ([3584, 2560], 10.4, 0.0)
+            } else {
+                ([2560, 2560], 5.4, 0.6)
+            };
+            let grid = Grid {
+                info: grid_info(dims, pixel_um),
+                pixel: synth_pixel,
+            };
+            let engine = Engine::new_with_seed(
+                Settings {
+                    spatial: SpatialSettings {
+                        camera_diffusion: make_settings(warmth),
+                        ..SpatialSettings::default()
+                    },
+                    ..Settings::default()
+                },
+                17,
+            )
+            .unwrap();
+            let pipeline = SpatialRender::bind(&engine, grid).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let spatial = SpatialTilePlan::new(pipeline.input.sampling(1), pixel_um, &engine);
+            let camera = DiffusionPlan::for_in_place(
+                engine.active_camera_diffusion(),
+                pixel_um,
+                dims,
+                dims,
+                diffusion::BoundaryReflect::ALL,
+                DiffusionBudget::EXPORT_TILE,
+            );
+            assert!(
+                camera.uses_ols(),
+                "expected natural OLS under EXPORT_TILE for {case}"
+            );
+            selection = "natural_tile_budget";
+            scratch_est = camera.in_place_scratch_bytes();
+            pixels_count = dims[0] as usize * dims[1] as usize;
+            let plan = StagedCameraPlan::for_test(spatial, camera, [dims[0], 512]);
+            let start = std::time::Instant::now();
+            let image = pipeline
+                .execute_frame(
+                    linear_target(),
+                    ExportPlan::StagedCamera(spatial, Box::new(plan)),
+                    dir.path(),
+                    &cancel,
+                    &|_| {},
+                )
+                .unwrap();
+            elapsed = start.elapsed();
+            flat_out = image.as_raw().iter().map(|&v| f64::from(v)).collect();
+        }
+        _ => panic!("unknown OLS_BENCH_CASE: {case}"),
+    }
+
+    for &v in &flat_out {
+        v.to_bits().hash(&mut hash);
+    }
+
+    if let Ok(dump_path) = std::env::var("OLS_DUMP_PATH") {
+        let bytes: Vec<u8> = flat_out.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(&dump_path, bytes).unwrap();
+    }
+    let mut err_str = String::new();
+    if let Ok(ref_path) = std::env::var("OLS_REF_PATH") {
+        let bytes = std::fs::read(&ref_path).unwrap();
+        assert_eq!(bytes.len(), flat_out.len() * 8);
+        let mut max_abs = 0.0_f64;
+        let mut max_rel = 0.0_f64;
+        for (chunk, &got) in bytes.chunks_exact(8).zip(&flat_out) {
+            let exp = f64::from_le_bytes(chunk.try_into().unwrap());
+            let abs = (got - exp).abs();
+            max_abs = max_abs.max(abs);
+            let denom = exp.abs().max(1e-12);
+            max_rel = max_rel.max(abs / denom);
+        }
+        err_str = format!(" max_abs={max_abs:.3e} max_rel={max_rel:.3e}");
+    }
+
+    let c = diffusion::ols_counters();
+    let mp_s = pixels_count as f64 / elapsed.as_secs_f64() / 1e6;
+    eprintln!(
+        "{case} sel={selection} us={} mp_s={mp_s:.3} in_fft={} psf_fft={} inv_fft={} est_mib={:.2} hash={:x}{err_str}",
+        elapsed.as_micros(),
+        c.input_ffts,
+        c.psf_ffts,
+        c.inv_ffts,
+        scratch_est as f64 / (1024.0 * 1024.0),
+        hash.finish()
+    );
+}
+
+#[test]
 fn staged_camera_covers_zero_pad_variants_cross_512_ols_and_band_cancellation() {
     use super::plan::{FullFramePlan, StagedCameraPlan};
     use crate::engine::diffusion;

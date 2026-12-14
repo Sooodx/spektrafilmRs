@@ -24,6 +24,8 @@ const MAX_ACC_W_F32: usize = 2;
 pub(super) const MAX_ACC_H: usize = 2;
 const MAX_PSF_CHUNK_F64: usize = 3;
 const MAX_PSF_CHUNK_F32: usize = 2;
+const OLS_CACHE_CEILING_BYTES: u64 = 152 * 1024 * 1024;
+const MAX_EXTRA_X_SLOTS: usize = 3;
 const ROWS_PER_TASK: usize = 16;
 const COL_BAND: usize = 16;
 const RGB_STRIP_H: usize = 128;
@@ -85,6 +87,602 @@ impl ScaledInput {
     }
 }
 
+// A single partition has no input spectrum shared by adjacent outputs. Stream
+// in-place results immediately; windowed sources keep their cache traversal.
+fn sequential_group(partitions: u64, in_place: bool) -> [usize; 2] {
+    if in_place && partitions == 1 {
+        [1, 1]
+    } else {
+        [MAX_ACC_W, MAX_ACC_H]
+    }
+}
+
+/// Scratch left after the caller's concurrent allocations, not the FFT selector.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Config {
+    block_side: usize,
+    pub(super) limit: u64,
+}
+
+impl Config {
+    pub(super) fn new(limit: u64) -> Self {
+        Self {
+            block_side: DEFAULT_OLS_BLOCK,
+            limit,
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<usize> for Config {
+    fn from(block_side: usize) -> Self {
+        Self {
+            block_side,
+            limit: u64::MAX,
+        }
+    }
+}
+
+fn channel_bytes(w: u32, h: u32) -> u64 {
+    (u64::from(w) * u64::from(h)).saturating_mul(size_of::<f64>() as u64)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OlsBufferPlan {
+    group_w: usize,
+    group_h: usize,
+    max_w_blocks: usize,
+    max_h_blocks: usize,
+    psf_slots: usize,
+    full_psf_cache: bool,
+    x_pool_slots: usize,
+    traversal: Traversal,
+    schedule: Option<Schedule>,
+    prepare_bytes: u64,
+    execute_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Traversal {
+    bx: usize,
+    by: usize,
+    p: usize,
+    chunk: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Schedule {
+    steps: usize,
+    keys: usize,
+    stride: usize,
+}
+
+impl Traversal {
+    fn schedule(self, group_w: usize, prepare: u64, execute: u64, limit: u64) -> Option<Schedule> {
+        let Self { bx, by, p, chunk } = self;
+        if p == 1 {
+            return None;
+        } // each input is consumed exactly once
+        // Sum (w_blocks + hp - 1) over x groups and partition chunks.
+        // Every q consumes that many inputs per active output row, including tails.
+        let groups = bx.div_ceil(group_w);
+        let columns = groups
+            .checked_mul(p)?
+            .checked_add((bx - groups).checked_mul(p.div_ceil(chunk))?)?;
+        let steps = columns.checked_mul(by)?.checked_mul(p)?;
+        u32::try_from(steps).ok()?; // MAX is reserved; last index is steps - 1
+        let stride = bx.checked_add(p - 1)?;
+        let keys = stride.checked_mul(by.checked_add(p - 1)?)?;
+        let table = (steps as u64).checked_mul(size_of::<u32>() as u64)?;
+        let scratch = (keys as u64).checked_mul(size_of::<u32>() as u64)?;
+        (prepare.checked_add(scratch)?.checked_add(table)? <= limit
+            && execute.checked_add(table)? <= limit)
+            .then_some(Schedule {
+                steps,
+                keys,
+                stride,
+            })
+    }
+}
+
+struct Overhead {
+    total: u64,
+    indices: u64,
+    octant: u64,
+}
+
+fn fixed_overhead_bytes(
+    out_h: u32,
+    radius: usize,
+    threads: usize,
+    h_channels: u64,
+    is_f32: bool,
+    bundled: bool,
+    in_place: bool,
+) -> Overhead {
+    let b = DEFAULT_OLS_BLOCK as u64;
+    let nx = 2 * b;
+    let ny = 2 * b;
+    let half_w = nx / 2 + 1;
+    let scalar_bytes = if is_f32 { 4_u64 } else { 8_u64 };
+    let complex_bytes = 2 * scalar_bytes;
+    let row_buf_bytes = ny * half_w * complex_bytes;
+    // `forward_real_block_rgb` holds a 128-row 3-channel frequency strip + raw pixel strip.
+    let rgb_strip_bytes = if bundled {
+        let strip_h = (RGB_STRIP_H as u64).min(2 * b - 1);
+        3 * strip_h * half_w * complex_bytes + strip_h * (2 * b - 1) * size_of::<Channels>() as u64
+    } else {
+        0
+    };
+    let octant_bytes = if is_f32 {
+        DiffusionKernel::octant_bytes_for_channels::<f32>(radius, h_channels as usize)
+    } else {
+        DiffusionKernel::octant_bytes_for_channels::<f64>(radius, 1)
+    };
+    let threads = threads as u64;
+    let fwd_row_chunks = (2 * b - 1).div_ceil(ROWS_PER_TASK as u64);
+    let col_chunks = half_w.div_ceil(COL_BAND as u64);
+    let inv_row_chunks = u64::from(out_h)
+        .min(b)
+        .max(1)
+        .div_ceil(ROWS_PER_TASK as u64);
+    let source_line = if in_place || bundled {
+        0
+    } else {
+        (2 * b - 1) * size_of::<Channels>() as u64
+    };
+    let fwd_row_bytes =
+        threads.min(fwd_row_chunks) * (nx * scalar_bytes + nx * complex_bytes + source_line);
+    let col_bytes = threads.min(col_chunks) * ny * complex_bytes;
+    let inv_row_bytes = threads.min(inv_row_chunks)
+        * (nx * scalar_bytes + (nx + ROWS_PER_TASK as u64 * half_w) * complex_bytes);
+    let thread_bytes = fwd_row_bytes.max(col_bytes).max(inv_row_bytes);
+    let plan_bytes = if is_f32 {
+        FftPlan2d::<f32>::scratch_bytes(nx, ny)
+    } else {
+        FftPlan2d::<f64>::scratch_bytes(nx, ny)
+    };
+    let index_bytes = if in_place {
+        size_of::<Option<usize>>()
+    } else {
+        size_of::<u32>()
+    };
+    let indices = 2 * (2 * b - 1) * index_bytes as u64;
+    Overhead {
+        total: row_buf_bytes + rgb_strip_bytes + octant_bytes + thread_bytes + plan_bytes + indices,
+        indices,
+        octant: octant_bytes,
+    }
+}
+
+/// Choose bounded spectrum-pool and PSF-table capacities using reference `DEFAULT_OLS_BLOCK`
+/// sizes and worst-case thread scratch so runtime allocations stay synchronized with
+/// `layout_bytes` and never exceed `DIRECT_FFT_BUDGET_BYTES`.
+#[allow(clippy::too_many_arguments)]
+fn buffer_plan(
+    out_w: u32,
+    out_h: u32,
+    radius: usize,
+    config: impl Into<Config>,
+    shared_channels: bool,
+    is_f32: bool,
+    bundled: bool,
+    in_place: bool,
+    threads: usize,
+) -> Option<OlsBufferPlan> {
+    let Config { block_side, limit } = config.into();
+    let remaining = if in_place {
+        limit.saturating_sub(channel_bytes(out_w, out_h))
+    } else {
+        limit
+    };
+    let p_count = radius.checked_mul(2)?.checked_add(1)?.div_ceil(block_side);
+    let bx_count = (out_w as usize).div_ceil(block_side).max(1);
+    let by_count = (out_h as usize).div_ceil(block_side).max(1);
+    let [group_w, group_h] = if bundled {
+        [MAX_ACC_W_F32, MAX_ACC_H]
+    } else {
+        sequential_group(p_count as u64, in_place)
+    };
+    let max_w_blocks = bx_count.min(group_w);
+    let max_h_blocks = by_count.min(group_h);
+    let max_psf_chunk = if bundled {
+        MAX_PSF_CHUNK_F32
+    } else {
+        MAX_PSF_CHUNK_F64
+    };
+    let max_hp = p_count.min(max_psf_chunk);
+    let base_x_blocks = if max_h_blocks > 1 {
+        max_w_blocks + max_hp - 1
+    } else {
+        1
+    };
+
+    let ref_b = DEFAULT_OLS_BLOCK as u64;
+    let ref_half_w = ref_b + 1;
+    let ref_ny = 2 * ref_b;
+    let scalar_bytes = if is_f32 { 4_u64 } else { 8_u64 };
+    // Pool, accumulator and PSF spectra each also occupy a Vec descriptor
+    // in their enclosing heap allocation.
+    let ref_spec_bytes = ref_half_w * ref_ny * 2 * scalar_bytes + size_of::<Vec<u8>>() as u64;
+    let ch_bundle = if bundled { 3_u64 } else { 1_u64 };
+    let h_channels = if bundled && !shared_channels {
+        3_u64
+    } else {
+        1_u64
+    };
+    let acc_bytes = ch_bundle * max_w_blocks as u64 * max_h_blocks as u64 * ref_spec_bytes;
+    let base_x_bytes = ch_bundle * base_x_blocks as u64 * ref_spec_bytes;
+    let scale_entry = if bundled {
+        size_of::<ScaledInput>() as u64
+    } else {
+        0
+    };
+    let base_scales = (base_x_blocks as u64 + (max_w_blocks * max_h_blocks) as u64) * scale_entry;
+    let overhead = fixed_overhead_bytes(
+        out_h,
+        radius,
+        usize::MAX,
+        h_channels,
+        is_f32,
+        bundled,
+        in_place,
+    );
+    let slot_bytes = size_of::<PoolSlotMeta>() as u64;
+    let psf_channels = if bundled {
+        h_channels * size_of::<Vec<Vec<u8>>>() as u64
+    } else {
+        0
+    };
+    let fixed_without_psf = acc_bytes
+        + base_x_bytes
+        + base_scales
+        + overhead.total
+        + base_x_blocks as u64 * slot_bytes
+        + psf_channels;
+
+    let traversal = Traversal {
+        bx: bx_count,
+        by: by_count,
+        p: p_count,
+        chunk: max_psf_chunk,
+    };
+    // Init has retired. Sequential indices and any cached shared octant survive
+    // construction. The original in-place channel spans both phases.
+    let cached = if shared_channels && !in_place {
+        overhead.octant
+    } else {
+        0
+    };
+    let prepare = cached + if bundled { 0 } else { overhead.indices };
+    let actual = fixed_overhead_bytes(
+        out_h, radius, threads, h_channels, is_f32, bundled, in_place,
+    );
+    let slack = overhead.total - actual.total;
+    // Reserve the base pool and a rolling PSF row first. Keep Belady ahead
+    // of full PSF caching and extra input slots, dropping it only as a last resort.
+    let row_bytes = h_channels * max_hp as u64 * ref_spec_bytes;
+    let base = fixed_without_psf + row_bytes;
+    let limit = remaining.min(super::DIRECT_FFT_BUDGET_BYTES);
+    let schedule = traversal.schedule(group_w, prepare, base - slack, limit);
+    let table = schedule.map_or(0, |s| s.steps as u64 * size_of::<u32>() as u64);
+    let scratch = schedule.map_or(0, |s| s.keys as u64 * size_of::<u32>() as u64);
+    // Cache sizes use worst-case worker scratch, but the caller only owes
+    // scratch for its actual worker count. Never hide a base-plan overrun.
+    let cache_limit = OLS_CACHE_CEILING_BYTES.min(limit.saturating_sub(table) + slack);
+    let num_groups = bx_count
+        .div_ceil(group_w)
+        .saturating_mul(by_count.div_ceil(group_h));
+    let psf_reused = num_groups > 1 || (!bundled && shared_channels);
+    let full_psf_slots = p_count.saturating_mul(p_count);
+    let full_psf_bytes = h_channels
+        .saturating_mul(full_psf_slots as u64)
+        .saturating_mul(ref_spec_bytes)
+        .saturating_add(full_psf_slots as u64 * size_of::<bool>() as u64);
+    let full_psf_cache = p_count == 1
+        || (psf_reused && fixed_without_psf.saturating_add(full_psf_bytes) <= cache_limit);
+    let psf_slots = if full_psf_cache {
+        full_psf_slots
+    } else {
+        max_hp
+    };
+    let psf_bytes = if full_psf_cache {
+        full_psf_bytes
+    } else {
+        row_bytes
+    };
+    let bytes_with_psf = fixed_without_psf + psf_bytes;
+
+    let has_input_reuse = p_count > 1 && (num_groups > 1 || p_count > max_hp);
+    let x_slot_bytes = ch_bundle * ref_spec_bytes + scale_entry + slot_bytes;
+    let extra_x_slots = if has_input_reuse && bytes_with_psf < cache_limit {
+        let affordable = ((cache_limit - bytes_with_psf) / x_slot_bytes) as usize;
+        let unique_inputs = bx_count
+            .saturating_add(p_count - 1)
+            .saturating_mul(by_count.saturating_add(p_count - 1));
+        let max_useful = unique_inputs.saturating_sub(base_x_blocks);
+        affordable.min(MAX_EXTRA_X_SLOTS).min(max_useful)
+    } else {
+        0
+    };
+
+    let execute = bytes_with_psf + extra_x_slots as u64 * x_slot_bytes;
+    let init = if in_place {
+        0
+    } else {
+        cached
+            + u64::from(out_w).min(ref_b)
+                * u64::from(out_h).min(ref_b)
+                * size_of::<Channels>() as u64
+    };
+    Some(OlsBufferPlan {
+        group_w,
+        group_h,
+        max_w_blocks,
+        max_h_blocks,
+        psf_slots,
+        full_psf_cache,
+        x_pool_slots: base_x_blocks + extra_x_slots,
+        traversal,
+        schedule,
+        prepare_bytes: init.max(prepare + table + scratch),
+        execute_bytes: execute - slack + table,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OutputGroup {
+    b0: usize,
+    by0_blk: usize,
+    w_blocks: usize,
+    h_blocks: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PsfRow {
+    p0: usize,
+    hp: usize,
+    q: usize,
+}
+
+impl OlsBufferPlan {
+    fn groups(self) -> impl Iterator<Item = OutputGroup> {
+        let Traversal { bx, by, p, .. } = self.traversal;
+        let (outer, inner) = if p == 1 {
+            (by.div_ceil(self.group_h), bx.div_ceil(self.group_w))
+        } else {
+            (bx.div_ceil(self.group_w), by.div_ceil(self.group_h))
+        };
+        (0..outer).flat_map(move |i| {
+            (0..inner).map(move |j| {
+                let (b0, by0_blk) = if p == 1 {
+                    (j * self.group_w, i * self.group_h)
+                } else {
+                    (i * self.group_w, (inner - 1 - j) * self.group_h)
+                };
+                OutputGroup {
+                    b0,
+                    by0_blk,
+                    w_blocks: (bx - b0).min(self.group_w),
+                    h_blocks: (by - by0_blk).min(self.group_h),
+                }
+            })
+        })
+    }
+
+    fn psf_rows(self) -> impl Iterator<Item = PsfRow> {
+        let Traversal { p, chunk, .. } = self.traversal;
+        (0..p).step_by(chunk).flat_map(move |p0| {
+            let hp = (p - p0).min(chunk);
+            (0..p).map(move |q| PsfRow { p0, hp, q })
+        })
+    }
+}
+
+impl OutputGroup {
+    /// The input key and destination accumulator row, in accumulation order.
+    /// At q=0 consume the entire second row first. Subsequent rows alternate
+    /// previous and new inputs at each x; an odd tail only has row zero.
+    fn inputs(self, row: PsfRow) -> impl Iterator<Item = ((isize, isize), usize)> {
+        const _: () = assert!(MAX_ACC_H == 2);
+        let x0 = self.b0 as isize - (row.p0 + row.hp - 1) as isize;
+        let y0 = self.by0_blk as isize - row.q as isize;
+        let width = self.w_blocks + row.hp - 1;
+        (0..width * self.h_blocks).map(move |i| {
+            let (idx, target) = if self.h_blocks == 1 {
+                (i, 0)
+            } else if row.q == 0 {
+                (i % width, usize::from(i < width))
+            } else {
+                (i / 2, 1 - i % 2)
+            };
+            ((x0 + idx as isize, y0 + target as isize), target)
+        })
+    }
+}
+
+fn reserved<T: Copy>(
+    len: usize,
+    value: T,
+    cancelled: &AtomicBool,
+) -> Result<Vec<T>, DiffusionError> {
+    check_cancelled(cancelled)?;
+    let mut v = Vec::new();
+    v.try_reserve_exact(len)
+        .map_err(|_| DiffusionError::OutOfBudget)?;
+    if v.capacity() > len {
+        return Err(DiffusionError::OutOfBudget);
+    }
+    while v.len() < len {
+        check_cancelled(cancelled)?;
+        v.resize(len.min(v.len().saturating_add(16384)), value);
+    }
+    Ok(v)
+}
+
+/// Precompute Belady's exact next-use step for every logical `(ix_b, iy_b)` input access
+/// in one channel traversal, preserving the exact `(p0, q, idx)` accumulation order.
+fn build_input_next_use(
+    plan: OlsBufferPlan,
+    schedule: Schedule,
+    cancelled: &AtomicBool,
+) -> Result<Vec<u32>, DiffusionError> {
+    let offset = (plan.traversal.p - 1) as isize;
+    let mut last_seen = reserved(schedule.keys, u32::MAX, cancelled)?;
+    let mut next_use = reserved(schedule.steps, u32::MAX, cancelled)?;
+    let mut step = 0_u32;
+    // Link the previous occurrence as we go; no group or access vector.
+    for group in plan.groups() {
+        for row in plan.psf_rows() {
+            check_cancelled(cancelled)?;
+            for ((x, y), _) in group.inputs(row) {
+                let flat = (y + offset) as usize * schedule.stride + (x + offset) as usize;
+                let previous = std::mem::replace(&mut last_seen[flat], step);
+                if previous != u32::MAX {
+                    next_use[previous as usize] = step;
+                }
+                step += 1;
+            }
+        }
+    }
+
+    debug_assert_eq!(step as usize, schedule.steps);
+    Ok(next_use)
+}
+
+#[derive(Clone, Copy)]
+struct PoolSlotMeta {
+    key: Option<(isize, isize)>,
+    next_use: u32,
+}
+
+struct InputPoolMeta {
+    slots: Vec<PoolSlotMeta>,
+    next_use: Vec<u32>,
+    cursor: usize,
+    fifo: usize,
+}
+
+impl InputPoolMeta {
+    fn new(plan: OlsBufferPlan, cancelled: &AtomicBool) -> Result<Self, DiffusionError> {
+        let next_use = match plan.schedule {
+            Some(schedule) => match build_input_next_use(plan, schedule, cancelled) {
+                Err(DiffusionError::OutOfBudget) => Vec::new(),
+                result => result?,
+            },
+            None => Vec::new(),
+        };
+        // last_seen is gone before execution metadata and FFT buffers are allocated.
+        let slots = reserved(
+            plan.x_pool_slots,
+            PoolSlotMeta {
+                key: None,
+                next_use: u32::MAX,
+            },
+            cancelled,
+        )?;
+        Ok(Self {
+            slots,
+            next_use,
+            cursor: 0,
+            fifo: 0,
+        })
+    }
+
+    fn with_storage<S, Scale: Copy>(
+        self,
+        mut allocate: impl FnMut() -> S,
+        empty: Scale,
+    ) -> InputPool<S, Scale> {
+        let count = self.slots.len();
+        InputPool {
+            meta: self,
+            spectra: (0..count).map(|_| allocate()).collect(),
+            scales: vec![empty; count],
+        }
+    }
+
+    fn reset_channel(&mut self) {
+        self.cursor = 0;
+        self.fifo = 0;
+        for slot in &mut self.slots {
+            slot.key = None;
+            slot.next_use = u32::MAX;
+        }
+    }
+
+    fn acquire(&mut self, key: (isize, isize)) -> (usize, bool) {
+        if self.next_use.is_empty() {
+            // Bounded FIFO: no step counter, even for traversals beyond u32::MAX.
+            if let Some(idx) = self.slots.iter().position(|s| s.key == Some(key)) {
+                return (idx, true);
+            }
+            let victim = self.fifo;
+            self.fifo = (victim + 1) % self.slots.len();
+            self.slots[victim].key = None;
+            return (victim, false);
+        }
+        let next = self.next_use[self.cursor];
+        self.cursor += 1;
+        if let Some(idx) = self.slots.iter().position(|s| s.key == Some(key)) {
+            self.slots[idx].next_use = next;
+            return (idx, true);
+        }
+        let victim = self
+            .slots
+            .iter()
+            .position(|s| s.key.is_none() || s.next_use == u32::MAX)
+            .unwrap_or_else(|| {
+                self.slots
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, s)| s.next_use)
+                    .map(|(i, _)| i)
+                    .unwrap_or(0)
+            });
+        self.slots[victim] = PoolSlotMeta {
+            key: None,
+            next_use: next,
+        };
+        (victim, false)
+    }
+}
+
+// Storage is attached only after last_seen has been released. Sequential
+// spectra use Scale = (), so the scale vector has no heap allocation.
+struct InputPool<S, Scale> {
+    meta: InputPoolMeta,
+    spectra: Vec<S>,
+    scales: Vec<Scale>,
+}
+
+impl<S, Scale: Copy> InputPool<S, Scale> {
+    fn reset_channel(&mut self) {
+        self.meta.reset_channel();
+    }
+
+    fn finish_channel(&self) {
+        debug_assert_eq!(self.meta.cursor, self.meta.next_use.len());
+    }
+
+    fn get_or_fill(
+        &mut self,
+        key: (isize, isize),
+        cancelled: &AtomicBool,
+        fill: impl FnOnce(&mut S) -> Result<Scale, DiffusionError>,
+    ) -> Result<(&S, Scale), DiffusionError> {
+        let (slot, hit) = self.meta.acquire(key);
+        if !hit {
+            // acquire invalidates the victim before a potentially partial write.
+            let scale = fill(&mut self.spectra[slot])?;
+            check_cancelled(cancelled)?;
+            self.scales[slot] = scale;
+            self.meta.slots[slot].key = Some(key);
+        }
+        Ok((&self.spectra[slot], self.scales[slot]))
+    }
+}
+
 /// Estimate local milestones for one pass, independent of the render's stage weight.
 fn estimated_milestones(
     out_w: u32,
@@ -108,7 +706,8 @@ fn estimated_milestones(
         // Init blocks + PSF octants + bundled partition rows + 3-channel inverse blocks.
         init + psf_count + groups * p_groups * p_count + 3 * blocks
     } else {
-        let groups = bx.div_ceil(MAX_ACC_W as u64) * by.div_ceil(MAX_ACC_H as u64);
+        let [w, h] = sequential_group(p_count, !windowed);
+        let groups = bx.div_ceil(w as u64) * by.div_ceil(h as u64);
         let p_groups = p_count.div_ceil(MAX_PSF_CHUNK_F64 as u64);
         // Init blocks + PSF octants + per-channel partition rows and inverse blocks.
         init + psf_count + 3 * (groups * p_groups * p_count + blocks)
@@ -127,183 +726,103 @@ fn milestone_reporter(
     }
 }
 
-/// Peak working bytes allocated inside `convolve_windowed_ols` for `DEFAULT_OLS_BLOCK`.
-pub(super) fn working_bytes(
-    out_w: u32,
-    out_h: u32,
-    radius: usize,
-    shared_channels: bool,
-    is_f32: bool,
-) -> u64 {
-    working_bytes_with_threads(
-        out_w,
-        out_h,
-        radius,
-        rayon::current_num_threads(),
-        shared_channels,
-        is_f32,
-    )
-}
+impl Config {
+    /// Peak working bytes for the window, including a possible sequential retry.
+    pub(super) fn working_bytes(
+        self,
+        out_w: u32,
+        out_h: u32,
+        radius: usize,
+        shared_channels: bool,
+        is_f32: bool,
+    ) -> u64 {
+        self.working_bytes_with_threads(
+            out_w,
+            out_h,
+            radius,
+            rayon::current_num_threads(),
+            shared_channels,
+            is_f32,
+        )
+    }
 
-pub(super) fn working_bytes_with_threads(
-    out_w: u32,
-    out_h: u32,
-    radius: usize,
-    threads: usize,
-    shared_channels: bool,
-    is_f32: bool,
-) -> u64 {
-    let bytes = layout_bytes(
-        out_w,
-        out_h,
-        radius,
-        threads,
-        shared_channels,
-        is_f32,
-        false,
-    );
-    if is_f32 {
-        // Retry drops all bundled buffers before allocating sequential f64 scratch.
-        bytes.max(layout_bytes(
+    pub(super) fn working_bytes_with_threads(
+        self,
+        out_w: u32,
+        out_h: u32,
+        radius: usize,
+        threads: usize,
+        shared_channels: bool,
+        is_f32: bool,
+    ) -> u64 {
+        let bytes = self.layout_bytes(
             out_w,
             out_h,
             radius,
             threads,
             shared_channels,
+            is_f32,
             false,
-            false,
-        ))
-    } else {
-        bytes
+        );
+        if is_f32 {
+            // Retry drops all bundled buffers before allocating sequential f64 scratch.
+            bytes.max(self.layout_bytes(
+                out_w,
+                out_h,
+                radius,
+                threads,
+                shared_channels,
+                false,
+                false,
+            ))
+        } else {
+            bytes
+        }
     }
-}
 
-pub(super) fn in_place_working_bytes(
-    width: u32,
-    height: u32,
-    radius: usize,
-    shared_channels: bool,
-    is_f32: bool,
-) -> u64 {
-    layout_bytes(
-        width,
-        height,
-        radius,
-        rayon::current_num_threads(),
-        shared_channels,
-        is_f32,
-        true,
-    ) + u64::from(width) * u64::from(height) * size_of::<f64>() as u64
-}
+    pub(super) fn in_place_working_bytes(
+        self,
+        width: u32,
+        height: u32,
+        radius: usize,
+        shared_channels: bool,
+        is_f32: bool,
+    ) -> u64 {
+        self.layout_bytes(
+            width,
+            height,
+            radius,
+            rayon::current_num_threads(),
+            shared_channels,
+            is_f32,
+            true,
+        )
+        .saturating_add(channel_bytes(width, height))
+    }
 
-fn layout_bytes(
-    out_w: u32,
-    out_h: u32,
-    radius: usize,
-    threads: usize,
-    shared_channels: bool,
-    is_f32: bool,
-    in_place: bool,
-) -> u64 {
-    let bundled = is_f32 && !in_place;
-    let b = DEFAULT_OLS_BLOCK as u64;
-    let nx = 2 * b;
-    let ny = 2 * b;
-    let half_w = nx / 2 + 1;
-    let scalar_bytes = if is_f32 { 4_u64 } else { 8_u64 };
-    let complex_bytes = 2 * scalar_bytes;
-    let spec_bytes = half_w * ny * complex_bytes;
-
-    let max_acc_w = if bundled {
-        MAX_ACC_W_F32 as u64
-    } else {
-        MAX_ACC_W as u64
-    };
-    let w_blocks = u64::from(out_w).div_ceil(b).clamp(1, max_acc_w);
-    let h_blocks = u64::from(out_h).div_ceil(b).clamp(1, MAX_ACC_H as u64);
-    let p_count = (2 * radius as u64 + 1).div_ceil(b);
-    let max_psf_chunk = if bundled {
-        MAX_PSF_CHUNK_F32 as u64
-    } else {
-        MAX_PSF_CHUNK_F64 as u64
-    };
-    let hp = p_count.clamp(1, max_psf_chunk);
-    let ch_bundle = if bundled { 3_u64 } else { 1_u64 };
-    let h_channels = if bundled && !shared_channels {
-        3_u64
-    } else {
-        1_u64
-    };
-
-    let acc_bytes = ch_bundle * w_blocks * h_blocks * spec_bytes;
-    let x_row_blocks = if h_blocks > 1 { w_blocks + hp - 1 } else { 1 };
-    let x_row_bytes = ch_bundle * x_row_blocks * spec_bytes;
-    let psf_bytes = h_channels * hp * spec_bytes;
-    let row_buf_bytes = ny * half_w * complex_bytes;
-    // `forward_real_block_rgb` holds a 128-row 3-channel frequency strip + raw pixel strip.
-    let rgb_strip_bytes = if bundled {
-        let strip_h = (RGB_STRIP_H as u64).min(2 * b - 1);
-        3 * strip_h * half_w * complex_bytes + strip_h * (2 * b - 1) * size_of::<Channels>() as u64
-    } else {
-        0
-    };
-    let octant_bytes = if is_f32 {
-        DiffusionKernel::octant_bytes_for_channels::<f32>(radius, h_channels as usize)
-    } else {
-        DiffusionKernel::octant_bytes_for_channels::<f64>(radius, 1)
-    };
-
-    let threads = threads as u64;
-    let fwd_row_chunks = (2 * b - 1).div_ceil(ROWS_PER_TASK as u64);
-    let col_chunks = half_w.div_ceil(COL_BAND as u64);
-    let inv_row_chunks = u64::from(out_h)
-        .min(b)
-        .max(1)
-        .div_ceil(ROWS_PER_TASK as u64);
-    let source_line = if in_place || bundled {
-        0
-    } else {
-        (2 * b - 1) * size_of::<Channels>() as u64
-    };
-    let fwd_row_bytes =
-        threads.min(fwd_row_chunks) * (nx * scalar_bytes + nx * complex_bytes + source_line);
-    let col_bytes = threads.min(col_chunks) * ny * complex_bytes;
-    let inv_row_bytes = threads.min(inv_row_chunks)
-        * (nx * scalar_bytes + (nx + ROWS_PER_TASK as u64 * half_w) * complex_bytes);
-    let thread_bytes = fwd_row_bytes.max(col_bytes).max(inv_row_bytes);
-
-    let plan_bytes = if is_f32 {
-        FftPlan2d::<f32>::scratch_bytes(nx, ny)
-    } else {
-        FftPlan2d::<f64>::scratch_bytes(nx, ny)
-    };
-    let index_bytes = if in_place {
-        size_of::<Option<usize>>()
-    } else {
-        size_of::<u32>()
-    };
-    let indices = 2 * (2 * b - 1) * index_bytes as u64;
-    let scales = if bundled {
-        (x_row_blocks + w_blocks * h_blocks) * size_of::<ScaledInput>() as u64
-    } else {
-        0
-    };
-    let working = acc_bytes
-        + x_row_bytes
-        + psf_bytes
-        + row_buf_bytes
-        + rgb_strip_bytes
-        + octant_bytes
-        + thread_bytes
-        + plan_bytes
-        + indices
-        + scales;
-    let init_block =
-        u64::from(out_w).min(b) * u64::from(out_h).min(b) * size_of::<Channels>() as u64;
-    if in_place {
-        working
-    } else {
-        working.max(init_block)
+    #[allow(clippy::too_many_arguments)]
+    fn layout_bytes(
+        self,
+        out_w: u32,
+        out_h: u32,
+        radius: usize,
+        threads: usize,
+        shared_channels: bool,
+        is_f32: bool,
+        in_place: bool,
+    ) -> u64 {
+        buffer_plan(
+            out_w,
+            out_h,
+            radius,
+            self,
+            shared_channels,
+            is_f32,
+            is_f32 && !in_place,
+            in_place,
+            threads,
+        )
+        .map_or(u64::MAX, |plan| plan.prepare_bytes.max(plan.execute_bytes))
     }
 }
 
@@ -316,19 +835,20 @@ pub(super) fn convolve_windowed_ols<T: FftScalar, S: DiffusionSource>(
     inv_norm: [f64; 3],
     cached_shared_octant: Option<Arc<Vec<T>>>,
     full_dims: [u32; 2],
-    block_side: usize,
+    config: impl Into<Config>,
     source: &S,
     cache: &mut InternalBlockCache,
     cancelled: &AtomicBool,
     report: &mut dyn FnMut(f64),
 ) -> Result<(), DiffusionError> {
     check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
+    let config = config.into();
     let estimate = |bundled| {
         estimated_milestones(
             out_rect[2],
             out_rect[3],
             kernel.radius,
-            block_side,
+            config.block_side,
             kernel.shared_channels,
             bundled,
             true,
@@ -348,7 +868,7 @@ pub(super) fn convolve_windowed_ols<T: FftScalar, S: DiffusionSource>(
             inv_norm,
             cached_shared_octant.as_deref().map(Vec::as_slice),
             full_dims,
-            block_side,
+            config,
             source,
             cache,
             cancelled,
@@ -366,7 +886,7 @@ pub(super) fn convolve_windowed_ols<T: FftScalar, S: DiffusionSource>(
                     inv_norm,
                     None,
                     full_dims,
-                    block_side,
+                    config,
                     source,
                     cache,
                     cancelled,
@@ -383,7 +903,7 @@ pub(super) fn convolve_windowed_ols<T: FftScalar, S: DiffusionSource>(
             inv_norm,
             cached_shared_octant.as_deref().map(Vec::as_slice),
             full_dims,
-            block_side,
+            config,
             source,
             cache,
             cancelled,
@@ -481,12 +1001,13 @@ fn convolve_windowed_ols_bundled<T: FftScalar, S: DiffusionSource>(
     inv_norm: [f64; 3],
     cached_shared_octant: Option<&[T]>,
     full_dims: [u32; 2],
-    block_side: usize,
+    config: impl Into<Config>,
     source: &S,
     cache: &mut InternalBlockCache,
     cancelled: &AtomicBool,
     on_step: &mut dyn FnMut(),
 ) -> Result<(), DiffusionError> {
+    let config = config.into();
     let [ox, oy, ow, oh] = out_rect;
     let (ow_usize, oh_usize) = (ow as usize, oh as usize);
     assert_eq!(ow_usize.checked_mul(oh_usize), Some(out.len()));
@@ -494,47 +1015,45 @@ fn convolve_windowed_ols_bundled<T: FftScalar, S: DiffusionSource>(
         return Ok(());
     }
 
-    let b = block_side;
+    let b = config.block_side;
     let n = 2 * b;
-    let plan = FftPlan2d::<T>::new(n, n);
-    debug_assert_eq!(plan.nx, n);
-    debug_assert_eq!(plan.ny, n);
-    let spec_len = plan.half_w * plan.ny;
-
     init_unblurred_out(
         out, out_rect, full_dims, b, source, cache, cancelled, on_step,
     )?;
 
     let r = kernel.radius;
-    let k_side = 2 * r + 1;
-    let p_count = k_side.div_ceil(b);
-    let bx_count = ow_usize.div_ceil(b);
-    let by_count = oh_usize.div_ceil(b);
-    let max_w_blocks = bx_count.min(MAX_ACC_W_F32);
-    let max_h_blocks = by_count.min(MAX_ACC_H);
-    let max_hp = p_count.min(MAX_PSF_CHUNK_F32);
-    let max_x_blocks = if max_h_blocks > 1 {
-        max_w_blocks + max_hp - 1
-    } else {
-        1
-    };
+    let buf_plan = buffer_plan(
+        ow,
+        oh,
+        r,
+        config,
+        kernel.shared_channels,
+        T::IS_F32,
+        true,
+        false,
+        rayon::current_num_threads(),
+    )
+    .ok_or(DiffusionError::InvalidPlan)?;
     let h_channels = if kernel.shared_channels { 1 } else { 3 };
+    let pool_meta = InputPoolMeta::new(buf_plan, cancelled)?;
+    let mut psf = PsfRowCache::new(buf_plan, cancelled)?;
+    let plan = FftPlan2d::<T>::new(n, n);
+    debug_assert_eq!([plan.nx, plan.ny], [n, n]);
+    let spec_len = plan.half_w * plan.ny;
 
     let mut acc: [Vec<Vec<Complex<T>>>; 3] = std::array::from_fn(|_| {
-        (0..max_w_blocks * max_h_blocks)
+        (0..buf_plan.max_w_blocks * buf_plan.max_h_blocks)
             .map(|_| vec![Complex::default(); spec_len])
             .collect()
     });
-    let mut x_row: [Vec<Vec<Complex<T>>>; 3] = std::array::from_fn(|_| {
-        (0..max_x_blocks)
-            .map(|_| vec![Complex::default(); spec_len])
-            .collect()
-    });
-    let mut x_scales = vec![ScaledInput::empty(); max_x_blocks];
-    let mut acc_scales = vec![ScaledInput::empty(); max_w_blocks * max_h_blocks];
+    let mut pool = pool_meta.with_storage(
+        || std::array::from_fn::<_, 3, _>(|_| vec![Complex::<T>::default(); spec_len]),
+        ScaledInput::empty(),
+    );
+    let mut acc_scales = vec![ScaledInput::empty(); buf_plan.max_w_blocks * buf_plan.max_h_blocks];
     let mut h_specs: Vec<Vec<Vec<Complex<T>>>> = (0..h_channels)
         .map(|_| {
-            (0..max_hp)
+            (0..buf_plan.psf_slots)
                 .map(|_| vec![Complex::default(); spec_len])
                 .collect()
         })
@@ -543,6 +1062,7 @@ fn convolve_windowed_ols_bundled<T: FftScalar, S: DiffusionSource>(
     let active_in = 2 * b - 1;
     let mut source_x = vec![0_u32; active_in];
     let mut source_y = vec![0_u32; active_in];
+    let mut prepared_y: Option<(isize, (u32, u32))> = None;
 
     let keep = 1.0 - kernel.p_s;
     let p_s = kernel.p_s;
@@ -582,349 +1102,246 @@ fn convolve_windowed_ols_bundled<T: FftScalar, S: DiffusionSource>(
         }
     };
 
-    for by0_blk in (0..by_count).step_by(MAX_ACC_H) {
-        let h_blocks = (by_count - by0_blk).min(MAX_ACC_H);
-        for b0 in (0..bx_count).step_by(MAX_ACC_W_F32) {
-            let w_blocks = (bx_count - b0).min(MAX_ACC_W_F32);
-            let active_acc = h_blocks * w_blocks;
-            acc_scales[..active_acc].fill(ScaledInput::empty());
-            for acc_c in &mut acc {
-                for slot in &mut acc_c[..active_acc] {
-                    slot.fill(Complex::default());
-                }
+    for group in buf_plan.groups() {
+        let OutputGroup {
+            b0,
+            by0_blk,
+            w_blocks,
+            h_blocks,
+        } = group;
+        let active_acc = h_blocks * w_blocks;
+        acc_scales[..active_acc].fill(ScaledInput::empty());
+        for acc_c in &mut acc {
+            for slot in &mut acc_c[..active_acc] {
+                slot.fill(Complex::default());
             }
+        }
 
-            for p0 in (0..p_count).step_by(MAX_PSF_CHUNK_F32) {
-                let hp = (p_count - p0).min(MAX_PSF_CHUNK_F32);
-                let ix_min = b0 as isize - (p0 + hp - 1) as isize;
-                let x_count = w_blocks + hp - 1;
+        for row in buf_plan.psf_rows() {
+            let PsfRow { p0, hp, q } = row;
+            let ensure_y = |iy_b: isize,
+                            prepared_y: &mut Option<(isize, (u32, u32))>,
+                            source_y: &mut [u32]|
+             -> (u32, u32) {
+                if let Some((prev_iy, bounds)) = *prepared_y
+                    && prev_iy == iy_b
+                {
+                    return bounds;
+                }
+                let y_start = oy as isize + (iy_b - 1) * b as isize + r as isize + 1;
+                let mut min_y = u32::MAX;
+                let mut max_y = 0_u32;
+                for (v, slot) in source_y.iter_mut().enumerate() {
+                    let sy = reflect_index(y_start + v as isize, fh as usize) as u32;
+                    min_y = min_y.min(sy);
+                    max_y = max_y.max(sy);
+                    *slot = sy;
+                }
+                let bounds = (min_y, max_y);
+                *prepared_y = Some((iy_b, bounds));
+                bounds
+            };
 
-                let fill_y = |iy_b: isize, source_y: &mut [u32]| -> (u32, u32) {
-                    let y_start = oy as isize + (iy_b - 1) * b as isize + r as isize + 1;
-                    let mut min_y = u32::MAX;
-                    let mut max_y = 0_u32;
-                    for (v, slot) in source_y.iter_mut().enumerate() {
-                        let sy = reflect_index(y_start + v as isize, fh as usize) as u32;
-                        min_y = min_y.min(sy);
-                        max_y = max_y.max(sy);
-                        *slot = sy;
-                    }
-                    (min_y, max_y)
-                };
+            let h_offset = psf.prepare(row, |p, slot| {
+                for (hc, ch_h) in h_specs.iter_mut().enumerate() {
+                    transform_psf_partition(
+                        &plan,
+                        kernel,
+                        octant_for(hc),
+                        hc,
+                        inv_norm[hc],
+                        p,
+                        q,
+                        b,
+                        &mut ch_h[slot],
+                        &mut row_buf,
+                        cancelled,
+                    )?;
+                }
+                Ok(())
+            })?;
 
-                let prepare_psf_row = |q: usize,
-                                       h_specs: &mut [Vec<Vec<Complex<T>>>],
-                                       row_buf: &mut [Complex<T>]|
-                 -> Result<(), DiffusionError> {
-                    for (hc, ch_h) in h_specs.iter_mut().enumerate() {
-                        for (s, h_spec) in ch_h[..hp].iter_mut().enumerate() {
-                            transform_psf_partition(
-                                &plan,
-                                kernel,
-                                octant_for(hc),
-                                hc,
-                                inv_norm[hc],
-                                p0 + s,
-                                q,
-                                b,
-                                h_spec,
-                                row_buf,
-                                cancelled,
-                            )?;
-                        }
-                    }
-                    Ok(())
-                };
-
-                let transform_x_all = |ix_b: isize,
-                                       (min_y, max_y): (u32, u32),
-                                       source_x: &mut [u32],
-                                       source_y: &[u32],
-                                       dst_specs: [&mut [Complex<T>]; 3],
-                                       row_buf: &mut [Complex<T>],
-                                       cache: &mut InternalBlockCache|
-                 -> Result<ScaledInput, DiffusionError> {
-                    let x_start = ox as isize + (ix_b - 1) * b as isize + r as isize + 1;
-                    let mut min_x = u32::MAX;
-                    let mut max_x = 0_u32;
-                    for (u, slot) in source_x.iter_mut().enumerate() {
-                        let sx = reflect_index(x_start + u as isize, fw as usize) as u32;
-                        min_x = min_x.min(sx);
-                        max_x = max_x.max(sx);
-                        *slot = sx;
-                    }
-                    let span_w = max_x - min_x + 1;
-                    let sx_ref: &[u32] = source_x;
-                    if source.is_expensive() {
-                        let window = cache.prepare_window(
-                            [min_x, min_y, span_w, max_y - min_y + 1],
-                            full_dims,
-                            source,
-                            cancelled,
-                        )?;
-                        let range = (min_y..=max_y)
-                            .into_par_iter()
-                            .try_fold(InputRange::new, |mut range, sy| {
-                                check_cancelled(cancelled)
-                                    .map_err(|_| DiffusionError::Cancelled)?;
-                                for sx in min_x..=max_x {
-                                    range.include(window.sample(sx, sy));
-                                }
-                                Ok::<_, DiffusionError>(range)
-                            })
-                            .try_reduce(InputRange::new, |a, b| Ok(a.merge(b)))?;
-                        let scale = range.scales()?;
-                        for (c, dst_spec) in dst_specs.into_iter().enumerate() {
-                            if scale[c] == 0.0 {
-                                dst_spec.fill(Complex::default());
-                                continue;
+            let transform_x_all = |ix_b: isize,
+                                   iy_b: isize,
+                                   (min_y, max_y): (u32, u32),
+                                   source_x: &mut [u32],
+                                   source_y: &[u32],
+                                   dst_specs: [&mut [Complex<T>]; 3],
+                                   row_buf: &mut [Complex<T>],
+                                   cache: &mut InternalBlockCache|
+             -> Result<ScaledInput, DiffusionError> {
+                #[cfg(not(test))]
+                let _ = iy_b;
+                let x_start = ox as isize + (ix_b - 1) * b as isize + r as isize + 1;
+                let mut min_x = u32::MAX;
+                let mut max_x = 0_u32;
+                for (u, slot) in source_x.iter_mut().enumerate() {
+                    let sx = reflect_index(x_start + u as isize, fw as usize) as u32;
+                    min_x = min_x.min(sx);
+                    max_x = max_x.max(sx);
+                    *slot = sx;
+                }
+                let span_w = max_x - min_x + 1;
+                let sx_ref: &[u32] = source_x;
+                let res = if source.is_expensive() {
+                    let window = cache.prepare_window(
+                        [min_x, min_y, span_w, max_y - min_y + 1],
+                        full_dims,
+                        source,
+                        cancelled,
+                    )?;
+                    let range = (min_y..=max_y)
+                        .into_par_iter()
+                        .try_fold(InputRange::new, |mut range, sy| {
+                            check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
+                            for sx in min_x..=max_x {
+                                range.include(window.sample(sx, sy));
                             }
-                            let inv_s = 1.0 / scale[c];
-                            forward_real_block(
-                                &plan,
-                                active_in,
-                                dst_spec,
-                                row_buf,
-                                cancelled,
-                                |y, row| {
-                                    let sy = source_y[y];
-                                    for (dst, &sx) in row[..active_in].iter_mut().zip(sx_ref) {
-                                        *dst = T::cast_f64(window.sample(sx, sy)[c] * inv_s);
-                                    }
-                                    row[active_in..].fill(T::zero_val());
-                                },
-                            )?;
-                        }
-                        Ok(ScaledInput { range, scale })
-                    } else {
-                        forward_real_block_rgb(
-                            &plan, active_in, dst_specs, min_x, span_w, sx_ref, source_y, source,
-                            cancelled,
-                        )
-                    }
-                };
-
-                let accumulate_block_into_row = |acc: &mut [Vec<Vec<Complex<T>>>; 3],
-                                                 acc_scales: &mut [ScaledInput],
-                                                 row_offset: usize,
-                                                 x_spec: [&[Complex<T>]; 3],
-                                                 x_scale: ScaledInput,
-                                                 ix_b: isize,
-                                                 h_specs: &[Vec<Vec<Complex<T>>>]|
-                 -> Result<(), DiffusionError> {
-                    for c in 0..3 {
-                        let xs = x_scale.scale[c];
-                        if xs == 0.0 {
+                            Ok::<_, DiffusionError>(range)
+                        })
+                        .try_reduce(InputRange::new, |a, b| Ok(a.merge(b)))?;
+                    let scale = range.scales()?;
+                    for (c, dst_spec) in dst_specs.into_iter().enumerate() {
+                        if scale[c] == 0.0 {
+                            dst_spec.fill(Complex::default());
                             continue;
                         }
-                        let hc = if kernel.shared_channels { 0 } else { c };
-                        for (slot, acc_slot) in acc[c][row_offset..row_offset + w_blocks]
-                            .iter_mut()
-                            .enumerate()
-                        {
-                            let p_signed = (b0 + slot) as isize - ix_b;
-                            if p_signed >= p0 as isize && p_signed < (p0 + hp) as isize {
-                                let target = &mut acc_scales[row_offset + slot];
-                                target.range.min[c] = target.range.min[c].min(x_scale.range.min[c]);
-                                target.range.max[c] = target.range.max[c].max(x_scale.range.max[c]);
-                                if target.range.min[c] / target.range.max[c] < MIN_F32_RATIO {
-                                    return Err(DiffusionError::F32Range);
+                        let inv_s = 1.0 / scale[c];
+                        forward_real_block(
+                            &plan,
+                            active_in,
+                            dst_spec,
+                            row_buf,
+                            cancelled,
+                            |y, row| {
+                                let sy = source_y[y];
+                                for (dst, &sx) in row[..active_in].iter_mut().zip(sx_ref) {
+                                    *dst = T::cast_f64(window.sample(sx, sy)[c] * inv_s);
                                 }
-                                let scale = &mut target.scale[c];
-                                if *scale == 0.0 {
-                                    *scale = xs;
-                                } else if xs > *scale {
-                                    rescale_spectrum(acc_slot, *scale / xs, cancelled)?;
-                                    *scale = xs;
-                                }
-                                let ratio = xs / *scale;
-                                if ratio < MIN_F32_RATIO {
-                                    return Err(DiffusionError::F32Range);
-                                }
-                                let h = &h_specs[hc][(p_signed - p0 as isize) as usize];
-                                accumulate_spectrum_scaled(
-                                    acc_slot,
-                                    x_spec[c],
-                                    h,
-                                    T::cast_f64(ratio),
-                                    cancelled,
-                                )?;
+                                row[active_in..].fill(T::zero_val());
+                            },
+                        )?;
+                    }
+                    Ok(ScaledInput { range, scale })
+                } else {
+                    forward_real_block_rgb(
+                        &plan, active_in, dst_specs, min_x, span_w, sx_ref, source_y, source,
+                        cancelled,
+                    )
+                }?;
+                #[cfg(test)]
+                for (c, &s) in res.scale.iter().enumerate() {
+                    if s != 0.0 {
+                        super::record_ols_input_fft(ix_b, iy_b, c, T::IS_F32);
+                    }
+                }
+                Ok(res)
+            };
+
+            for ((ix_b, iy_b), target) in group.inputs(row) {
+                let (x_spec, x_scale) =
+                    pool.get_or_fill((ix_b, iy_b), cancelled, |[xr, xg, xb]| {
+                        let y_bounds = ensure_y(iy_b, &mut prepared_y, &mut source_y);
+                        transform_x_all(
+                            ix_b,
+                            iy_b,
+                            y_bounds,
+                            &mut source_x,
+                            &source_y,
+                            [xr, xg, xb],
+                            &mut row_buf,
+                            cache,
+                        )
+                    })?;
+                let row_offset = target * w_blocks;
+                for c in 0..3 {
+                    let xs = x_scale.scale[c];
+                    if xs == 0.0 {
+                        continue;
+                    }
+                    let hc = if kernel.shared_channels { 0 } else { c };
+                    for (slot, acc_slot) in acc[c][row_offset..row_offset + w_blocks]
+                        .iter_mut()
+                        .enumerate()
+                    {
+                        let p_signed = (b0 + slot) as isize - ix_b;
+                        if p_signed >= p0 as isize && p_signed < (p0 + hp) as isize {
+                            let target = &mut acc_scales[row_offset + slot];
+                            target.range.min[c] = target.range.min[c].min(x_scale.range.min[c]);
+                            target.range.max[c] = target.range.max[c].max(x_scale.range.max[c]);
+                            if target.range.min[c] / target.range.max[c] < MIN_F32_RATIO {
+                                return Err(DiffusionError::F32Range);
+                            }
+                            let scale = &mut target.scale[c];
+                            if *scale == 0.0 {
+                                *scale = xs;
+                            } else if xs > *scale {
+                                rescale_spectrum(acc_slot, *scale / xs, cancelled)?;
+                                *scale = xs;
+                            }
+                            let ratio = xs / *scale;
+                            if ratio < MIN_F32_RATIO {
+                                return Err(DiffusionError::F32Range);
+                            }
+                            let h = &h_specs[hc][h_offset + (p_signed - p0 as isize) as usize];
+                            accumulate_spectrum_scaled(
+                                acc_slot,
+                                &x_spec[c],
+                                h,
+                                T::cast_f64(ratio),
+                                cancelled,
+                            )?;
+                        }
+                    }
+                }
+            }
+            on_step();
+        }
+
+        for (c, acc_c) in acc.iter_mut().enumerate() {
+            for by_rel in 0..h_blocks {
+                let by = by0_blk + by_rel;
+                let out_by0 = by * b;
+                let bh = (oh_usize - out_by0).min(b);
+                for slot in 0..w_blocks {
+                    let bx = b0 + slot;
+                    let out_bx0 = bx * b;
+                    let bw = (ow_usize - out_bx0).min(b);
+                    let i = by_rel * w_blocks + slot;
+                    let scale_c = acc_scales[i].scale[c];
+                    if scale_c == 0.0 {
+                        check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
+                        for dy in 0..bh {
+                            let row = &mut out[(out_by0 + dy) * ow_usize..][out_bx0..out_bx0 + bw];
+                            for dst in row {
+                                dst[c] *= keep;
                             }
                         }
-                    }
-                    Ok(())
-                };
-
-                if h_blocks == 1 {
-                    for q in 0..p_count {
-                        prepare_psf_row(q, &mut h_specs, &mut row_buf)?;
-                        let y_bounds = fill_y(by0_blk as isize - q as isize, &mut source_y);
-                        for idx in 0..x_count {
-                            let ix_b = ix_min + idx as isize;
-                            let [xr, xg, xb] = &mut x_row;
-                            let block_scale = transform_x_all(
-                                ix_b,
-                                y_bounds,
-                                &mut source_x,
-                                &source_y,
-                                [&mut xr[0], &mut xg[0], &mut xb[0]],
-                                &mut row_buf,
-                                cache,
-                            )?;
-                            accumulate_block_into_row(
-                                &mut acc,
-                                &mut acc_scales,
-                                0,
-                                [&x_row[0][0], &x_row[1][0], &x_row[2][0]],
-                                block_scale,
-                                ix_b,
-                                &h_specs,
-                            )?;
-                        }
-                        on_step();
-                    }
-                } else {
-                    debug_assert_eq!(h_blocks, 2);
-                    // q = 0: prepare PSF row 0 once, accumulate `by_rel = 1` using `x_row[0]`,
-                    // then populate `x_row[0..x_count]` with `by_rel = 0` for reuse at `q = 1`.
-                    prepare_psf_row(0, &mut h_specs, &mut row_buf)?;
-                    let y_bounds_1 = fill_y(by0_blk as isize + 1, &mut source_y);
-                    for idx in 0..x_count {
-                        let ix_b = ix_min + idx as isize;
-                        let [xr, xg, xb] = &mut x_row;
-                        let block_scale = transform_x_all(
-                            ix_b,
-                            y_bounds_1,
-                            &mut source_x,
-                            &source_y,
-                            [&mut xr[0], &mut xg[0], &mut xb[0]],
-                            &mut row_buf,
-                            cache,
-                        )?;
-                        accumulate_block_into_row(
-                            &mut acc,
-                            &mut acc_scales,
-                            w_blocks,
-                            [&x_row[0][0], &x_row[1][0], &x_row[2][0]],
-                            block_scale,
-                            ix_b,
-                            &h_specs,
-                        )?;
-                    }
-
-                    let y_bounds_0 = fill_y(by0_blk as isize, &mut source_y);
-                    for (idx, scale_slot) in x_scales[..x_count].iter_mut().enumerate() {
-                        let ix_b = ix_min + idx as isize;
-                        let [xr, xg, xb] = &mut x_row;
-                        let block_scale = transform_x_all(
-                            ix_b,
-                            y_bounds_0,
-                            &mut source_x,
-                            &source_y,
-                            [&mut xr[idx], &mut xg[idx], &mut xb[idx]],
-                            &mut row_buf,
-                            cache,
-                        )?;
-                        *scale_slot = block_scale;
-                        accumulate_block_into_row(
-                            &mut acc,
-                            &mut acc_scales,
-                            0,
-                            [&x_row[0][idx], &x_row[1][idx], &x_row[2][idx]],
-                            block_scale,
-                            ix_b,
-                            &h_specs,
+                    } else {
+                        inverse_real_block_blend(
+                            &plan,
+                            &mut acc_c[i],
+                            b - 1,
+                            b - 1,
+                            out,
+                            ow_usize,
+                            out_bx0,
+                            out_by0,
+                            bw,
+                            bh,
+                            c,
+                            keep,
+                            p_s * scale_c * plan.inv_scale,
+                            cancelled,
                         )?;
                     }
                     on_step();
-
-                    // q >= 1: prepare PSF row `q` once; reuse `x_row[idx]` for `by_rel = 1`,
-                    // then overwrite `x_row[idx]` with `by0 - q` for `by_rel = 0`.
-                    for q in 1..p_count {
-                        prepare_psf_row(q, &mut h_specs, &mut row_buf)?;
-                        let y_bounds_new = fill_y(by0_blk as isize - q as isize, &mut source_y);
-                        for (idx, scale_slot) in x_scales[..x_count].iter_mut().enumerate() {
-                            let ix_b = ix_min + idx as isize;
-                            accumulate_block_into_row(
-                                &mut acc,
-                                &mut acc_scales,
-                                w_blocks,
-                                [&x_row[0][idx], &x_row[1][idx], &x_row[2][idx]],
-                                *scale_slot,
-                                ix_b,
-                                &h_specs,
-                            )?;
-                            let [xr, xg, xb] = &mut x_row;
-                            let block_scale = transform_x_all(
-                                ix_b,
-                                y_bounds_new,
-                                &mut source_x,
-                                &source_y,
-                                [&mut xr[idx], &mut xg[idx], &mut xb[idx]],
-                                &mut row_buf,
-                                cache,
-                            )?;
-                            *scale_slot = block_scale;
-                            accumulate_block_into_row(
-                                &mut acc,
-                                &mut acc_scales,
-                                0,
-                                [&x_row[0][idx], &x_row[1][idx], &x_row[2][idx]],
-                                block_scale,
-                                ix_b,
-                                &h_specs,
-                            )?;
-                        }
-                        on_step();
-                    }
-                }
-            }
-
-            for (c, acc_c) in acc.iter_mut().enumerate() {
-                for by_rel in 0..h_blocks {
-                    let by = by0_blk + by_rel;
-                    let out_by0 = by * b;
-                    let bh = (oh_usize - out_by0).min(b);
-                    for slot in 0..w_blocks {
-                        let bx = b0 + slot;
-                        let out_bx0 = bx * b;
-                        let bw = (ow_usize - out_bx0).min(b);
-                        let i = by_rel * w_blocks + slot;
-                        let scale_c = acc_scales[i].scale[c];
-                        if scale_c == 0.0 {
-                            check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
-                            for dy in 0..bh {
-                                let row =
-                                    &mut out[(out_by0 + dy) * ow_usize..][out_bx0..out_bx0 + bw];
-                                for dst in row {
-                                    dst[c] *= keep;
-                                }
-                            }
-                        } else {
-                            inverse_real_block_blend(
-                                &plan,
-                                &mut acc_c[i],
-                                b - 1,
-                                b - 1,
-                                out,
-                                ow_usize,
-                                out_bx0,
-                                out_by0,
-                                bw,
-                                bh,
-                                c,
-                                keep,
-                                p_s * scale_c * plan.inv_scale,
-                                cancelled,
-                            )?;
-                        }
-                        on_step();
-                    }
                 }
             }
         }
     }
 
+    pool.finish_channel();
     check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)
 }
 
@@ -937,12 +1354,14 @@ fn convolve_windowed_ols_sequential<T: FftScalar, S: DiffusionSource>(
     inv_norm: [f64; 3],
     cached_shared_octant: Option<&[T]>,
     full_dims: [u32; 2],
-    block_side: usize,
+    config: impl Into<Config>,
     source: &S,
     cache: &mut InternalBlockCache,
     cancelled: &AtomicBool,
     on_step: &mut dyn FnMut(),
 ) -> Result<(), DiffusionError> {
+    let config = config.into();
+    let block_side = config.block_side;
     let [_, _, ow, oh] = out_rect;
     let dims = [ow as usize, oh as usize];
     assert_eq!(dims[0].checked_mul(dims[1]), Some(out.len()));
@@ -960,7 +1379,7 @@ fn convolve_windowed_ols_sequential<T: FftScalar, S: DiffusionSource>(
         kernel,
         inv_norm,
         cached_shared_octant,
-        block_side,
+        config,
         WindowedOlsInput {
             out_rect,
             full_dims,
@@ -978,6 +1397,7 @@ fn convolve_windowed_ols_sequential<T: FftScalar, S: DiffusionSource>(
 }
 
 trait SequentialOlsInput<T: FftScalar> {
+    const IN_PLACE: bool;
     fn prepare_channel(
         &mut self,
         c: usize,
@@ -1011,6 +1431,8 @@ struct WindowedOlsInput<'a, S> {
 }
 
 impl<T: FftScalar, S: DiffusionSource> SequentialOlsInput<T> for WindowedOlsInput<'_, S> {
+    const IN_PLACE: bool = false;
+
     fn prepare_channel(
         &mut self,
         _c: usize,
@@ -1101,6 +1523,8 @@ struct InPlaceOlsInput {
 }
 
 impl<T: FftScalar> SequentialOlsInput<T> for InPlaceOlsInput {
+    const IN_PLACE: bool = true;
+
     fn prepare_channel(
         &mut self,
         c: usize,
@@ -1191,36 +1615,54 @@ fn sample_coord(coord: isize, len: usize, neg_reflect: bool, pos_reflect: bool) 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn prepare_psf_row<T: FftScalar>(
-    plan: &FftPlan2d<T>,
-    kernel: &DiffusionKernel,
-    octant: Option<&[T]>,
-    c: usize,
-    inv_norm: f64,
-    p0: usize,
-    q: usize,
-    b: usize,
-    h_specs: &mut [Vec<Complex<T>>],
-    row_buf: &mut [Complex<T>],
-    cancelled: &AtomicBool,
-) -> Result<(), DiffusionError> {
-    for (s, h_spec) in h_specs.iter_mut().enumerate() {
-        transform_psf_partition(
-            plan,
-            kernel,
-            octant,
-            c,
-            inv_norm,
-            p0 + s,
-            q,
-            b,
-            h_spec,
-            row_buf,
-            cancelled,
-        )?;
+struct PsfRowCache {
+    stride: usize,
+    ready: Vec<bool>,
+}
+
+impl PsfRowCache {
+    fn new(plan: OlsBufferPlan, cancelled: &AtomicBool) -> Result<Self, DiffusionError> {
+        let slots = if plan.full_psf_cache {
+            plan.psf_slots
+        } else {
+            0
+        };
+        Ok(Self {
+            stride: plan.traversal.p,
+            ready: reserved(slots, false, cancelled)?,
+        })
     }
-    Ok(())
+
+    fn reset_channel(&mut self, shared: bool) {
+        if !shared {
+            self.ready.fill(false);
+        }
+    }
+
+    /// A rolling row always starts at zero and never retains ready bits.
+    /// A bundled slot becomes ready only after all its channels succeed.
+    fn prepare(
+        &mut self,
+        row: PsfRow,
+        mut transform: impl FnMut(usize, usize) -> Result<(), DiffusionError>,
+    ) -> Result<usize, DiffusionError> {
+        let offset = if self.ready.is_empty() {
+            0
+        } else {
+            row.q * self.stride + row.p0
+        };
+        for s in 0..row.hp {
+            let slot = offset + s;
+            let ready = self.ready.get_mut(slot);
+            if !matches!(ready, Some(true)) {
+                transform(row.p0 + s, slot)?;
+                if let Some(bit) = ready {
+                    *bit = true;
+                }
+            }
+        }
+        Ok(offset)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1230,34 +1672,35 @@ fn convolve_ols_sequential<T: FftScalar, I: SequentialOlsInput<T>>(
     kernel: &DiffusionKernel,
     inv_norm: [f64; 3],
     cached_shared_octant: Option<&[T]>,
-    b: usize,
+    config: Config,
     mut input: I,
     cancelled: &AtomicBool,
     on_step: &mut dyn FnMut(),
 ) -> Result<(), DiffusionError> {
-    const _: () = assert!(MAX_ACC_H == 2, "sequential OLS ring requires MAX_ACC_H = 2");
-
+    let b = config.block_side;
     let n = 2 * b;
+    let buf_plan = buffer_plan(
+        width as u32,
+        height as u32,
+        kernel.radius,
+        config,
+        kernel.shared_channels,
+        T::IS_F32,
+        false,
+        I::IN_PLACE,
+        rayon::current_num_threads(),
+    )
+    .ok_or(DiffusionError::InvalidPlan)?;
+    let pool_meta = InputPoolMeta::new(buf_plan, cancelled)?;
+    let mut psf = PsfRowCache::new(buf_plan, cancelled)?;
     let plan = FftPlan2d::<T>::new(n, n);
     debug_assert_eq!([plan.nx, plan.ny], [n, n]);
     let spec_len = plan.half_w * plan.ny;
 
-    let p_count = (2 * kernel.radius + 1).div_ceil(b);
-    let bx_count = width.div_ceil(b);
-    let by_count = height.div_ceil(b);
-    let max_w_blocks = bx_count.min(MAX_ACC_W);
-    let max_h_blocks = by_count.min(MAX_ACC_H);
-    let max_hp = p_count.min(MAX_PSF_CHUNK_F64);
-    let max_x_blocks = if max_h_blocks > 1 {
-        max_w_blocks + max_hp - 1
-    } else {
-        1
-    };
-
     let spectra = |count| vec![vec![Complex::default(); spec_len]; count];
-    let mut acc = spectra(max_w_blocks * max_h_blocks);
-    let mut x_row = spectra(max_x_blocks);
-    let mut h_specs = spectra(max_hp);
+    let mut acc = spectra(buf_plan.max_w_blocks * buf_plan.max_h_blocks);
+    let mut pool = pool_meta.with_storage(|| vec![Complex::<T>::default(); spec_len], ());
+    let mut h_specs = spectra(buf_plan.psf_slots);
     let mut row_buf = vec![Complex::default(); n * plan.half_w];
     let keep = 1.0 - kernel.p_s;
 
@@ -1280,6 +1723,9 @@ fn convolve_ols_sequential<T: FftScalar, I: SequentialOlsInput<T>>(
 
     for c in 0..3 {
         check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)?;
+        pool.reset_channel();
+        psf.reset_channel(kernel.shared_channels);
+        let mut prepared_y: Option<isize> = None;
         let ch_scale = input.prepare_channel(c, out, cancelled)?;
         let p_s_scaled = kernel.p_s * ch_scale * plan.inv_scale;
         let psf_c = if kernel.shared_channels { 0 } else { c };
@@ -1299,119 +1745,85 @@ fn convolve_ols_sequential<T: FftScalar, I: SequentialOlsInput<T>>(
             .or(shared_octant.as_deref())
             .or(owned_octant.as_deref());
 
-        for by0_blk in (0..by_count).step_by(MAX_ACC_H) {
-            let h_blocks = (by_count - by0_blk).min(MAX_ACC_H);
-            for b0 in (0..bx_count).step_by(MAX_ACC_W) {
-                let w_blocks = (bx_count - b0).min(MAX_ACC_W);
-                let (acc_0, acc_1) = acc[..h_blocks * w_blocks].split_at_mut(w_blocks);
-                for slot in acc_0.iter_mut().chain(acc_1.iter_mut()) {
-                    slot.fill(Complex::default());
-                }
-
-                for p0 in (0..p_count).step_by(MAX_PSF_CHUNK_F64) {
-                    let hp = (p_count - p0).min(MAX_PSF_CHUNK_F64);
-                    let ix_min = b0 as isize - (p0 + hp - 1) as isize;
-                    let x_count = w_blocks + hp - 1;
-                    let h_specs = &mut h_specs[..hp];
-
-                    let accumulate_into_row = |acc_row: &mut [Vec<Complex<T>>],
-                                               x_spec: &[Complex<T>],
-                                               ix_b: isize,
-                                               h_specs: &[Vec<Complex<T>>]|
-                     -> Result<(), DiffusionError> {
-                        for (slot, acc_slot) in acc_row.iter_mut().enumerate() {
-                            let p_signed = (b0 + slot) as isize - ix_b;
-                            if p_signed >= p0 as isize && p_signed < (p0 + hp) as isize {
-                                let h = &h_specs[(p_signed - p0 as isize) as usize];
-                                accumulate_spectrum(acc_slot, x_spec, h, cancelled)?;
-                            }
+        for group in buf_plan.groups() {
+            let OutputGroup {
+                b0,
+                by0_blk,
+                w_blocks,
+                h_blocks,
+            } = group;
+            for slot in &mut acc[..h_blocks * w_blocks] {
+                slot.fill(Complex::default());
+            }
+            for row in buf_plan.psf_rows() {
+                let PsfRow { p0, hp, q } = row;
+                let h_offset = psf.prepare(row, |p, slot| {
+                    transform_psf_partition(
+                        &plan,
+                        kernel,
+                        octant,
+                        psf_c,
+                        inv_norm[psf_c],
+                        p,
+                        q,
+                        b,
+                        &mut h_specs[slot],
+                        &mut row_buf,
+                        cancelled,
+                    )
+                })?;
+                let h_slice = &h_specs[h_offset..h_offset + hp];
+                for ((ix_b, iy_b), target) in group.inputs(row) {
+                    let (x_spec, ()) = pool.get_or_fill((ix_b, iy_b), cancelled, |dst| {
+                        if prepared_y != Some(iy_b) {
+                            input.prepare_y(iy_b);
+                            prepared_y = Some(iy_b);
                         }
-                        Ok(())
-                    };
-
-                    for q in 0..p_count {
-                        prepare_psf_row(
-                            &plan,
-                            kernel,
-                            octant,
-                            psf_c,
-                            inv_norm[psf_c],
-                            p0,
-                            q,
-                            b,
-                            h_specs,
-                            &mut row_buf,
-                            cancelled,
-                        )?;
-                        if h_blocks == 2 && q == 0 {
-                            // The lower output row needs one extra input row to start the ring.
-                            input.prepare_y(by0_blk as isize + 1);
-                            for idx in 0..x_count {
-                                let ix_b = ix_min + idx as isize;
-                                let x_spec = &mut x_row[0];
-                                input.transform_block(
-                                    &plan,
-                                    c,
-                                    ix_b,
-                                    x_spec,
-                                    &mut row_buf,
-                                    cancelled,
-                                )?;
-                                accumulate_into_row(acc_1, x_spec, ix_b, h_specs)?;
-                            }
+                        #[cfg(test)]
+                        super::record_ols_input_fft(ix_b, iy_b, c, T::IS_F32);
+                        input.transform_block(&plan, c, ix_b, dst, &mut row_buf, cancelled)
+                    })?;
+                    let offset = target * w_blocks;
+                    for (slot, acc_slot) in acc[offset..offset + w_blocks].iter_mut().enumerate() {
+                        let p_signed = (b0 + slot) as isize - ix_b;
+                        if p_signed >= p0 as isize && p_signed < (p0 + hp) as isize {
+                            let h = &h_slice[(p_signed - p0 as isize) as usize];
+                            accumulate_spectrum(acc_slot, x_spec, h, cancelled)?;
                         }
-
-                        input.prepare_y(by0_blk as isize - q as isize);
-                        for idx in 0..x_count {
-                            let ix_b = ix_min + idx as isize;
-                            let x_spec = &mut x_row[if h_blocks == 1 { 0 } else { idx }];
-                            if h_blocks == 2 && q > 0 {
-                                // Use the previous input row for the lower output before replacing it.
-                                accumulate_into_row(acc_1, x_spec, ix_b, h_specs)?;
-                            }
-                            input.transform_block(
-                                &plan,
-                                c,
-                                ix_b,
-                                x_spec,
-                                &mut row_buf,
-                                cancelled,
-                            )?;
-                            accumulate_into_row(acc_0, x_spec, ix_b, h_specs)?;
-                        }
-                        on_step();
                     }
                 }
+                on_step();
+            }
 
-                for by_rel in 0..h_blocks {
-                    let by = by0_blk + by_rel;
-                    let out_by0 = by * b;
-                    let bh = (height - out_by0).min(b);
-                    for slot in 0..w_blocks {
-                        let bx = b0 + slot;
-                        let out_bx0 = bx * b;
-                        let bw = (width - out_bx0).min(b);
-                        inverse_real_block_blend(
-                            &plan,
-                            &mut acc[by_rel * w_blocks + slot],
-                            b - 1,
-                            b - 1,
-                            out,
-                            width,
-                            out_bx0,
-                            out_by0,
-                            bw,
-                            bh,
-                            c,
-                            keep,
-                            p_s_scaled,
-                            cancelled,
-                        )?;
-                        on_step();
-                    }
+            for by_rel in 0..h_blocks {
+                let by = by0_blk + by_rel;
+                let out_by0 = by * b;
+                let bh = (height - out_by0).min(b);
+                for slot in 0..w_blocks {
+                    let bx = b0 + slot;
+                    let out_bx0 = bx * b;
+                    let bw = (width - out_bx0).min(b);
+                    inverse_real_block_blend(
+                        &plan,
+                        &mut acc[by_rel * w_blocks + slot],
+                        b - 1,
+                        b - 1,
+                        out,
+                        width,
+                        out_bx0,
+                        out_by0,
+                        bw,
+                        bh,
+                        c,
+                        keep,
+                        p_s_scaled,
+                        cancelled,
+                    )?;
+                    on_step();
                 }
             }
         }
+        pool.finish_channel();
     }
 
     check_cancelled(cancelled).map_err(|_| DiffusionError::Cancelled)
@@ -1427,11 +1839,13 @@ pub(super) fn apply_in_place_ols<T: FftScalar>(
     kernel: &DiffusionKernel,
     inv_norm: [f64; 3],
     reflect: BoundaryReflect,
-    block_side: usize,
+    config: impl Into<Config>,
     cancelled: &AtomicBool,
     report: &mut dyn FnMut(f64),
 ) -> Option<()> {
     check_cancelled(cancelled).ok()?;
+    let config = config.into();
+    let block_side = config.block_side;
     let active_in = 2 * block_side - 1;
     let estimate = estimated_milestones(
         width as u32,
@@ -1448,7 +1862,7 @@ pub(super) fn apply_in_place_ols<T: FftScalar>(
         kernel,
         inv_norm,
         None,
-        block_side,
+        config,
         InPlaceOlsInput {
             width,
             height,
@@ -1499,6 +1913,8 @@ fn transform_psf_partition<T: FftScalar>(
 ) -> Result<(), DiffusionError> {
     let r = kernel.radius;
     let k_side = 2 * r + 1;
+    #[cfg(test)]
+    super::record_ols_psf_fft(p, q, c, T::IS_F32);
     let dx0 = -(r as isize) + (p * b) as isize;
     let dy0 = -(r as isize) + (q * b) as isize;
     let pw = b.min(k_side - p * b);
@@ -1855,6 +2271,8 @@ fn inverse_real_block_blend<T: FftScalar>(
     let nx = plan.nx;
     let ny = plan.ny;
     let half_w = plan.half_w;
+    #[cfg(test)]
+    super::record_ols_inv_fft(out_bx0 / (nx / 2), out_by0 / (ny / 2), c, T::IS_F32);
     let col_scratch = plan.col_inv.get_inplace_scratch_len();
     let row_scratch = plan.row_inv.get_scratch_len();
     let last = half_w - 1;
@@ -1923,6 +2341,11 @@ mod tests {
     };
     use std::{io, sync::atomic::Ordering::Relaxed};
 
+    const ROOMY: Config = Config {
+        block_side: DEFAULT_OLS_BLOCK,
+        limit: u64::MAX,
+    };
+
     const BLOCK: usize = 8;
     const RADIUS: usize = 13;
     const DIMS: [u32; 2] = [27, 19];
@@ -1960,6 +2383,10 @@ mod tests {
     }
 
     fn kernel(warmth: f64) -> DiffusionKernel {
+        kernel_with_radius(warmth, RADIUS)
+    }
+
+    fn kernel_with_radius(warmth: f64, radius: usize) -> DiffusionKernel {
         DiffusionKernel::new_subset(
             DiffusionFilterSettings {
                 enabled: true,
@@ -1969,7 +2396,7 @@ mod tests {
                 halo_warmth: warmth,
             },
             40.0,
-            RADIUS,
+            radius,
             DiffusionKernel::ALL_TERMS_MASK,
         )
         .unwrap()
@@ -1993,6 +2420,83 @@ mod tests {
         assert_eq!(left.len(), right.len());
         for (a, b) in left.iter().zip(right) {
             assert_eq!(a.map(f64::to_bits), b.map(f64::to_bits));
+        }
+    }
+
+    #[test]
+    fn single_partition_transforms_each_distinct_psf_once() {
+        use super::super::OLS_PSF_FFTS;
+        let [w, h] = DIMS;
+        let src = pixels();
+        let cancel = AtomicBool::new(false);
+        let source = TestSource {
+            pixels: &src,
+            width: w,
+            expensive: false,
+            fail: AtomicBool::new(false),
+        };
+        for (warmth, expected) in [(0.0, 1), (0.6, 3)] {
+            let kernel = kernel_with_radius(warmth, BLOCK / 2 - 1);
+            let norm = kernel.normalization::<3>(&cancel).unwrap();
+            let mut reference = src.clone();
+            let mut progress = Vec::new();
+            OLS_PSF_FFTS.set(0);
+            apply_in_place_ols::<f64>(
+                &mut reference,
+                w as usize,
+                h as usize,
+                &kernel,
+                norm,
+                BoundaryReflect::ALL,
+                BLOCK,
+                &cancel,
+                &mut |v| progress.push(v),
+            )
+            .unwrap();
+            super::super::assert_normalized_progress(&progress);
+            assert_eq!(OLS_PSF_FFTS.get(), expected);
+            let mut out = vec![[0.0; 3]; src.len()];
+            OLS_PSF_FFTS.set(0);
+            convolve_windowed_ols::<f64, _>(
+                &mut out,
+                [0, 0, w, h],
+                &kernel,
+                norm,
+                None,
+                DIMS,
+                BLOCK,
+                &source,
+                &mut InternalBlockCache::default(),
+                &cancel,
+                &mut |_| {},
+            )
+            .unwrap();
+            assert_eq!(OLS_PSF_FFTS.get(), expected);
+            assert_same_bits(&reference, &out);
+            OLS_PSF_FFTS.set(0);
+            convolve_windowed_ols::<f32, _>(
+                &mut out,
+                [0, 0, w, h],
+                &kernel,
+                norm,
+                None,
+                DIMS,
+                BLOCK,
+                &source,
+                &mut InternalBlockCache::default(),
+                &cancel,
+                &mut |_| {},
+            )
+            .unwrap();
+            assert_eq!(OLS_PSF_FFTS.get(), expected);
+            let error = reference
+                .iter()
+                .flatten()
+                .zip(out.iter().flatten())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            eprintln!("single partition warmth={warmth} f32 vs f64 max_abs={error:e}");
+            assert!(error < 1e-5);
         }
     }
 
@@ -2040,6 +2544,22 @@ mod tests {
             assert!(matches!(attempt, Err(DiffusionError::F32Range)));
             assert!(attempt_milestones > 0);
 
+            // Force the bundled pass and the sequential retry to share a
+            // cap that covers the larger base peak but not both expanded plans.
+            let mut config = Config {
+                block_side: 16,
+                limit: 0,
+            };
+            config.limit =
+                config.working_bytes(33, 35, kernel.radius, kernel.shared_channels, true);
+            assert_eq!(
+                config.working_bytes(33, 35, kernel.radius, kernel.shared_channels, true),
+                config.limit
+            );
+            assert!(
+                Config::from(16).working_bytes(33, 35, kernel.radius, kernel.shared_channels, true)
+                    > config.limit
+            );
             let retry = |out: &mut [Channels], report: &mut dyn FnMut(f64)| {
                 convolve_windowed_ols::<f32, _>(
                     out,
@@ -2048,7 +2568,7 @@ mod tests {
                     norm,
                     None,
                     dims,
-                    16,
+                    config,
                     &source,
                     &mut InternalBlockCache::default(),
                     &cancelled,
@@ -2322,5 +2842,819 @@ mod tests {
             .is_none()
         );
         assert_same_bits(&in_place, &pixels());
+    }
+
+    #[test]
+    fn traversal_orders_tail_groups_chunks_and_accumulator_rows() {
+        // 4 x 3 output blocks; 4 partitions on each axis. Start at the odd
+        // bottom tail, then visit the two-row group above it.
+        let plan = |bundled, radius| {
+            buffer_plan(27, 19, radius, 8, true, bundled, bundled, false, 6).unwrap()
+        };
+        let seq = plan(false, 13);
+        let groups = seq
+            .groups()
+            .map(|g| (g.b0, g.by0_blk, g.w_blocks, g.h_blocks));
+        assert!(groups.eq([(0, 2, 3, 1), (0, 0, 3, 2), (3, 2, 1, 1), (3, 0, 1, 2)]));
+        assert!(seq.psf_rows().map(|r| (r.p0, r.hp, r.q)).eq([
+            (0, 3, 0),
+            (0, 3, 1),
+            (0, 3, 2),
+            (0, 3, 3),
+            (3, 1, 0),
+            (3, 1, 1),
+            (3, 1, 2),
+            (3, 1, 3)
+        ]));
+        let mut rows = seq.psf_rows();
+        let first = rows.next().unwrap();
+        let second = rows.next().unwrap();
+        let last = rows.last().unwrap();
+        let tail = seq.groups().next().unwrap();
+        assert!(tail.inputs(first).eq([
+            ((-2, 2), 0),
+            ((-1, 2), 0),
+            ((0, 2), 0),
+            ((1, 2), 0),
+            ((2, 2), 0)
+        ]));
+        let right = seq.groups().last().unwrap();
+        assert!(right.inputs(first).eq([
+            ((1, 1), 1),
+            ((2, 1), 1),
+            ((3, 1), 1),
+            ((1, 0), 0),
+            ((2, 0), 0),
+            ((3, 0), 0)
+        ]));
+        assert!(right.inputs(second).eq([
+            ((1, 0), 1),
+            ((1, -1), 0),
+            ((2, 0), 1),
+            ((2, -1), 0),
+            ((3, 0), 1),
+            ((3, -1), 0)
+        ]));
+        assert!(right.inputs(last).eq([((0, -2), 1), ((0, -3), 0)]));
+        let rgb = plan(true, 13);
+        let chunk = rgb.psf_rows().nth(4).unwrap();
+        assert_eq!((chunk.p0, chunk.hp, chunk.q), (2, 2, 0));
+        assert!(rgb.groups().last().unwrap().inputs(chunk).eq([
+            ((-1, 1), 1),
+            ((0, 1), 1),
+            ((1, 1), 1),
+            ((-1, 0), 0),
+            ((0, 0), 0),
+            ((1, 0), 0)
+        ]));
+        let single = plan(true, 3);
+        assert!(single.schedule.is_none());
+        assert!(
+            single
+                .groups()
+                .map(|g| (g.b0, g.by0_blk))
+                .eq([(0, 0), (2, 0), (0, 2), (2, 2)])
+        );
+    }
+
+    #[test]
+    fn input_pool_never_publishes_partial_spectra_or_stale_scales() {
+        let cancel = AtomicBool::new(false);
+        let plan = buffer_plan(8, 8, 3, 8, true, false, false, true, 6).unwrap();
+        let mut pool = InputPoolMeta::new(plan, &cancel)
+            .unwrap()
+            .with_storage(|| [0; 2], 0);
+        let fill = |dst: &mut [i32; 2]| {
+            *dst = [1, 2];
+            Ok(17)
+        };
+        pool.get_or_fill((0, 0), &cancel, fill).unwrap();
+        assert_eq!(
+            pool.get_or_fill((0, 0), &cancel, |_| panic!("cache hit"))
+                .unwrap(),
+            (&[1, 2], 17)
+        );
+        let failed = pool.get_or_fill((1, 0), &cancel, |dst| {
+            dst[0] = 9;
+            Err(DiffusionError::F32Range)
+        });
+        assert!(matches!(failed, Err(DiffusionError::F32Range)));
+        // Neither the evicted nor the failed key may hit this slot.
+        assert!(pool.meta.slots[0].key.is_none());
+        let stopped = pool.get_or_fill((1, 0), &cancel, |dst| {
+            cancel.store(true, Relaxed);
+            fill(dst)
+        });
+        assert!(matches!(stopped, Err(DiffusionError::Cancelled)));
+        cancel.store(false, Relaxed);
+        assert_eq!(
+            pool.get_or_fill((1, 0), &cancel, |dst| {
+                *dst = [3, 4];
+                Ok(42)
+            })
+            .unwrap(),
+            (&[3, 4], 42)
+        );
+        pool.reset_channel();
+        assert_eq!(
+            pool.get_or_fill((1, 0), &cancel, fill).unwrap(),
+            (&[1, 2], 17)
+        );
+    }
+
+    #[test]
+    fn psf_slots_commit_complete_partitions_and_obey_channel_scope() {
+        let cancel = AtomicBool::new(false);
+        let plan = |limit| {
+            buffer_plan(
+                3072,
+                2048,
+                500,
+                Config::new(limit),
+                true,
+                false,
+                false,
+                false,
+                6,
+            )
+            .unwrap()
+        };
+        let row = PsfRow { p0: 0, hp: 2, q: 1 };
+        let mut cache = PsfRowCache::new(plan(u64::MAX), &cancel).unwrap();
+        let failed = cache.prepare(row, |p, _| {
+            if p == 0 {
+                Ok(())
+            } else {
+                Err(DiffusionError::Cancelled)
+            }
+        });
+        assert!(matches!(failed, Err(DiffusionError::Cancelled)));
+        assert_eq!(
+            cache
+                .prepare(row, |p, s| {
+                    assert_eq!((p, s), (1, 3));
+                    Ok(())
+                })
+                .unwrap(),
+            2
+        );
+        cache.reset_channel(true);
+        cache
+            .prepare(row, |_, _| panic!("shared PSF should hit"))
+            .unwrap();
+        cache.reset_channel(false);
+        let mut calls = 0;
+        cache
+            .prepare(row, |_, _| {
+                calls += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(calls, 2);
+        let mut rolling = PsfRowCache::new(plan(0), &cancel).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                rolling
+                    .prepare(row, |p, s| {
+                        assert_eq!(p, s);
+                        calls += 1;
+                        Ok(())
+                    })
+                    .unwrap(),
+                0
+            );
+        }
+        assert_eq!(calls, 6);
+    }
+
+    #[test]
+    fn belady_peak_tracks_traversal_length() {
+        // Same pool geometry, but twice as many full groups and next-use entries.
+        for (f32, width) in [(false, 6), (true, 4)] {
+            let bytes = |w: u32| ROOMY.layout_bytes(w * 512, 2048, 500, 6, true, f32, false);
+            // Two partitions, one chunk: (group width + 1) * 2 rows * 2 q * 4 groups.
+            assert_eq!(
+                bytes(width * 2) - bytes(width),
+                (width as u64 / 2 + 1) * 16 * 4
+            );
+        }
+    }
+
+    #[test]
+    fn belady_phase_peaks_include_live_buffers() {
+        // 6x4 blocks, p=2: four groups of 16 accesses; 7x5 distinct keys.
+        let (w, h) = (3072, 2048);
+        let cancel = AtomicBool::new(false);
+        let plan = buffer_plan(w, h, 500, 512, true, false, false, true, 6).unwrap();
+        let meta = InputPoolMeta::new(plan, &cancel).unwrap();
+        let ready = PsfRowCache::new(plan, &cancel).unwrap().ready;
+        assert_eq!(meta.next_use.capacity(), 64);
+        assert_eq!(ready.capacity(), 4);
+        let indices = 2 * 1023 * size_of::<Option<usize>>() as u64;
+        assert_eq!(plan.prepare_bytes, indices + (35 + 64) * 4);
+        let overhead = fixed_overhead_bytes(h, 500, 6, 1, false, false, true);
+        let spectrum = 1024 * 513 * 16 + size_of::<Vec<Complex<f64>>>() as u64;
+        let slots = meta.slots.capacity() as u64;
+        assert_eq!(
+            plan.execute_bytes,
+            overhead.total
+                + (6 + 4 + slots) * spectrum
+                + 64 * 4
+                + slots * size_of::<PoolSlotMeta>() as u64
+                + 4
+        );
+        assert_eq!(
+            ROOMY.in_place_working_bytes(w, h, 500, true, false),
+            ROOMY.layout_bytes(w, h, 500, rayon::current_num_threads(), true, false, true)
+                + u64::from(w) * u64::from(h) * 8
+        );
+        // Window init has retired and FFT plans have not started during a large build.
+        // The cached octant survives both init and construction, but not an f64 retry.
+        let w = 3072 * 20000;
+        let win = buffer_plan(w, h, 500, 512, true, false, false, false, 6).unwrap();
+        let octant = 501 * 502 / 2 * 8;
+        assert_eq!(
+            win.prepare_bytes,
+            octant + 2 * 1023 * 4 + ((120000 + 1) * 5 + 64 * 20000) * 4
+        );
+        assert_eq!(
+            ROOMY.working_bytes_with_threads(w, h, 500, 6, true, true),
+            ROOMY
+                .layout_bytes(w, h, 500, 6, true, true, false)
+                .max(win.execute_bytes.max(win.prepare_bytes))
+        );
+    }
+
+    #[test]
+    fn belady_checks_both_limits_overflow_and_cancellation() {
+        let t = Traversal {
+            bx: 6,
+            by: 4,
+            p: 2,
+            chunk: 3,
+        };
+        for (prepare, execute, peak) in [(1000, 0, 1396), (0, 1000, 1256)] {
+            assert!(t.schedule(3, prepare, execute, peak).is_some());
+            assert!(t.schedule(3, prepare, execute, peak - 1).is_none());
+        }
+        assert!(
+            Traversal {
+                bx: 1,
+                by: 1,
+                p: 65536,
+                ..t
+            }
+            .schedule(3, 0, 0, u64::MAX)
+            .is_none()
+        );
+        assert!(
+            Traversal {
+                bx: usize::MAX,
+                ..t
+            }
+            .schedule(3, 0, 0, u64::MAX)
+            .is_none()
+        );
+        assert_eq!(
+            ROOMY.layout_bytes(512, 512, usize::MAX, 1, true, false, false),
+            u64::MAX
+        );
+        assert_eq!(
+            ROOMY.in_place_working_bytes(u32::MAX, u32::MAX, 500, true, false),
+            u64::MAX
+        );
+        for side in [2_000_000, u32::MAX] {
+            let huge = buffer_plan(side, side, 500, 512, false, false, false, false, 6).unwrap();
+            assert!(huge.schedule.is_none());
+            let meta = InputPoolMeta::new(huge, &AtomicBool::new(false)).unwrap();
+            assert_eq!(meta.next_use.capacity(), 0);
+            assert!(huge.execute_bytes <= super::super::DIRECT_FFT_BUDGET_BYTES);
+        }
+        let plan = buffer_plan(3072, 2048, 500, 512, true, false, false, true, 6).unwrap();
+        assert!(matches!(
+            build_input_next_use(plan, plan.schedule.unwrap(), &AtomicBool::new(true)),
+            Err(DiffusionError::Cancelled)
+        ));
+        assert!(matches!(
+            reserved(usize::MAX, 0_u32, &AtomicBool::new(false)),
+            Err(DiffusionError::OutOfBudget)
+        ));
+    }
+
+    #[test]
+    fn optional_spectra_shrink_before_the_schedule() {
+        // Two partitions per axis: full table = 4 spectra, row = 2;
+        // base pool = 3 + 2 - 1. Keep each tier at its exact byte boundary.
+        let plan = |limit| {
+            buffer_plan(
+                3072,
+                2048,
+                500,
+                Config::new(limit),
+                true,
+                false,
+                false,
+                false,
+                6,
+            )
+            .unwrap()
+        };
+        let roomy = plan(u64::MAX);
+        assert!(roomy.full_psf_cache && roomy.x_pool_slots > 4);
+        let one_less = plan(roomy.execute_bytes - 1);
+        assert!(one_less.full_psf_cache);
+        assert_eq!(one_less.x_pool_slots, roomy.x_pool_slots - 1);
+        let base = plan(0);
+        assert_eq!((base.psf_slots, base.x_pool_slots), (2, 4));
+        let scheduled = base.execute_bytes + 64 * 4;
+        let row = plan(scheduled);
+        assert!(row.schedule.is_some() && !row.full_psf_cache);
+        assert_eq!(row.execute_bytes, scheduled);
+        assert!(plan(scheduled - 1).schedule.is_none());
+        assert_eq!(
+            plan(base.execute_bytes - 1).execute_bytes,
+            base.execute_bytes
+        );
+        let full = scheduled + 2 * (1024 * 513 * 16 + size_of::<Vec<Complex<f64>>>() as u64) + 4;
+        assert!(plan(full).full_psf_cache);
+        assert!(!plan(full - 1).full_psf_cache);
+    }
+
+    #[test]
+    fn bounded_fifo_matches_belady_bitwise() {
+        fn compare<T: FftScalar>(warmth: f64, in_place: bool, radius: usize) {
+            let [w, h] = DIMS;
+            let src = pixels();
+            let cancel = AtomicBool::new(false);
+            let source = TestSource {
+                pixels: &src,
+                width: w,
+                expensive: false,
+                fail: AtomicBool::new(false),
+            };
+            let k = kernel_with_radius(warmth, radius);
+            let norm = k.normalization::<3>(&cancel).unwrap();
+            let base = Config {
+                block_side: BLOCK,
+                limit: 0,
+            };
+            let minimum = if in_place {
+                base.in_place_working_bytes(w, h, radius, k.shared_channels, T::IS_F32)
+            } else {
+                base.working_bytes(w, h, radius, k.shared_channels, T::IS_F32)
+            };
+            let run = |limit| {
+                let config = Config {
+                    block_side: BLOCK,
+                    limit,
+                };
+                let plan = buffer_plan(
+                    w,
+                    h,
+                    radius,
+                    config,
+                    k.shared_channels,
+                    T::IS_F32,
+                    T::IS_F32 && !in_place,
+                    in_place,
+                    rayon::current_num_threads(),
+                )
+                .unwrap();
+                let channel = if in_place { channel_bytes(w, h) } else { 0 };
+                assert!(plan.execute_bytes + channel <= limit);
+                if plan.traversal.p == 1 {
+                    assert!(plan.schedule.is_none());
+                } else if limit == u64::MAX {
+                    assert!(plan.schedule.is_some());
+                } else if in_place || !T::IS_F32 {
+                    assert!(plan.schedule.is_none() && !plan.full_psf_cache);
+                }
+                let mut out = src.clone();
+                if in_place {
+                    apply_in_place_ols::<T>(
+                        &mut out,
+                        w as usize,
+                        h as usize,
+                        &k,
+                        norm,
+                        BoundaryReflect::ALL,
+                        config,
+                        &cancel,
+                        &mut |_| {},
+                    )
+                    .unwrap();
+                } else {
+                    convolve_windowed_ols::<T, _>(
+                        &mut out,
+                        [0, 0, w, h],
+                        &k,
+                        norm,
+                        None,
+                        DIMS,
+                        config,
+                        &source,
+                        &mut InternalBlockCache::default(),
+                        &cancel,
+                        &mut |_| {},
+                    )
+                    .unwrap();
+                }
+                out
+            };
+            assert_same_bits(&run(u64::MAX), &run(minimum));
+        }
+        for warmth in [0.0, 0.6] {
+            for in_place in [false, true] {
+                for radius in [3, 6, RADIUS] {
+                    compare::<f32>(warmth, in_place, radius);
+                    compare::<f64>(warmth, in_place, radius);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multipartition_reuses_psf_and_input_spectra_within_budget() {
+        use super::super::{DIRECT_FFT_BUDGET_BYTES, with_ols_trace};
+
+        let cancel = AtomicBool::new(false);
+        let b = 16_usize;
+
+        // 1. 2x2 PSF across 6x4 output blocks (multiple groups): full PSF table caches
+        // every distinct partition once, and input FFTs drop to the exact unique minimum in f64.
+        let dims_2x2 = [6 * b as u32, 4 * b as u32];
+        let src_2x2: Vec<Channels> = (0..(dims_2x2[0] * dims_2x2[1]) as usize)
+            .map(|i| {
+                let x = i % dims_2x2[0] as usize;
+                let y = i / dims_2x2[0] as usize;
+                [
+                    0.1 + (x % 19) as f64 / 32.0,
+                    0.2 + (y % 17) as f64 / 32.0,
+                    0.15 + ((x ^ y) % 13) as f64 / 24.0,
+                ]
+            })
+            .collect();
+        for (warmth, expected_psf) in [(0.0, 4_usize), (0.6, 12_usize)] {
+            let k = kernel_with_radius(warmth, 12); // 2*12+1 = 25 -> p_count = 2
+            let norm = k.normalization::<3>(&cancel).unwrap();
+            let mut in_place = src_2x2.clone();
+            let (res, c_ip, t_ip) = with_ols_trace(|| {
+                apply_in_place_ols::<f64>(
+                    &mut in_place,
+                    dims_2x2[0] as usize,
+                    dims_2x2[1] as usize,
+                    &k,
+                    norm,
+                    BoundaryReflect::ALL,
+                    b,
+                    &cancel,
+                    &mut |_| {},
+                )
+            });
+            res.unwrap();
+            let (it, iu, pt, pu, vt, vu) = t_ip.summary();
+            assert_eq!(c_ip.psf_ffts, expected_psf);
+            assert_eq!(pt, pu);
+            assert_eq!(
+                it, iu,
+                "2x2 6x4 f64 should reach unique input FFT lower bound"
+            );
+            assert_eq!(vt, vu);
+
+            for expensive in [false, true] {
+                let source = TestSource {
+                    pixels: &src_2x2,
+                    width: dims_2x2[0],
+                    expensive,
+                    fail: AtomicBool::new(false),
+                };
+                let mut out_f64 = vec![[0.0; 3]; src_2x2.len()];
+                let (res, c_win, _) = with_ols_trace(|| {
+                    convolve_windowed_ols::<f64, _>(
+                        &mut out_f64,
+                        [0, 0, dims_2x2[0], dims_2x2[1]],
+                        &k,
+                        norm,
+                        None,
+                        dims_2x2,
+                        b,
+                        &source,
+                        &mut InternalBlockCache::default(),
+                        &cancel,
+                        &mut |_| {},
+                    )
+                });
+                res.unwrap();
+                assert_eq!(c_win.psf_ffts, expected_psf);
+                assert_eq!(c_win.input_ffts, iu);
+                assert_same_bits(&in_place, &out_f64);
+
+                let mut out_f32 = vec![[0.0; 3]; src_2x2.len()];
+                let (res, c_f32, _) = with_ols_trace(|| {
+                    convolve_windowed_ols::<f32, _>(
+                        &mut out_f32,
+                        [0, 0, dims_2x2[0], dims_2x2[1]],
+                        &k,
+                        norm,
+                        None,
+                        dims_2x2,
+                        b,
+                        &source,
+                        &mut InternalBlockCache::default(),
+                        &cancel,
+                        &mut |_| {},
+                    )
+                });
+                res.unwrap();
+                assert_eq!(c_f32.psf_ffts, expected_psf);
+                assert!(c_f32.input_ffts < 162, "expected f32 input FFT reuse");
+                let err = in_place
+                    .iter()
+                    .flatten()
+                    .zip(out_f32.iter().flatten())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f64, f64::max);
+                assert!(err < 1e-5, "2x2 f32 vs f64 error too large: {err:e}");
+            }
+        }
+
+        // 2. 4x4 PSF (crosses both MAX_PSF_CHUNK_F64=3 and MAX_PSF_CHUNK_F32=2) across 4x3
+        // output blocks (crosses output groups + odd tail height and width) with asymmetric
+        // BoundaryReflect (zero-pad on right/top, reflect on left/bottom).
+        let dims_4x4 = [27_u32, 19_u32]; // 4x3 blocks with B=8
+        let src_4x4 = pixels();
+        let k4 = kernel(0.6); // r=13 -> p_count=4 with B=8
+        let norm4 = k4.normalization::<3>(&cancel).unwrap();
+        let asym = BoundaryReflect {
+            left: true,
+            right: false,
+            top: false,
+            bottom: true,
+        };
+        let mut got_asym = src_4x4.clone();
+        let (res, c_asym, _) = with_ols_trace(|| {
+            apply_in_place_ols::<f64>(
+                &mut got_asym,
+                dims_4x4[0] as usize,
+                dims_4x4[1] as usize,
+                &k4,
+                norm4,
+                asym,
+                BLOCK,
+                &cancel,
+                &mut |_| {},
+            )
+        });
+        res.unwrap();
+        // Baseline 4x4 on 4x3 blocks would run 3*( (5+3)*5 + (3+1)*5 + (5+3)*4 + (3+1)*4 ) = 324 input FFTs.
+        assert!(
+            c_asym.input_ffts < 324,
+            "expected cross-chunk/cross-group input reuse, got {}",
+            c_asym.input_ffts
+        );
+        let r = RADIUS as isize;
+        for (i, (orig, got)) in src_4x4.iter().zip(&got_asym).enumerate() {
+            let (x, y) = (i % dims_4x4[0] as usize, i / dims_4x4[0] as usize);
+            let mut sum = [0.0; 3];
+            for dy in -r..=r {
+                let sy = sample_coord(y as isize + dy, dims_4x4[1] as usize, asym.top, asym.bottom);
+                let Some(sy) = sy else { continue };
+                for dx in -r..=r {
+                    let sx =
+                        sample_coord(x as isize + dx, dims_4x4[0] as usize, asym.left, asym.right);
+                    let Some(sx) = sx else { continue };
+                    let px = src_4x4[sy * dims_4x4[0] as usize + sx];
+                    for c in 0..3 {
+                        let w = k4.eval_channel(dx.unsigned_abs(), dy.unsigned_abs(), c, norm4[c]);
+                        sum[c] += w * px[c];
+                    }
+                }
+            }
+            for c in 0..3 {
+                let exp = (1.0 - k4.p_s) * orig[c] + k4.p_s * sum[c];
+                assert!((got[c] - exp).abs() < 1e-12, "asym pixel {i} ch {c}");
+            }
+        }
+
+        // 3. Peak working_bytes stays strictly within DIRECT_FFT_BUDGET_BYTES for all radii & threads.
+        for radius in [256_usize, 500, 650, 900, 1100, 1999, 2995] {
+            for shared in [false, true] {
+                for is_f32 in [false, true] {
+                    for threads in [1_usize, 6, 64, 256] {
+                        for (w, h) in [(512, 512), (1536, 1024), (3072, 2048), (6000, 4000)] {
+                            let win_b = ROOMY
+                                .working_bytes_with_threads(w, h, radius, threads, shared, is_f32);
+                            assert!(
+                                win_b <= DIRECT_FFT_BUDGET_BYTES,
+                                "windowed r={radius} shared={shared} f32={is_f32} t={threads} {w}x{h}: {win_b}"
+                            );
+                            let ip_scratch =
+                                ROOMY.layout_bytes(w, h, radius, threads, shared, is_f32, true);
+                            assert!(
+                                ip_scratch <= DIRECT_FFT_BUDGET_BYTES,
+                                "in-place layout r={radius} shared={shared} f32={is_f32} t={threads} {w}x{h}: {ip_scratch}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "diagnostic audit of multi-partition OLS FFTs and source reads"]
+    fn ols_multipartition_fft_audit() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingSource<'a> {
+            pixels: &'a [Channels],
+            width: u32,
+            expensive: bool,
+            calls: AtomicUsize,
+            read_pixels: AtomicUsize,
+        }
+
+        impl DiffusionSource for CountingSource<'_> {
+            fn fill_rect(
+                &self,
+                [x, y, w, h]: [u32; 4],
+                out: &mut [Channels],
+                _: &AtomicBool,
+            ) -> Result<(), DiffusionError> {
+                self.calls.fetch_add(1, Relaxed);
+                self.read_pixels.fetch_add(w as usize * h as usize, Relaxed);
+                let stride = w as usize;
+                for (row, sy) in out.chunks_exact_mut(stride).zip(y..y + h) {
+                    let start = (sy * self.width + x) as usize;
+                    row.copy_from_slice(&self.pixels[start..][..stride]);
+                }
+                Ok(())
+            }
+
+            fn is_expensive(&self) -> bool {
+                self.expensive
+            }
+        }
+
+        // Use B=16 so logical block counts match real B=512 production geometries identically.
+        let b = 16_usize;
+        let cancel = AtomicBool::new(false);
+        let cases: &[(&str, [u32; 2], usize, f64)] = &[
+            ("2x2_4x3_shared (6x4->4x3)", [4 * 16, 3 * 16], 24, 0.0), // p=4 (r=24->49/16=4)? Wait: r=12 -> 25/16=2
+            ("2x2_6x4_shared", [6 * 16, 4 * 16], 12, 0.0),
+            ("2x2_6x4_tinted", [6 * 16, 4 * 16], 12, 0.6),
+            ("3x3_4x3_shared", [4 * 16, 3 * 16], 20, 0.0),
+            ("3x3_4x3_tinted", [4 * 16, 3 * 16], 20, 0.6),
+            ("4x4_3x2_shared", [3 * 16, 2 * 16], 28, 0.0),
+            ("4x4_4x4_shared", [4 * 16, 4 * 16], 28, 0.0),
+            ("4x4_4x4_tinted", [4 * 16, 4 * 16], 28, 0.6),
+            ("5x5_5x5_shared", [5 * 16, 5 * 16], 36, 0.0),
+            ("8x8_3x2_shared", [3 * 16, 2 * 16], 60, 0.0),
+            ("8x8_6x4_shared", [6 * 16, 4 * 16], 60, 0.0),
+        ];
+
+        eprintln!(
+            "{:<22} {:<12} {:>4} {:>6}/{:<5} {:>6}/{:<5} {:>5}/{:<4} {:>7} {:>8}",
+            "case",
+            "mode",
+            "p",
+            "in_tot",
+            "uniq",
+            "psf_t",
+            "uniq",
+            "inv",
+            "uniq",
+            "src_cls",
+            "src_px"
+        );
+        for &(name, dims, radius, warmth) in cases {
+            if name.starts_with("2x2_4x3") {
+                continue;
+            }
+            let p_count = (2 * radius + 1).div_ceil(b);
+            let k = kernel_with_radius(warmth, radius);
+            let inv_norm = k.normalization::<3>(&cancel).unwrap();
+            let src: Vec<Channels> = (0..(dims[0] * dims[1]) as usize)
+                .map(|i| [0.1 + (i % 13) as f64 * 0.05, 0.2, 0.3])
+                .collect();
+
+            // 1. in-place f64
+            {
+                let mut buf = src.clone();
+                let (res, _, trace) = super::super::with_ols_trace(|| {
+                    apply_in_place_ols::<f64>(
+                        &mut buf,
+                        dims[0] as usize,
+                        dims[1] as usize,
+                        &k,
+                        inv_norm,
+                        BoundaryReflect::ALL,
+                        b,
+                        &cancel,
+                        &mut |_| {},
+                    )
+                });
+                res.unwrap();
+                let (it, iu, pt, pu, vt, vu) = trace.summary();
+                eprintln!(
+                    "{:<22} {:<12} {:>4} {:>6}/{:<5} {:>6}/{:<5} {:>5}/{:<4} {:>7} {:>8}",
+                    name, "in_place_f64", p_count, it, iu, pt, pu, vt, vu, 0, 0
+                );
+            }
+            // 2. windowed f64 (cheap & expensive)
+            for expensive in [false, true] {
+                let source = CountingSource {
+                    pixels: &src,
+                    width: dims[0],
+                    expensive,
+                    calls: AtomicUsize::new(0),
+                    read_pixels: AtomicUsize::new(0),
+                };
+                let mut out = vec![[0.0; 3]; src.len()];
+                let (res, _, trace) = super::super::with_ols_trace(|| {
+                    convolve_windowed_ols::<f64, _>(
+                        &mut out,
+                        [0, 0, dims[0], dims[1]],
+                        &k,
+                        inv_norm,
+                        None,
+                        dims,
+                        b,
+                        &source,
+                        &mut InternalBlockCache::default(),
+                        &cancel,
+                        &mut |_| {},
+                    )
+                });
+                res.unwrap();
+                let (it, iu, pt, pu, vt, vu) = trace.summary();
+                let mode = if expensive {
+                    "win_f64_exp"
+                } else {
+                    "win_f64_chp"
+                };
+                eprintln!(
+                    "{:<22} {:<12} {:>4} {:>6}/{:<5} {:>6}/{:<5} {:>5}/{:<4} {:>7} {:>8}",
+                    name,
+                    mode,
+                    p_count,
+                    it,
+                    iu,
+                    pt,
+                    pu,
+                    vt,
+                    vu,
+                    source.calls.load(Relaxed),
+                    source.read_pixels.load(Relaxed)
+                );
+            }
+            // 3. windowed f32 bundled (cheap & expensive)
+            for expensive in [false, true] {
+                let source = CountingSource {
+                    pixels: &src,
+                    width: dims[0],
+                    expensive,
+                    calls: AtomicUsize::new(0),
+                    read_pixels: AtomicUsize::new(0),
+                };
+                let mut out = vec![[0.0; 3]; src.len()];
+                let (res, _, trace) = super::super::with_ols_trace(|| {
+                    convolve_windowed_ols::<f32, _>(
+                        &mut out,
+                        [0, 0, dims[0], dims[1]],
+                        &k,
+                        inv_norm,
+                        None,
+                        dims,
+                        b,
+                        &source,
+                        &mut InternalBlockCache::default(),
+                        &cancel,
+                        &mut |_| {},
+                    )
+                });
+                res.unwrap();
+                let (it, iu, pt, pu, vt, vu) = trace.summary();
+                let mode = if expensive {
+                    "win_f32_exp"
+                } else {
+                    "win_f32_chp"
+                };
+                eprintln!(
+                    "{:<22} {:<12} {:>4} {:>6}/{:<5} {:>6}/{:<5} {:>5}/{:<4} {:>7} {:>8}",
+                    name,
+                    mode,
+                    p_count,
+                    it,
+                    iu,
+                    pt,
+                    pu,
+                    vt,
+                    vu,
+                    source.calls.load(Relaxed),
+                    source.read_pixels.load(Relaxed)
+                );
+            }
+        }
     }
 }
