@@ -3391,3 +3391,6 @@ fn staged_camera_covers_zero_pad_variants_cross_512_ols_and_band_cancellation() 
     assert!(matches!(aborted, Err(RenderError::Cancelled)));
     assert_reports(&cancel_updates.into_inner().unwrap(), h, false);
 }
+
+#[path = "auto_bench.rs"]
+mod auto_bench;
