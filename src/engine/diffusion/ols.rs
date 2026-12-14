@@ -2425,7 +2425,7 @@ mod tests {
 
     #[test]
     fn single_partition_transforms_each_distinct_psf_once() {
-        use super::super::OLS_PSF_FFTS;
+        use super::super::{ols_counters, reset_ols_counters};
         let [w, h] = DIMS;
         let src = pixels();
         let cancel = AtomicBool::new(false);
@@ -2440,7 +2440,7 @@ mod tests {
             let norm = kernel.normalization::<3>(&cancel).unwrap();
             let mut reference = src.clone();
             let mut progress = Vec::new();
-            OLS_PSF_FFTS.set(0);
+            reset_ols_counters();
             apply_in_place_ols::<f64>(
                 &mut reference,
                 w as usize,
@@ -2454,9 +2454,9 @@ mod tests {
             )
             .unwrap();
             super::super::assert_normalized_progress(&progress);
-            assert_eq!(OLS_PSF_FFTS.get(), expected);
+            assert_eq!(ols_counters().psf_ffts, expected);
             let mut out = vec![[0.0; 3]; src.len()];
-            OLS_PSF_FFTS.set(0);
+            reset_ols_counters();
             convolve_windowed_ols::<f64, _>(
                 &mut out,
                 [0, 0, w, h],
@@ -2471,9 +2471,9 @@ mod tests {
                 &mut |_| {},
             )
             .unwrap();
-            assert_eq!(OLS_PSF_FFTS.get(), expected);
+            assert_eq!(ols_counters().psf_ffts, expected);
             assert_same_bits(&reference, &out);
-            OLS_PSF_FFTS.set(0);
+            reset_ols_counters();
             convolve_windowed_ols::<f32, _>(
                 &mut out,
                 [0, 0, w, h],
@@ -2488,7 +2488,7 @@ mod tests {
                 &mut |_| {},
             )
             .unwrap();
-            assert_eq!(OLS_PSF_FFTS.get(), expected);
+            assert_eq!(ols_counters().psf_ffts, expected);
             let error = reference
                 .iter()
                 .flatten()
@@ -3312,14 +3312,12 @@ mod tests {
                 )
             });
             res.unwrap();
-            let (it, iu, pt, pu, vt, vu) = t_ip.summary();
             assert_eq!(c_ip.psf_ffts, expected_psf);
-            assert_eq!(pt, pu);
             assert_eq!(
-                it, iu,
-                "2x2 6x4 f64 should reach unique input FFT lower bound"
+                c_ip,
+                t_ip.summary().unique,
+                "2x2 6x4 f64 should transform each key once"
             );
-            assert_eq!(vt, vu);
 
             for expensive in [false, true] {
                 let source = TestSource {
@@ -3346,7 +3344,7 @@ mod tests {
                 });
                 res.unwrap();
                 assert_eq!(c_win.psf_ffts, expected_psf);
-                assert_eq!(c_win.input_ffts, iu);
+                assert_eq!(c_win.input_ffts, c_ip.input_ffts);
                 assert_same_bits(&in_place, &out_f64);
 
                 let mut out_f32 = vec![[0.0; 3]; src_2x2.len()];
@@ -3538,6 +3536,24 @@ mod tests {
                 .map(|i| [0.1 + (i % 13) as f64 * 0.05, 0.2, 0.3])
                 .collect();
 
+            let report =
+                |mode: &str, trace: super::super::OlsTrace, calls: usize, pixels: usize| {
+                    let super::super::OlsSummary { total, unique } = trace.summary();
+                    eprintln!(
+                        "{:<22} {:<12} {:>4} {:>6}/{:<5} {:>6}/{:<5} {:>5}/{:<4} {:>7} {:>8}",
+                        name,
+                        mode,
+                        p_count,
+                        total.input_ffts,
+                        unique.input_ffts,
+                        total.psf_ffts,
+                        unique.psf_ffts,
+                        total.inv_ffts,
+                        unique.inv_ffts,
+                        calls,
+                        pixels
+                    );
+                };
             // 1. in-place f64
             {
                 let mut buf = src.clone();
@@ -3555,11 +3571,7 @@ mod tests {
                     )
                 });
                 res.unwrap();
-                let (it, iu, pt, pu, vt, vu) = trace.summary();
-                eprintln!(
-                    "{:<22} {:<12} {:>4} {:>6}/{:<5} {:>6}/{:<5} {:>5}/{:<4} {:>7} {:>8}",
-                    name, "in_place_f64", p_count, it, iu, pt, pu, vt, vu, 0, 0
-                );
+                report("in_place_f64", trace, 0, 0);
             }
             // 2. windowed f64 (cheap & expensive)
             for expensive in [false, true] {
@@ -3587,25 +3599,15 @@ mod tests {
                     )
                 });
                 res.unwrap();
-                let (it, iu, pt, pu, vt, vu) = trace.summary();
-                let mode = if expensive {
-                    "win_f64_exp"
-                } else {
-                    "win_f64_chp"
-                };
-                eprintln!(
-                    "{:<22} {:<12} {:>4} {:>6}/{:<5} {:>6}/{:<5} {:>5}/{:<4} {:>7} {:>8}",
-                    name,
-                    mode,
-                    p_count,
-                    it,
-                    iu,
-                    pt,
-                    pu,
-                    vt,
-                    vu,
+                report(
+                    if expensive {
+                        "win_f64_exp"
+                    } else {
+                        "win_f64_chp"
+                    },
+                    trace,
                     source.calls.load(Relaxed),
-                    source.read_pixels.load(Relaxed)
+                    source.read_pixels.load(Relaxed),
                 );
             }
             // 3. windowed f32 bundled (cheap & expensive)
@@ -3634,25 +3636,15 @@ mod tests {
                     )
                 });
                 res.unwrap();
-                let (it, iu, pt, pu, vt, vu) = trace.summary();
-                let mode = if expensive {
-                    "win_f32_exp"
-                } else {
-                    "win_f32_chp"
-                };
-                eprintln!(
-                    "{:<22} {:<12} {:>4} {:>6}/{:<5} {:>6}/{:<5} {:>5}/{:<4} {:>7} {:>8}",
-                    name,
-                    mode,
-                    p_count,
-                    it,
-                    iu,
-                    pt,
-                    pu,
-                    vt,
-                    vu,
+                report(
+                    if expensive {
+                        "win_f32_exp"
+                    } else {
+                        "win_f32_chp"
+                    },
+                    trace,
                     source.calls.load(Relaxed),
-                    source.read_pixels.load(Relaxed)
+                    source.read_pixels.load(Relaxed),
                 );
             }
         }
