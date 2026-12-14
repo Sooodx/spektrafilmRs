@@ -1,6 +1,38 @@
-# 空间渲染管线：单分区 OLS 调度对照
+# 空间渲染管线：复测与数值校验
 
-基线为 `9e38dfb` 加同一份测试计数器和基准入口。比较的是渲染内核，不含 UI 排队、显示投影或文件编码。测试没有改变 ADR 0001 的公共请求接口。
+**先确认基线。** `0a78dc5` 已含单分区和多分区优化、动态预算及统一遍历，不能充当优化前的版本。`9e38dfb` 本身没有下述测量入口。文末两组历史数据来自当时另加计数器和入口的工作树，第二组的旧版还包含未提交的单分区优化。仅检出两个提交不能重现这些旧版；如无当时的补丁，应明确报告实际比较的两个版本，不沿用历史加速比。
+
+## 两个已构建的测试二进制
+
+在各自工作树使用同一工具链、配置、合成输入和测量代码。记录 `git rev-parse HEAD`、本地补丁、`rustc -Vv`、CPU 和系统，执行 `cargo test --offline --release --bin spektrafilm-desktop --no-run`，将输出中的测试可执行文件分别复制为 `$OLD` 和 `$NEW`（共享 target 时先复制再构建下一版）。用 `"$OLD" --list` 和 `"$NEW" --list` 确认入口。Linux，Python 3.10+ 标准库：
+
+```sh
+python3 scripts/bench_render.py "$OLD" "$NEW" render overview detail export --verify
+python3 scripts/bench_render.py "$OLD" "$NEW" ols ip_f64_2x2_nat_shared --runs 6 --threads 6
+python3 scripts/bench_render.py "$OLD" "$NEW" ols win_f32_3x3_shared --verify --vs-f64
+# 仅当两版都提供 auto_render_benchmark；--verify 还要求两版接入共享校验
+python3 scripts/bench_render.py "$OLD" "$NEW" auto overview detail export staged tiled
+```
+
+每个样例每版默认预热 1 次（`--warmup`），再测 6 次，每轮交换先后顺序（AB、BA），每次独立进程，默认 `RAYON_NUM_THREADS=6`。输出二进制 SHA-256、原始计数与每版耗时和峰值 RSS 的中位数。`us` 取测试内部计时，不含写参考文件、校验或哈希；RSS 用 Linux `wait4` 的进程 `ru_maxrss`（KiB），包含输入、测试框架和计时外的处理，不是计划预算或 `RssAnon`。脚本不采样匿名驻留内存。所有同精度运行（包括预热）必须哈希一致，子进程失败、缺行、重复行或无效时间/哈希均非零退出。哈希是构建间快速对照，不替代逐值检查。仅比较旧行格式时可省略校验选项；无校验标记的旧入口不能用于 `--verify`。
+
+### 两种检查不可互代
+
+- `--verify`：旧版写参考，新版同精度逐值比较，要求位模式相等（包括正负零）。`win_f32_*` 此时比较的是两版 f32，不是 f64 真值。预览比较 RGBA8 输出，导出比较线性 RGB。多分区用实际逆 FFT 精度计数排除静默 f64 回退。
+- `--vs-f64`：仅适用于 `ols win_f32_*`。新版在相同窗口、核、采样和强制 OLS 选路下另跑 `ExactF64`，再对照新版 `PreviewF32`；逐值绝对误差须 **小于 1e-5**，沿用窗口化测试的界限，不要求两种精度哈希一致。`max_rel` 仅作诊断，分母为 `max(|参考|, 1e-12)`。两种检查都用额外进程，不计入中位数。
+- 两个手动入口仍可单跑。`OLS_DUMP_PATH` 写参考，`OLS_REF_PATH` 读参考，不能同时设置。参考首行为 `spektrafilm-bench-v1 <case> <precision> <通道值数> f64le`，随后是小端 f64 序列；存储类型不代表计算精度。更改输入、布局或样例语义时递增版本。错误版本、样例、精度、长度（含多余字节）、任一非有限值或超限误差均失败。旧无头文件必须重建。
+
+```sh
+export RAYON_NUM_THREADS=6 OLS_BENCH_CASE=win_f32_3x3_shared
+OLS_DUMP_PATH=old.ref "$OLD" ols_multipartition_benchmark --ignored --nocapture
+OLS_REF_PATH=old.ref "$NEW" ols_multipartition_benchmark --ignored --nocapture
+OLS_F64_REFERENCE=1 OLS_DUMP_PATH=exact.ref "$NEW" ols_multipartition_benchmark --ignored --nocapture
+OLS_COMPARE_F64=1 OLS_REF_PATH=exact.ref "$NEW" ols_multipartition_benchmark --ignored --nocapture
+```
+
+# 历史记录：单分区 OLS 调度对照
+
+比较的是渲染内核，不含 UI 排队、显示投影或文件编码。测试没有改变 ADR 0001 的公共请求接口。
 
 ## 调度依据
 
@@ -31,7 +63,7 @@ AMD Ryzen 5 PRO 5650U，Linux，2048×768 合成图，40 µm/px，Glimmerglass �
 
 ---
 
-# 空间渲染管线：大半径多分区 OLS 频谱复用对照
+# 历史记录：大半径多分区 OLS 频谱复用对照
 
 基线为上述单分区 OLS 未提交工作树（`9e38dfb` + 单分区 OLS 优化与测试）加同一份测试计数器与基准入口。本次优化仅限单次卷积调用内的有界频域复用，不跨请求缓存，不改变 `(p0, q, idx)` 累加顺序，不改变单分区路径、物理算法、采样、颗粒确定性或 ADR 0001 公共请求接口。
 
@@ -57,7 +89,7 @@ AMD Ryzen 5 PRO 5650U，Linux，2048×768 合成图，40 µm/px，Glimmerglass �
 RAYON_NUM_THREADS=6 OLS_BENCH_CASE=ip_f64_2x2_nat_shared "$BIN" ols_multipartition_benchmark --ignored --nocapture
 ```
 
-同机（AMD Ryzen 5 PRO 5650U，Linux）两轮交替（首轮旧→新、次轮新→旧，每版预热 1 次后合计 6 次中位数），`ru_maxrss` 为进程峰值 RSS；另对关键样例做 4 次逐轮交替并采样 `/proc/<pid>/status` 的 `RssAnon` 峰值。所有样例逐像素比对旧版原始 `f64` 输出，`max_abs = 0.000e0`、`max_rel = 0.000e0`，输出哈希逐位一致。
+同机（AMD Ryzen 5 PRO 5650U，Linux）两轮交替（首轮旧→新、次轮新→旧，每版预热 1 次后合计 6 次中位数），`ru_maxrss` 为进程峰值 RSS；另对关键样例做 4 次逐轮交替并采样 `/proc/<pid>/status` 的 `RssAnon` 峰值。所有样例逐像素比对旧版同精度输出（保存为 `f64`，包括 f32 路径；不是 f32 对 f64 精度测试），`max_abs = 0.000e0`、`max_rel = 0.000e0`，输出哈希逐位一致。
 
 | 样例 | 选路 | 旧→新耗时 (ms) | 变化 | 吞吐 (MP/s) | 输入 FFT | PSF FFT | 逆 FFT | 峰值 RSS (MiB) | 最大绝对误差 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|

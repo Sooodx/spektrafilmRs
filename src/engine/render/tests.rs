@@ -2569,6 +2569,123 @@ fn staged_camera_matches_full_frame_and_supports_bands_2d_tiles_and_cancellation
     assert_reports(&cancel_updates.into_inner().unwrap(), h, false);
 }
 
+// Bump the fixture version if inputs, layout or case semantics change. Build
+// identities intentionally differ between the producer and consumer.
+fn bench_header(case: &str, precision: &str, len: usize) -> String {
+    format!("spektrafilm-bench-v1 {case} {precision} {len} f64le\n")
+}
+
+fn compare_bench<T: Copy + Into<f64>>(
+    mut reader: impl std::io::Read,
+    header: &str,
+    values: &[T],
+    against_f64: bool,
+) -> String {
+    let mut actual = vec![0; header.len()];
+    reader.read_exact(&mut actual).unwrap();
+    assert_eq!(
+        actual,
+        header.as_bytes(),
+        "wrong reference, expected {header}"
+    );
+    let mut max_abs = 0.0_f64;
+    let mut max_rel = 0.0_f64;
+    for (i, &value) in values.iter().enumerate() {
+        let mut bytes = [0; 8];
+        reader.read_exact(&mut bytes).unwrap();
+        let expected = f64::from_le_bytes(bytes);
+        let got = value.into();
+        assert!(
+            expected.is_finite() && got.is_finite(),
+            "non-finite sample {i}"
+        );
+        let abs = (got - expected).abs();
+        if against_f64 {
+            assert!(abs < 1e-5, "sample {i}: f32 vs f64 abs={abs:e}");
+        } else {
+            assert_eq!(
+                got.to_bits(),
+                expected.to_bits(),
+                "sample {i}: {got} vs {expected}"
+            );
+        }
+        max_abs = max_abs.max(abs);
+        max_rel = max_rel.max(abs / expected.abs().max(1e-12));
+    }
+    assert_eq!(reader.read(&mut [0]).unwrap(), 0, "trailing reference data");
+    let check = if against_f64 { "f32_vs_f64" } else { "bitwise" };
+    format!(" check={check} max_abs={max_abs:.3e} max_rel={max_rel:.3e}")
+}
+
+fn bench_validate<T: Copy + Into<f64>>(
+    case: &str,
+    precision: &str,
+    values: &[T],
+    expected_len: usize,
+) -> String {
+    use std::io::{BufReader, BufWriter, Write};
+    assert!(expected_len > 0);
+    assert_eq!(values.len(), expected_len, "wrong output length for {case}");
+    assert!(
+        values.iter().all(|&v| v.into().is_finite()),
+        "non-finite output for {case}"
+    );
+    let reference = std::env::var_os("OLS_REF_PATH");
+    let dump = std::env::var_os("OLS_DUMP_PATH");
+    assert!(
+        reference.is_none() || dump.is_none(),
+        "choose dump or compare"
+    );
+    let against_f64 = std::env::var_os("OLS_COMPARE_F64").is_some();
+    if against_f64 {
+        assert_eq!(precision, "f32");
+        assert!(reference.is_some());
+    }
+    let header = bench_header(
+        case,
+        if against_f64 { "f64" } else { precision },
+        expected_len,
+    );
+    if let Some(path) = reference {
+        let reader = BufReader::new(std::fs::File::open(path).unwrap());
+        return compare_bench(reader, &header, values, against_f64);
+    }
+    if let Some(path) = dump {
+        let mut writer = BufWriter::new(std::fs::File::create(path).unwrap());
+        writer.write_all(header.as_bytes()).unwrap();
+        for &v in values {
+            writer.write_all(&v.into().to_le_bytes()).unwrap();
+        }
+        writer.flush().unwrap();
+        return " check=dump".into();
+    }
+    String::new()
+}
+
+#[test]
+fn benchmark_reference_rejects_invalid_samples_and_metadata() {
+    let header = bench_header("window", "f64", 1);
+    let reference = |v: f64| [header.as_bytes(), &v.to_le_bytes()].concat();
+    let data = reference(0.0);
+    let check = |bytes: &[u8], got: f64, cross| compare_bench(bytes, &header, &[got], cross);
+    assert!(check(&data, 0.0, false).contains("bitwise"));
+    assert!(check(&data, 9e-6, true).contains("f32_vs_f64"));
+    let rejects = |bytes: &[u8], got, cross| {
+        assert!(std::panic::catch_unwind(|| check(bytes, got, cross)).is_err())
+    };
+    rejects(&data, -0.0, false);
+    rejects(&data, 1e-5, true);
+    rejects(&data, f64::NAN, true);
+    rejects(&reference(f64::INFINITY), 0.0, true);
+    rejects(&data[..data.len() - 1], 0.0, false);
+    rejects(&[&data[..], &[0]].concat(), 0.0, false);
+    for field in ["v1", "window", "f64", " 1 "] {
+        let mut bad = data.clone();
+        bad[header.find(field).unwrap()] ^= 1;
+        rejects(&bad, 0.0, false);
+    }
+}
+
 #[test]
 #[ignore = "run separately in release with RENDER_CASE=overview|detail|export"]
 fn render_schedule_benchmark() {
@@ -2610,7 +2727,8 @@ fn render_schedule_benchmark() {
     let cancel = AtomicBool::new(false);
     let dir = tempfile::tempdir().unwrap();
     let mut hash = DefaultHasher::new();
-    diffusion::OLS_PSF_FFTS.set(0);
+    let validation;
+    diffusion::reset_ols_counters();
     let start = std::time::Instant::now();
     let elapsed;
     match case.as_str() {
@@ -2633,6 +2751,12 @@ fn render_schedule_benchmark() {
             }
             .unwrap();
             elapsed = start.elapsed();
+            let pixels = if case == "overview" {
+                768 * 288
+            } else {
+                640 * 480
+            };
+            validation = bench_validate(&case, "rgba8", image.as_raw(), pixels * 4);
             image.as_raw().hash(&mut hash);
         }
         "export" => {
@@ -2660,6 +2784,7 @@ fn render_schedule_benchmark() {
                 )
                 .unwrap();
             elapsed = start.elapsed();
+            validation = bench_validate(&case, "f64", image.as_raw(), 2048 * 768 * 3);
             for value in image.as_raw() {
                 value.to_bits().hash(&mut hash);
             }
@@ -2667,9 +2792,9 @@ fn render_schedule_benchmark() {
         _ => panic!("unknown case"),
     }
     eprintln!(
-        "{case} us={} psf_fft={} hash={:x}",
+        "{case} us={} psf_fft={} hash={:x}{validation}",
         elapsed.as_micros(),
-        diffusion::OLS_PSF_FFTS.get(),
+        diffusion::ols_counters().psf_ffts,
         hash.finish()
     );
 }
@@ -2682,6 +2807,15 @@ fn ols_multipartition_benchmark() {
     use std::hash::{DefaultHasher, Hash, Hasher};
 
     let case = std::env::var("OLS_BENCH_CASE").unwrap();
+    let f64_reference = std::env::var_os("OLS_F64_REFERENCE").is_some();
+    if f64_reference {
+        assert!(case.starts_with("win_f32_") && std::env::var_os("OLS_DUMP_PATH").is_some());
+    }
+    let precision = if case.starts_with("win_f32_") && !f64_reference {
+        "f32"
+    } else {
+        "f64"
+    };
     let cancel = AtomicBool::new(false);
 
     struct SynthSource {
@@ -2848,7 +2982,11 @@ fn ols_multipartition_benchmark() {
                     mode: DiffusionMode::Exact,
                     budget: DiffusionBudget {
                         scratch_bytes: 1,
-                        precision: PrecisionPolicy::PreviewF32,
+                        precision: if f64_reference {
+                            PrecisionPolicy::ExactF64
+                        } else {
+                            PrecisionPolicy::PreviewF32
+                        },
                     },
                 },
                 support,
@@ -2928,30 +3066,17 @@ fn ols_multipartition_benchmark() {
         v.to_bits().hash(&mut hash);
     }
 
-    if let Ok(dump_path) = std::env::var("OLS_DUMP_PATH") {
-        let bytes: Vec<u8> = flat_out.iter().flat_map(|v| v.to_le_bytes()).collect();
-        std::fs::write(&dump_path, bytes).unwrap();
-    }
-    let mut err_str = String::new();
-    if let Ok(ref_path) = std::env::var("OLS_REF_PATH") {
-        let bytes = std::fs::read(&ref_path).unwrap();
-        assert_eq!(bytes.len(), flat_out.len() * 8);
-        let mut max_abs = 0.0_f64;
-        let mut max_rel = 0.0_f64;
-        for (chunk, &got) in bytes.chunks_exact(8).zip(&flat_out) {
-            let exp = f64::from_le_bytes(chunk.try_into().unwrap());
-            let abs = (got - exp).abs();
-            max_abs = max_abs.max(abs);
-            let denom = exp.abs().max(1e-12);
-            max_rel = max_rel.max(abs / denom);
-        }
-        err_str = format!(" max_abs={max_abs:.3e} max_rel={max_rel:.3e}");
-    }
-
     let c = diffusion::ols_counters();
+    assert!(c.inv_ffts > 0, "missing OLS counters for {case}");
+    assert_eq!(
+        c.f32_inv_ffts,
+        if precision == "f32" { c.inv_ffts } else { 0 },
+        "unexpected precision or fallback in {case}"
+    );
+    let err_str = bench_validate(&case, precision, &flat_out, pixels_count * 3);
     let mp_s = pixels_count as f64 / elapsed.as_secs_f64() / 1e6;
     eprintln!(
-        "{case} sel={selection} us={} mp_s={mp_s:.3} in_fft={} psf_fft={} inv_fft={} est_mib={:.2} hash={:x}{err_str}",
+        "{case} sel={selection} precision={precision} us={} mp_s={mp_s:.3} in_fft={} psf_fft={} inv_fft={} est_mib={:.2} hash={:x}{err_str}",
         elapsed.as_micros(),
         c.input_ffts,
         c.psf_ffts,

@@ -7,11 +7,12 @@ mod multiscale;
 mod ols;
 
 #[cfg(test)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct OlsCounters {
     pub input_ffts: usize,
     pub psf_ffts: usize,
     pub inv_ffts: usize,
+    pub f32_inv_ffts: usize,
 }
 
 #[cfg(test)]
@@ -23,28 +24,40 @@ pub(super) struct OlsTrace {
 }
 
 #[cfg(test)]
+struct OlsSummary {
+    total: OlsCounters,
+    unique: OlsCounters,
+}
+
+#[cfg(test)]
 impl OlsTrace {
-    pub(super) fn summary(&self) -> (usize, usize, usize, usize, usize, usize) {
-        let in_total: usize = self.input_keys.values().sum();
-        let in_unique = self.input_keys.len();
-        let psf_total: usize = self.psf_keys.values().sum();
-        let psf_unique = self.psf_keys.len();
-        let inv_total: usize = self.inv_keys.values().sum();
-        let inv_unique = self.inv_keys.len();
-        (
-            in_total, in_unique, psf_total, psf_unique, inv_total, inv_unique,
-        )
+    fn summary(&self) -> OlsSummary {
+        let f32_outputs = self.inv_keys.iter().filter(|(key, _)| key.3);
+        OlsSummary {
+            total: OlsCounters {
+                input_ffts: self.input_keys.values().sum(),
+                psf_ffts: self.psf_keys.values().sum(),
+                inv_ffts: self.inv_keys.values().sum(),
+                f32_inv_ffts: f32_outputs.clone().map(|(_, count)| count).sum(),
+            },
+            unique: OlsCounters {
+                input_ffts: self.input_keys.len(),
+                psf_ffts: self.psf_keys.len(),
+                inv_ffts: self.inv_keys.len(),
+                f32_inv_ffts: f32_outputs.count(),
+            },
+        }
     }
 }
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static OLS_PSF_FFTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static OLS_COUNTERS: std::cell::Cell<OlsCounters> = const {
         std::cell::Cell::new(OlsCounters {
             input_ffts: 0,
             psf_ffts: 0,
             inv_ffts: 0,
+            f32_inv_ffts: 0,
         })
     };
     pub(super) static OLS_TRACE: std::cell::RefCell<Option<OlsTrace>> = const {
@@ -54,7 +67,6 @@ thread_local! {
 
 #[cfg(test)]
 pub(super) fn reset_ols_counters() {
-    OLS_PSF_FFTS.set(0);
     OLS_COUNTERS.set(OlsCounters::default());
 }
 
@@ -72,6 +84,7 @@ pub(super) fn with_ols_trace<R>(f: impl FnOnce() -> R) -> (R, OlsCounters, OlsTr
         .with(|cell| cell.borrow_mut().take())
         .unwrap_or_default();
     let counters = ols_counters();
+    assert_eq!(counters, trace.summary().total);
     (result, counters, trace)
 }
 
@@ -92,7 +105,6 @@ pub(super) fn record_ols_input_fft(ix_b: isize, iy_b: isize, c: usize, is_f32: b
 
 #[cfg(test)]
 pub(super) fn record_ols_psf_fft(p: usize, q: usize, c: usize, is_f32: bool) {
-    OLS_PSF_FFTS.set(OLS_PSF_FFTS.get() + 1);
     let mut cur = OLS_COUNTERS.get();
     cur.psf_ffts += 1;
     OLS_COUNTERS.set(cur);
@@ -107,6 +119,7 @@ pub(super) fn record_ols_psf_fft(p: usize, q: usize, c: usize, is_f32: bool) {
 pub(super) fn record_ols_inv_fft(bx: usize, by: usize, c: usize, is_f32: bool) {
     let mut cur = OLS_COUNTERS.get();
     cur.inv_ffts += 1;
+    cur.f32_inv_ffts += usize::from(is_f32);
     OLS_COUNTERS.set(cur);
     OLS_TRACE.with(|cell| {
         if let Some(trace) = cell.borrow_mut().as_mut() {
