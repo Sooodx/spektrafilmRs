@@ -1,12 +1,12 @@
 # 空间渲染管线真实自动选路基准（`auto_render_benchmark`）
 
-本文档说明 `src/engine/render/auto_bench.rs` 中真实自动选路基准测试的设计、运行方式、输出协议、集成接线位与已知局限。
+本文档说明 `src/engine/render/auto_bench.rs` 中真实自动选路基准测试的设计、运行方式、输出协议、数值校验与已知局限。
 
 ## 设计原则
 
 - **统一走公共一次性请求接缝（ADR 0001）**：所有案例均通过 `SpatialRender::render` 执行 `Frame`、`Overview`、`ViewportRegions` 请求，不直接调用 `execute_frame` 或 `StagedCameraPlan::for_test`，也不修改生产逻辑或公开接口。
 - **固定内存余量，可跨机器复现**：每个案例通过 `RenderContext { memory_headroom: Some(...) }` 传入固定余量（`headroom = 2 * (resident_input_bytes + output_bytes + target_scratch_budget)`），消除宿主机实时可用内存对选路的扰动。
-- **同参真实选路观测**：直接复用内部 `ExportPlan::new`、`OverviewFrame::admit` 与 `SpatialTilePlan::tile_job`，使用与实际渲染请求完全相同的引擎、网格、输出字节数与固定余量输出真实选路标签。
+- **同参选路预检**：计时前用 `ExportPlan::new`、`OverviewFrame::admit` 与 `SpatialTilePlan::tile_job` 按相同参数推导路线，不是对执行器的运行时追踪。计时包含公共请求自身的规划和渲染，不含编码、显示或校验。`Tiled` 的 `src` 只描述首块。
 - **默认小图快测，不默认跑大图**：未设置 `AUTO_BENCH_CASE` 或设为 `all` 时，仅运行 5 个小图核心案例（`overview`、`detail`、`export`、`staged`、`tiled`）；24/45/60/100MP 案例仅在显式指定时运行。
 
 ## 场景与案例一览
@@ -44,8 +44,7 @@
 ### 1. 非忽略小型回归（路由规划 + 公共请求冒烟，无需大图渲染）
 
 ```bash
-CARGO_TARGET_DIR=/home/siuux/SomeApp/spektrafilmRs/target \
-  cargo test --offline --bin spektrafilm-desktop engine::render::tests::auto_bench::
+cargo test --offline --bin spektrafilm-desktop engine::render::tests::auto_bench::
 ```
 
 ### 2. 单案例执行 `auto_render_benchmark`
@@ -53,7 +52,6 @@ CARGO_TARGET_DIR=/home/siuux/SomeApp/spektrafilmRs/target \
 ```bash
 # 示例：固定 6 线程运行单个案例（Debug 定向验证）
 RAYON_NUM_THREADS=6 AUTO_BENCH_CASE=staged \
-  CARGO_TARGET_DIR=/home/siuux/SomeApp/spektrafilmRs/target \
   cargo test --offline --bin spektrafilm-desktop \
   engine::render::tests::auto_bench::auto_render_benchmark -- --ignored --exact --nocapture
 
@@ -81,15 +79,15 @@ staged us=30911499 hash=c415ec66f85876df mp_s=0.127 route=StagedCamera(cam=Ols,t
 tiled us=31615816 hash=33d95e518705835e mp_s=0.124 route=Tiled(sep=false,tile=1536x1024,n=4,w=1,src=Negative(DirectFft)) dims=2560x1536 headroom_mib=0.0 in_fft=0 psf_fft=0 inv_fft=0
 ```
 
-## 共享校验器集成接线位
+## 数值校验与对照
 
-本模块不重复实现文件读写校验，已在 `src/engine/render/auto_bench.rs` 中 `let elapsed = start.elapsed();` 之后保留三处统一接线位（`raw` 与 `err_suffix`）：
+两版测试二进制都必须包含自动选路入口及[共享校验器](render-schedule-benchmark.md)。`0a78dc5` 尚不含此入口。用同一二进制作两端可检查重复性，但不能据此推断版本间性能提升。
 
-1. **`Overview` 分支（`src/engine/render/auto_bench.rs:479-484`）**：`raw: &[u8] = image.as_raw()`，`768×461` `Rgba<u8>`（`1_416_192` 字节）。
-2. **`ViewportRegions` 分支（`src/engine/render/auto_bench.rs:523-528`）**：`raw: &[u8] = image.as_raw()`，`640×480` `Rgba<u8>`（`1_228_800` 字节）。
-3. **`Frame` 分支（`src/engine/render/auto_bench.rs:570-576`）**：`raw: &[f64] = image.as_raw()`，线性 sRGB `Rgb<f64>`（`dims[0] * dims[1] * 3` 个样本；小图为 `2560×1536×3 = 11_796_480`）。
+```bash
+python3 scripts/bench_render.py "$OLD" "$NEW" auto overview detail export staged tiled --verify
+```
 
-将共享校验器返回的误差后缀写入 `err_suffix` 即可自动拼到输出行末尾。
+`--verify` 在计时轮次之外按案例写入、读取参考文件，校验首部、输出长度、有限性与位模式。参考键使用 `auto_<case>`，预览为 RGBA8，导出为线性 RGB f64。每份文件只允许一个案例，不能对 `all` 使用 `OLS_DUMP_PATH` 或 `OLS_REF_PATH`。不同路线的 FFT 舍入可能不同，不能要求 `export`、`staged`、`tiled` 三者哈希相同。低内存预览还关闭了缓存，因此不是只改变内存余量的单变量实验。
 
 ## 已知局限
 

@@ -11,7 +11,7 @@ use super::super::{
     output_bytes,
     plan::{ExportPlan, OverviewFrame, ScanSource, TILE_SCRATCH_BUDGET_BYTES, TileAdmission},
 };
-use super::{Grid, grid_info, linear_target};
+use super::{Grid, bench_validate, grid_info, linear_target};
 use crate::engine::{
     DiffusionFilterFamily, DiffusionFilterSettings, ScannerSettings, Settings, SpatialSettings,
     diffusion,
@@ -476,11 +476,14 @@ fn run_case(case_name: &str) -> CaseReport {
             let elapsed = start.elapsed();
             let counters = diffusion::ols_counters();
             assert_eq!(image.dimensions(), (out_dims[0], out_dims[1]));
-            // Shared dump/ref verification hook point: `image.as_raw()` is `&[u8]`
-            // (RGBA8, `out_dims[0] * out_dims[1] * 4` bytes = 768 * 461 * 4 = 1_416_192).
-            let raw: &[u8] = image.as_raw();
+            let raw = image.as_raw();
             let hash = hash_rgba_u8(raw);
-            let err_suffix = String::new();
+            let err_suffix = bench_validate(
+                &format!("auto_{case_name}"),
+                "rgba8",
+                raw,
+                out_dims[0] as usize * out_dims[1] as usize * 4,
+            );
             let pixels = f64::from(out_dims[0]) * f64::from(out_dims[1]);
             CaseReport {
                 case_name: case_name.to_string(),
@@ -520,11 +523,14 @@ fn run_case(case_name: &str) -> CaseReport {
             let counters = diffusion::ols_counters();
             let image = images.pop().unwrap();
             assert_eq!(image.dimensions(), (region.width, region.height));
-            // Shared dump/ref verification hook point: `image.as_raw()` is `&[u8]`
-            // (RGBA8, `region.width * region.height * 4` bytes = 640 * 480 * 4 = 1_228_800).
-            let raw: &[u8] = image.as_raw();
+            let raw = image.as_raw();
             let hash = hash_rgba_u8(raw);
-            let err_suffix = String::new();
+            let err_suffix = bench_validate(
+                &format!("auto_{case_name}"),
+                "rgba8",
+                raw,
+                region.width as usize * region.height as usize * 4,
+            );
             let pixels = f64::from(region.width) * f64::from(region.height);
             CaseReport {
                 case_name: case_name.to_string(),
@@ -546,8 +552,8 @@ fn run_case(case_name: &str) -> CaseReport {
             let grid = bench_grid(dims, pixel_um);
             let headroom = frame_headroom(dims, grid.info, tier);
             let pipeline = SpatialRender::bind(&engine, grid).unwrap();
-            let plan = inspect_frame_plan(&pipeline, headroom, &cancel);
-            let route = describe_export_plan(&plan);
+            // Drop the inspection plan before the measured request allocates its own.
+            let route = describe_export_plan(&inspect_frame_plan(&pipeline, headroom, &cancel));
             let dir = tempfile::tempdir().unwrap();
             diffusion::reset_ols_counters();
             let start = Instant::now();
@@ -567,12 +573,14 @@ fn run_case(case_name: &str) -> CaseReport {
             let elapsed = start.elapsed();
             let counters = diffusion::ols_counters();
             assert_eq!(image.dimensions(), (dims[0], dims[1]));
-            // Shared dump/ref verification hook point: `image.as_raw()` is `&[f64]`
-            // (linear sRGB f64, `dims[0] * dims[1] * 3` samples; 2560 * 1536 * 3 = 11_796_480
-            // for small cases, or `w * h * 3` for optional 24/45/60/100MP cases).
-            let raw: &[f64] = image.as_raw();
+            let raw = image.as_raw();
             let hash = hash_rgb_f64(raw);
-            let err_suffix = String::new();
+            let err_suffix = bench_validate(
+                &format!("auto_{case_name}"),
+                "f64",
+                raw,
+                dims[0] as usize * dims[1] as usize * 3,
+            );
             let pixels = f64::from(dims[0]) * f64::from(dims[1]);
             CaseReport {
                 case_name: case_name.to_string(),
@@ -611,6 +619,13 @@ fn print_report(report: &CaseReport) {
 #[ignore = "run separately with AUTO_BENCH_CASE=overview|detail|export|staged|tiled (optional: overview_lowmem|detail_lowmem|{export,staged,tiled}_{24,45,60,100}mp|all)"]
 fn auto_render_benchmark() {
     let case_env = std::env::var("AUTO_BENCH_CASE").unwrap_or_else(|_| "all".to_string());
+    if case_env == "all" {
+        assert!(
+            std::env::var_os("OLS_DUMP_PATH").is_none()
+                && std::env::var_os("OLS_REF_PATH").is_none(),
+            "select one AUTO_BENCH_CASE per reference file"
+        );
+    }
     let cases: Vec<&str> = if case_env == "all" {
         DEFAULT_CASES.to_vec()
     } else {
@@ -696,7 +711,10 @@ fn auto_bench_routes_match_expected_plans_without_rendering_large_frames() {
         true,
         detail_headroom(small_grid.info, SMALL_DETAIL_REGION, false),
     );
-    assert!(detail_route.starts_with("ViewportDetail("), "{detail_route}");
+    assert!(
+        detail_route.contains("Negative(Multiscale)"),
+        "{detail_route}"
+    );
     let detail_low_route = inspect_detail_route(
         &preview_pipeline,
         SMALL_DETAIL_REGION,
@@ -704,47 +722,37 @@ fn auto_bench_routes_match_expected_plans_without_rendering_large_frames() {
         detail_headroom(small_grid.info, SMALL_DETAIL_REGION, true),
     );
     assert!(
-        detail_low_route.starts_with("ViewportDetail("),
+        detail_low_route.contains("Negative(DirectFft)"),
         "{detail_low_route}"
     );
 
     // Optional 24/45/60/100MP cases: plan-only verification (no pixel allocation).
-    for (name, expect_tiled) in [
-        ("export_24mp", false),
-        ("staged_24mp", false),
-        ("tiled_24mp", true),
-        ("export_45mp", false),
-        ("staged_45mp", false),
-        ("tiled_45mp", true),
-        ("export_60mp", false),
-        ("staged_60mp", false),
-        ("tiled_60mp", true),
-        ("export_100mp", false),
-        ("staged_100mp", false),
-        ("tiled_100mp", true),
-    ] {
-        let BenchCase::Frame {
-            dims,
-            pixel_um,
-            tier,
-        } = parse_case(name)
-        else {
-            unreachable!();
-        };
-        let grid = bench_grid(dims, pixel_um);
-        let pipeline = SpatialRender::bind(&engine, grid).unwrap();
-        let plan = inspect_frame_plan(&pipeline, frame_headroom(dims, grid.info, tier), &cancel);
-        let route = describe_export_plan(&plan);
-        if expect_tiled {
-            assert!(
-                matches!(plan, ExportPlan::Tiled(..)),
-                "{name} expected Tiled, got {route}"
-            );
-        } else {
-            assert!(
-                !matches!(plan, ExportPlan::Pointwise(_)),
-                "{name} must stay spatial, got {route}"
-            );
+    for mp in [24, 45, 60, 100] {
+        for tier_name in ["export", "staged", "tiled"] {
+            let name = format!("{tier_name}_{mp}mp");
+            let BenchCase::Frame {
+                dims,
+                pixel_um,
+                tier,
+            } = parse_case(&name)
+            else {
+                unreachable!();
+            };
+            let grid = bench_grid(dims, pixel_um);
+            let pipeline = SpatialRender::bind(&engine, grid).unwrap();
+            let plan =
+                inspect_frame_plan(&pipeline, frame_headroom(dims, grid.info, tier), &cancel);
+            let route = describe_export_plan(&plan);
+            match tier {
+                FrameTier::Low => assert!(matches!(plan, ExportPlan::Tiled(..)), "{name}: {route}"),
+                FrameTier::High if mp <= 45 => {
+                    assert!(matches!(plan, ExportPlan::FullFrame(..)), "{name}: {route}")
+                }
+                _ => assert!(
+                    matches!(plan, ExportPlan::StagedCamera(..)),
+                    "{name}: {route}"
+                ),
+            }
         }
     }
 }
@@ -777,7 +785,10 @@ fn auto_bench_public_requests_smoke() {
     let frame_a = run_frame();
     let frame_b = run_frame();
     assert_eq!(frame_a.dimensions(), (dims[0], dims[1]));
-    assert_eq!(hash_rgb_f64(frame_a.as_raw()), hash_rgb_f64(frame_b.as_raw()));
+    assert_eq!(
+        hash_rgb_f64(frame_a.as_raw()),
+        hash_rgb_f64(frame_b.as_raw())
+    );
 
     // Public Overview + ViewportRegions + render.
     let preview_pipeline = SpatialRender::bind(Some(&engine), grid).unwrap();
