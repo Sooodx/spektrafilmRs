@@ -1,0 +1,87 @@
+name: Linux CI
+
+on:
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "assets/**"
+      - "src/**"
+      - "tests/**"
+      - ".github/workflows/ci.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "assets/**"
+      - "src/**"
+      - "tests/**"
+      - ".github/workflows/ci.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: linux-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Format, Clippy & Test (Ubuntu)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config autoconf automake libtool \
+            libjpeg-dev liblcms2-dev zlib1g-dev \
+            libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev libvulkan-dev
+
+      - name: Cache LibRaw 0.22.3
+        id: cache-libraw
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/libraw-0.22.3
+          key: libraw-0.22.3-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Build LibRaw 0.22.3
+        if: steps.cache-libraw.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          prefix="$HOME/.cache/libraw-0.22.3"
+          src="$(mktemp -d)"
+          trap 'rm -rf "$src"' EXIT
+          git clone --depth 1 --branch 0.22.3 https://github.com/LibRaw/LibRaw.git "$src/LibRaw"
+          cd "$src/LibRaw"
+          autoreconf --install
+          ./configure --prefix="$prefix" --disable-examples
+          make -j"$(nproc)" install
+
+      - name: Configure LibRaw environment
+        run: |
+          prefix="$HOME/.cache/libraw-0.22.3"
+          echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          PKG_CONFIG_PATH="$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" pkg-config --atleast-version=0.22 libraw_r
+
+      - name: Format check
+        run: cargo fmt --check
+
+      - name: Clippy check
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run test suite
+        run: cargo test --locked

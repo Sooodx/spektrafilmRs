@@ -3125,7 +3125,7 @@ fn ols_multipartition_benchmark() {
                 )
                 .unwrap();
             elapsed = start.elapsed();
-            flat_out = image.as_raw().iter().map(|&v| f64::from(v)).collect();
+            flat_out = image.as_raw().to_vec();
         }
         _ => panic!("unknown OLS_BENCH_CASE: {case}"),
     }
