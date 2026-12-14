@@ -1892,57 +1892,95 @@ impl WindowDiffusionPlan {
 
     /// Exact export's FFT limit chooses the algorithm; bounded preview also
     /// admits the output and source scratch before any pixels are pulled.
-    pub(super) fn admit_exact(
+    pub(super) fn admit_exact<T>(
         spec: DiffusionSpec,
         support: DiffusionSupport,
         blocks: Option<u32>,
         render_bytes: u64,
-        fill: impl FnOnce([u32; 2], u64) -> Result<u64, DiffusionError>,
-    ) -> Result<(Self, u64), DiffusionError> {
-        let plan = Self::exact(spec, support);
-        let [_, _, w, h] = spec.out_rect;
-        let pad = plan.local_pad_px().saturating_mul(2);
-        let dims = blocks.map_or([w.saturating_add(pad), h.saturating_add(pad)], |span| {
+        fill: impl FnOnce([u32; 2], u64) -> Result<(T, u64), DiffusionError>,
+    ) -> Result<(Self, u64, T), DiffusionError> {
+        let hard_limit = spec
+            .budget
+            .precision
+            .is_f32()
+            .then_some(spec.budget.scratch_bytes);
+        let limit = hard_limit.map_or(render_bytes, |bytes| bytes.min(render_bytes));
+        Self::exact(spec, support).admit_exact_candidate(blocks, limit, hard_limit, fill)
+    }
+
+    /// A detail leaf cannot recover Direct FFT by splitting its output rectangle.
+    /// Replan the source against each strategy's own concurrent allocations.
+    pub(super) fn admit_detail_leaf_exact<T>(
+        spec: DiffusionSpec,
+        support: DiffusionSupport,
+        blocks: Option<u32>,
+        render_bytes: u64,
+        mut fill: impl FnMut([u32; 2], u64) -> Result<(T, u64), DiffusionError>,
+    ) -> Result<(Self, u64, T), DiffusionError> {
+        debug_assert!(spec.budget.precision.is_f32());
+        let limit = render_bytes.min(spec.budget.scratch_bytes);
+        let preferred = Self::exact(spec, support);
+        let mut admit =
+            |plan: Self| plan.admit_exact_candidate(blocks, limit, Some(limit), &mut fill);
+        match (admit(preferred), preferred.strategy) {
+            (Err(DiffusionError::WindowTooLarge), Strategy::DirectFft { radius }) => {
+                // Use the request's PreviewF32, not Direct FFT's small-window F64 promotion.
+                admit(Self::with_strategy(
+                    spec,
+                    Strategy::PartitionedOls {
+                        radius,
+                        config: ols::Config::new(u64::MAX),
+                    },
+                ))
+            }
+            (result, _) => result,
+        }
+    }
+
+    fn admit_exact_candidate<T>(
+        self,
+        blocks: Option<u32>,
+        limit: u64,
+        hard_limit: Option<u64>,
+        fill: impl FnOnce([u32; 2], u64) -> Result<(T, u64), DiffusionError>,
+    ) -> Result<(Self, u64, T), DiffusionError> {
+        let [_, _, w, h] = self.out_rect;
+        let pad = self.local_pad_px().saturating_mul(2);
+        let halo = [w.saturating_add(pad), h.saturating_add(pad)];
+        let dims = blocks.map_or(halo, |span| {
             [SAMPLE_BLOCK_SIDE.saturating_mul(span), SAMPLE_BLOCK_SIDE]
         });
-        let clipped = std::array::from_fn(|i| dims[i].min(spec.full_dims[i]));
+        let clipped = std::array::from_fn(|i| dims[i].min(self.full_dims[i]));
         let out = (u64::from(w) * u64::from(h)).saturating_mul(size_of::<Channels>() as u64);
-        let limit = if spec.budget.precision.is_f32() {
-            render_bytes.min(spec.budget.scratch_bytes)
-        } else {
-            render_bytes
-        };
-        // Camera f64 OLS also pulls through the sample cache. Reserve this
-        // once, even when a nested print source is developing a camera window.
-        let expensive = blocks.is_some() || plan.uses_exact_f64_ols();
+        // Camera f64 OLS also pulls through the sample cache, even in a nested print source.
+        let expensive = blocks.is_some() || self.uses_exact_f64_ols();
         let available = limit.saturating_sub(out);
-        let overlap = if plan.uses_ols() {
-            plan.with_ols_limit(0).windowed_scratch_bytes(0, expensive)
+        let overlap = if self.uses_ols() {
+            self.with_ols_limit(0).windowed_scratch_bytes(0, expensive)
         } else if blocks.is_some() {
             // Direct FFT and source development are disjoint; only blocks live across both.
-            plan.sample_bytes([w.saturating_add(pad), h.saturating_add(pad)])
+            self.sample_bytes(halo)
         } else {
             0
         };
-        let fill_bytes = fill(clipped, available.saturating_sub(overlap))?;
-        let plan = if plan.uses_ols() {
+        let (source, fill_bytes) = fill(clipped, available.saturating_sub(overlap))?;
+        let plan = if self.uses_ols() {
             let cache = if expensive {
-                plan.sample_bytes([2 * SAMPLE_BLOCK_SIDE - 1; 2])
+                self.sample_bytes([2 * SAMPLE_BLOCK_SIDE - 1; 2])
             } else {
                 0
             };
-            plan.with_ols_limit(available.saturating_sub(cache).saturating_sub(fill_bytes))
+            self.with_ols_limit(available.saturating_sub(cache).saturating_sub(fill_bytes))
         } else {
-            plan
+            self
         };
-        let scratch = plan.windowed_scratch_bytes(fill_bytes, expensive);
-        let peak = scratch.saturating_add(out);
-        if spec.budget.precision.is_f32() && plan.is_active() && peak > spec.budget.scratch_bytes {
-            // A smaller group can recover a cheap multiscale or direct pass.
-            // Do not force OLS on a large union that would otherwise split.
+        let peak = plan
+            .windowed_scratch_bytes(fill_bytes, expensive)
+            .saturating_add(out);
+        if self.is_active() && hard_limit.is_some_and(|limit| peak > limit) {
             Err(DiffusionError::WindowTooLarge)
         } else {
-            Ok((plan, peak))
+            Ok((plan, peak, source))
         }
     }
 
@@ -2601,6 +2639,115 @@ mod tests {
         })
         .unwrap()
         .unwrap_or_else(|| WindowDiffusionPlan::exact(spec, support))
+    }
+
+    #[test]
+    fn leaf_ols_keeps_preview_precision_and_checks_the_effective_limit() {
+        let spec = DiffusionSpec {
+            settings: DiffusionFilterSettings {
+                enabled: true,
+                family: DiffusionFilterFamily::CineBloom,
+                strength: 0.75,
+                halo_warmth: -0.85,
+                ..Default::default()
+            },
+            pixel_um: 32.6,
+            full_dims: [4096, 3072],
+            out_rect: [1400, 1200, 258, 258],
+            mode: DiffusionMode::Exact,
+            budget: DiffusionBudget::PREVIEW,
+        };
+        let support =
+            DiffusionSupport::new(spec.settings, spec.pixel_um, spec.full_dims, spec.mode);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let direct = WindowDiffusionPlan::exact(spec, support);
+            assert!(matches!(direct.strategy, Strategy::DirectFft { .. }));
+            assert_eq!(direct.budget.precision, PrecisionPolicy::ExactF64);
+            let admit = |bytes| {
+                WindowDiffusionPlan::admit_detail_leaf_exact(spec, support, None, bytes, |_, _| {
+                    Ok(((), 0))
+                })
+            };
+            let (ols, _, ()) = admit(72 << 20).unwrap();
+            assert!(ols.uses_ols());
+            assert_eq!(ols.budget.precision, PrecisionPolicy::PreviewF32);
+            let floor = ols.with_ols_limit(0).windowed_scratch_bytes(0, false) + 258 * 258 * 24;
+            assert_eq!(admit(floor).unwrap().1, floor);
+            assert!(matches!(
+                admit(floor - 1),
+                Err(DiffusionError::WindowTooLarge)
+            ));
+        });
+    }
+
+    #[test]
+    fn leaf_ols_readmits_expensive_source_and_does_not_retry_other_errors() {
+        let spec = DiffusionSpec {
+            settings: DiffusionFilterSettings {
+                enabled: true,
+                family: DiffusionFilterFamily::CineBloom,
+                strength: 0.75,
+                halo_warmth: 0.35,
+                ..Default::default()
+            },
+            pixel_um: 6.0,
+            full_dims: [6000, 4000],
+            out_rect: [2000, 1500, 258, 258],
+            mode: DiffusionMode::Exact,
+            budget: DiffusionBudget::PREVIEW,
+        };
+        let support =
+            DiffusionSupport::new(spec.settings, spec.pixel_um, spec.full_dims, spec.mode);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(6)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let mut available = Vec::new();
+            let (window, peak, accepted_source) = WindowDiffusionPlan::admit_detail_leaf_exact(
+                spec,
+                support,
+                Some(3),
+                spec.budget.scratch_bytes,
+                |dims, budget| {
+                    assert_eq!(dims, [1536, 512]);
+                    available.push(budget);
+                    // The source plan is valid with enough scratch for its development.
+                    let fill = 64 << 20;
+                    if budget < fill {
+                        return Err(DiffusionError::WindowTooLarge);
+                    }
+                    Ok((available.len(), fill))
+                },
+            )
+            .unwrap();
+            assert_eq!(available.len(), 2);
+            assert_eq!(available[0], 0);
+            assert_eq!(accepted_source, 2);
+            assert!(window.uses_ols() && peak <= spec.budget.scratch_bytes);
+
+            for error in [
+                DiffusionError::Cancelled,
+                DiffusionError::OutOfBudget,
+                DiffusionError::SourceIo(io::Error::other("source read failed")),
+                DiffusionError::InvalidPlan,
+            ] {
+                let kind = std::mem::discriminant(&error);
+                let mut pending = Some(error);
+                let result = WindowDiffusionPlan::admit_detail_leaf_exact::<()>(
+                    spec,
+                    support,
+                    Some(3),
+                    spec.budget.scratch_bytes,
+                    |_, _| Err(pending.take().unwrap()),
+                );
+                assert_eq!(std::mem::discriminant(&result.unwrap_err()), kind);
+            }
+        });
     }
 
     struct SliceSource<'a> {

@@ -2411,7 +2411,7 @@ fn optical_diffusion_preview_timings() {
     };
 
     let t = Instant::now();
-    let _ = photo
+    let baseline = photo
         .preview_region(Rotation::None, None, zoom_a, Some(&no_diff), &cancelled)
         .unwrap();
     let base_ms = t.elapsed().as_secs_f64() * 1000.0;
@@ -2458,12 +2458,17 @@ fn optical_diffusion_preview_timings() {
     let strength_ms = t.elapsed().as_secs_f64() * 1000.0;
 
     let t = Instant::now();
-    let _ = fresh_photo
+    let exact_uncached = fresh_photo
         .preview_session(Rotation::None, None, Some(&e1))
         .unwrap()
         .region(zoom_a, None, &cancelled)
         .unwrap();
     let exact_uncached_ms = t.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(exact_uncached.dimensions(), (1280, 800));
+    assert_ne!(
+        exact_uncached, baseline,
+        "fallback must still apply optical diffusion"
+    );
 
     println!(
         "24MP 1:1 1280x800 CineBloom: no_diff={base_ms:.1} ms | multiscale cold={cold_ms:.1} ms, pan={pan_ms:.1} ms, strength={strength_ms:.1} ms | exact_f32_uncached={exact_uncached_ms:.1} ms"

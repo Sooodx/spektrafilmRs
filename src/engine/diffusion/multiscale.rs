@@ -1305,7 +1305,7 @@ mod tests {
             .is_none()
         );
         assert!(
-            WindowDiffusionPlan::admit_exact(spec, support, Some(1), u64::MAX, |_, _| Ok(0))
+            WindowDiffusionPlan::admit_exact(spec, support, Some(1), u64::MAX, |_, _| Ok(((), 0)))
                 .is_ok()
         );
     }

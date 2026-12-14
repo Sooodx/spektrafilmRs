@@ -1906,6 +1906,74 @@ fn viewport_headroom_preflights_mixed_strides_and_counts_the_union_raster() {
 }
 
 #[test]
+fn viewport_detail_admits_an_uncached_24mp_cinebloom_leaf() {
+    let info = grid_info([6000, 4000], 35_000.0 / 6000.0);
+    let request = PreviewRegion {
+        x: 2000,
+        y: 1500,
+        width: 1280,
+        height: 800,
+        stride: 1,
+    };
+    let cancelled = AtomicBool::new(false);
+    let grid = Grid {
+        info,
+        pixel: |_, _| {
+            // Observe the first source pull without running the large convolution in debug.
+            cancelled.store(true, Ordering::Relaxed);
+            [0.25; 3]
+        },
+    };
+    let engine = Engine::new(Settings {
+        spatial: SpatialSettings {
+            camera_diffusion: DiffusionFilterSettings {
+                family: DiffusionFilterFamily::CineBloom,
+                strength: 0.75,
+                halo_warmth: 0.35,
+                ..filter()
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    let pipeline = SpatialRender::bind(Some(&engine), grid).unwrap();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(6)
+        .build()
+        .unwrap();
+    let neighbour = PreviewRegion {
+        x: 2300,
+        y: 1700,
+        ..request
+    };
+    let mixed = PreviewRegion {
+        x: 575,
+        y: 425,
+        width: 32,
+        height: 32,
+        stride: 4,
+    };
+    pool.install(|| {
+        for requests in [&[request][..], &[request, neighbour], &[request, mixed]] {
+            cancelled.store(false, Ordering::Relaxed);
+            let result = pipeline.render(
+                ViewportRegions {
+                    requests,
+                    cache: None,
+                },
+                RenderContext {
+                    cancelled: &cancelled,
+                    memory_headroom: Some(2 << 30),
+                },
+            );
+            assert!(matches!(result, Err(RenderError::Cancelled)), "{result:?}");
+            assert!(cancelled.load(Ordering::Relaxed));
+        }
+    });
+}
+
+#[test]
 fn viewport_detail_cache_distinguishes_exact_and_multiscale_camera() {
     let info = grid_info([2112, 2112], 0.6);
     let reads = AtomicUsize::new(0);

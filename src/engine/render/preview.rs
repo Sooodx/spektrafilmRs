@@ -219,10 +219,6 @@ impl<G: PixelGrid> SpatialRender<G, Option<&Engine>> {
         cancelled: &AtomicBool,
     ) -> Result<Vec<RgbaImage>, DiffusionError> {
         check_cancelled(cancelled)?;
-        let admission = |max_render_bytes| TileAdmission::Bounded {
-            max_render_bytes,
-            may_share_negative: cache.is_some(),
-        };
         if regions.len() < 2 || regions.iter().any(|r| r.stride != regions[0].stride) {
             let jobs = regions
                 .iter()
@@ -238,8 +234,12 @@ impl<G: PixelGrid> SpatialRender<G, Option<&Engine>> {
                                 engine,
                                 cache.is_some(),
                             );
-                            let (job, _) =
-                                plan.tile_job(interior, engine, false, admission(scratch_limit))?;
+                            let job = plan.detail_leaf_job(
+                                interior,
+                                engine,
+                                scratch_limit,
+                                cache.is_some(),
+                            )?;
                             Ok((plan, job))
                         })
                         .transpose()
@@ -301,15 +301,14 @@ impl<G: PixelGrid> SpatialRender<G, Option<&Engine>> {
             }
             let (group, rest) = remaining.split_at(count);
             remaining = rest;
-            jobs.extend(plan_detail_group(
+            jobs.extend(plan_spatial_detail_group(
                 group,
                 padded_pixels,
                 cancelled,
-                |group, rect| {
-                    let limit = detail_scratch_limit(scratch_limit, group.len(), rect)?;
-                    plan.tile_job(rect, engine, false, admission(limit))
-                        .map(|(job, _)| job)
-                },
+                plan,
+                engine,
+                scratch_limit,
+                cache.is_some(),
             )?);
         }
         for (group, job) in jobs {
@@ -398,6 +397,33 @@ fn detail_scratch_limit(
 }
 
 type DetailGroup<'a> = &'a [(usize, CropRect)];
+
+fn plan_spatial_detail_group<'a>(
+    group: DetailGroup<'a>,
+    padded_pixels: impl Fn(CropRect) -> u64,
+    cancelled: &AtomicBool,
+    plan: SpatialTilePlan,
+    engine: &Engine,
+    scratch_limit: u64,
+    may_share_negative: bool,
+) -> Result<Vec<(DetailGroup<'a>, TileJob)>, DiffusionError> {
+    plan_detail_group(group, padded_pixels, cancelled, |group, rect| {
+        if group.len() == 1 {
+            return plan.detail_leaf_job(rect, engine, scratch_limit, may_share_negative);
+        }
+        let limit = detail_scratch_limit(scratch_limit, group.len(), rect)?;
+        plan.tile_job(
+            rect,
+            engine,
+            false,
+            TileAdmission::Bounded {
+                max_render_bytes: limit,
+                may_share_negative,
+            },
+        )
+        .map(|(job, _)| job)
+    })
+}
 
 fn plan_detail_group<'a, T>(
     group: DetailGroup<'a>,
@@ -645,6 +671,203 @@ mod tests {
                 .collect::<Vec<_>>(),
             (0..16).collect::<Vec<_>>()
         );
+    }
+
+    fn camera_uses_ols(job: &TileJob) -> bool {
+        let super::super::plan::ScanSource::Negative(negative) = job.source else {
+            panic!("expected a camera-only tile")
+        };
+        let camera = negative.camera.unwrap();
+        assert!(!camera.is_multiscale());
+        camera.uses_ols()
+    }
+
+    #[test]
+    fn detail_leaves_recover_the_100mp_camera_strategy_inversion() {
+        use crate::engine::{
+            DiffusionFilterFamily::*, DiffusionFilterSettings, Settings, SpatialSettings,
+        };
+        let dims = [11327, 8736];
+        let pixel_um = 35_000.0 / f64::from(dims[0]);
+        let limit = TILE_SCRATCH_BUDGET_BYTES;
+        let first = CropRect {
+            x: 4500,
+            y: 4000,
+            width: 258,
+            height: 258,
+        };
+        let second = CropRect {
+            x: first.x + 256,
+            ..first
+        };
+        let pair = [(1, first), (0, second)];
+        let cancel = AtomicBool::new(false);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(6)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            for (family, radius, already_ols) in [
+                (CineBloom, 4367, true),
+                (BlackProMist, 2460, false),
+                (Glimmerglass, 1683, false),
+            ] {
+                let engine = Engine::new(Settings {
+                    spatial: SpatialSettings {
+                        camera_diffusion: DiffusionFilterSettings {
+                            enabled: true,
+                            family,
+                            strength: 0.75,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .unwrap();
+                let plan = SpatialTilePlan::new_preview(
+                    SampleGrid {
+                        native_dims: dims,
+                        origin: SpatialOrigin::default(),
+                        stride: 1,
+                    },
+                    pixel_um,
+                    &engine,
+                    true,
+                );
+                assert_eq!(plan.camera_exact_pad(), radius);
+                let ordinary = plan.tile_job(
+                    first,
+                    &engine,
+                    false,
+                    TileAdmission::Bounded {
+                        max_render_bytes: limit,
+                        may_share_negative: true,
+                    },
+                );
+                if already_ols {
+                    assert!(camera_uses_ols(&ordinary.unwrap().0));
+                } else {
+                    assert!(
+                        matches!(ordinary, Err(DiffusionError::WindowTooLarge)),
+                        "{family:?}"
+                    );
+                }
+                assert!(camera_uses_ols(
+                    &plan.detail_leaf_job(first, &engine, limit, true).unwrap()
+                ));
+
+                let pad = plan.viewport_padding_hint(&engine, limit).total;
+                let jobs = plan_spatial_detail_group(
+                    &pair,
+                    |r| r.padded(pad, (dims[0], dims[1])).pixels(),
+                    &cancel,
+                    plan,
+                    &engine,
+                    limit,
+                    true,
+                )
+                .unwrap();
+                assert_eq!(jobs.len(), if already_ols { 1 } else { 2 }, "{family:?}");
+                assert!(jobs.iter().all(|(_, job)| camera_uses_ols(job)));
+                assert_eq!(
+                    jobs.iter()
+                        .flat_map(|(group, _)| group.iter().map(|(i, _)| *i))
+                        .collect::<Vec<_>>(),
+                    [1, 0]
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn a_detail_union_splits_into_direct_leaves_even_when_union_ols_would_fit() {
+        use crate::engine::{
+            DiffusionFilterFamily, DiffusionFilterSettings, Settings, SpatialSettings,
+        };
+        let dims = [4096, 3072];
+        let engine = Engine::new(Settings {
+            spatial: SpatialSettings {
+                camera_diffusion: DiffusionFilterSettings {
+                    enabled: true,
+                    family: DiffusionFilterFamily::CineBloom,
+                    strength: 0.75,
+                    halo_warmth: -0.85,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        let plan = SpatialTilePlan::new_preview(
+            SampleGrid {
+                native_dims: dims,
+                origin: SpatialOrigin::default(),
+                stride: 1,
+            },
+            25.0,
+            &engine,
+            false,
+        );
+        let first = CropRect {
+            x: 1600,
+            y: 1200,
+            width: 258,
+            height: 258,
+        };
+        let second = CropRect {
+            x: first.x + 256,
+            ..first
+        };
+        let union = first.union(second);
+        let group = [(0, first), (1, second)];
+        let area = |rect: CropRect| {
+            rect.padded(plan.camera_exact_pad(), (dims[0], dims[1]))
+                .pixels()
+        };
+        assert!(area(union) * 4 <= (area(first) + area(second)) * 3);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let (preferred, peak) = plan
+                .tile_job(
+                    union,
+                    &engine,
+                    false,
+                    TileAdmission::Bounded {
+                        max_render_bytes: TILE_SCRATCH_BUDGET_BYTES,
+                        may_share_negative: false,
+                    },
+                )
+                .unwrap();
+            assert!(!camera_uses_ols(&preferred));
+            // The union alone misses by one byte after charging the extra raster.
+            let scratch_limit = peak.render_peak_bytes + union.pixels() * 4 - 1;
+            let union_limit = detail_scratch_limit(scratch_limit, group.len(), union).unwrap();
+            assert!(camera_uses_ols(
+                &plan
+                    .detail_leaf_job(union, &engine, union_limit, false)
+                    .unwrap()
+            ));
+            let jobs = plan_spatial_detail_group(
+                &group,
+                area,
+                &AtomicBool::new(false),
+                plan,
+                &engine,
+                scratch_limit,
+                false,
+            )
+            .unwrap();
+            assert_eq!(jobs.len(), 2);
+            for ((leaf, job), expected) in jobs.iter().zip(group) {
+                assert_eq!(*leaf, &[expected]);
+                assert!(!camera_uses_ols(job));
+            }
+        });
     }
 
     #[test]

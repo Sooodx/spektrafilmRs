@@ -45,6 +45,10 @@ pub(super) enum TileAdmission {
         max_render_bytes: u64,
         may_share_negative: bool,
     },
+    // A second static attempt, only after an indivisible detail tile was refused.
+    DetailLeafRetry {
+        max_render_bytes: u64,
+    },
 }
 
 impl TileAdmission {
@@ -53,7 +57,27 @@ impl TileAdmission {
             Self::Export => true,
             Self::Bounded {
                 max_render_bytes, ..
-            } => bytes <= max_render_bytes,
+            }
+            | Self::DetailLeafRetry { max_render_bytes } => bytes <= max_render_bytes,
+        }
+    }
+
+    fn retrying_detail_leaf(self) -> bool {
+        matches!(self, Self::DetailLeafRetry { .. })
+    }
+
+    fn exact_window<T>(
+        self,
+        spec: DiffusionSpec,
+        support: DiffusionSupport,
+        blocks: Option<u32>,
+        bytes: u64,
+        fill: impl FnMut([u32; 2], u64) -> Result<(T, u64), DiffusionError>,
+    ) -> Result<(WindowDiffusionPlan, u64, T), DiffusionError> {
+        if self.retrying_detail_leaf() {
+            WindowDiffusionPlan::admit_detail_leaf_exact(spec, support, blocks, bytes, fill)
+        } else {
+            WindowDiffusionPlan::admit_exact(spec, support, blocks, bytes, fill)
         }
     }
 
@@ -63,14 +87,16 @@ impl TileAdmission {
             Self::Export => TILE_SCRATCH_BUDGET_BYTES,
             Self::Bounded {
                 max_render_bytes, ..
-            } => max_render_bytes,
+            }
+            | Self::DetailLeafRetry { max_render_bytes } => max_render_bytes,
         }
     }
 
     fn multiscale_spec(self, mut spec: DiffusionSpec) -> DiffusionSpec {
         if let Self::Bounded {
             max_render_bytes, ..
-        } = self
+        }
+        | Self::DetailLeafRetry { max_render_bytes } = self
         {
             spec.budget.scratch_bytes = spec.budget.scratch_bytes.min(max_render_bytes);
         }
@@ -721,16 +747,21 @@ impl SpatialTilePlan {
             return Ok(None);
         }
         let spec = self.spec(padded, engine.active_camera_diffusion());
-        if let Some(window) = WindowDiffusionPlan::admit_multiscale(
-            admission.multiscale_spec(spec),
-            support,
-            0,
-            |_, _| Ok(NearSourceScratch::default()),
-        )? {
+        let mut multiscale = admission.multiscale_spec(spec);
+        if admission.retrying_detail_leaf() {
+            // In a print source this is the remainder after the outer window's overlap.
+            multiscale.budget.scratch_bytes = multiscale.budget.scratch_bytes.min(ols_budget);
+        }
+        if let Some(window) =
+            WindowDiffusionPlan::admit_multiscale(multiscale, support, 0, |_, _| {
+                Ok(NearSourceScratch::default())
+            })?
+        {
             return Ok(Some(window));
         }
-        WindowDiffusionPlan::admit_exact(spec, support, None, ols_budget, |_, _| Ok(0))
-            .map(|(window, _)| Some(window))
+        admission
+            .exact_window(spec, support, None, ols_budget, |_, _| Ok(((), 0)))
+            .map(|(window, _, ())| Some(window))
     }
 
     pub(super) fn negative_with_pull(
@@ -754,6 +785,21 @@ impl SpatialTilePlan {
         ols_budget: u64,
     ) -> Result<NegativePlan, DiffusionError> {
         let padded = interior.padded(self.post_camera_neg_pad, self.grid.dimensions());
+        self.admit_negative(interior, padded, engine, admission, ols_budget)
+    }
+
+    fn admit_negative(
+        self,
+        interior: CropRect,
+        padded: CropRect,
+        engine: &Engine,
+        admission: TileAdmission,
+        ols_budget: u64,
+    ) -> Result<NegativePlan, DiffusionError> {
+        if admission.retrying_detail_leaf() && engine.film_stage_scratch_bytes(padded) > ols_budget
+        {
+            return Err(DiffusionError::WindowTooLarge);
+        }
         Ok(NegativePlan {
             interior,
             padded,
@@ -781,14 +827,13 @@ impl SpatialTilePlan {
         let [fw, fh] = self.dims();
         let pad = self.post_camera_neg_pad.saturating_mul(2);
         let padded = CropRect::full(w.saturating_add(pad).min(fw), h.saturating_add(pad).min(fh));
-        let camera = self.camera_window(padded, engine, admission, ols_budget)?;
-        let negative = NegativePlan {
-            interior: CropRect::full(w, h),
-            padded,
-            camera,
-        };
+        let negative =
+            self.admit_negative(CropRect::full(w, h), padded, engine, admission, ols_budget)?;
         Ok((
-            PrintPullPlan { camera, blocks },
+            PrintPullPlan {
+                camera: negative.camera,
+                blocks,
+            },
             negative.peak(engine, false, self.dims(), false),
         ))
     }
@@ -814,12 +859,12 @@ impl SpatialTilePlan {
             diffusion::sample_cache_bytes(self.dims(), MAX_CACHED_SAMPLE_BLOCKS as u64);
         if separate {
             let block_bytes = diffusion::sample_cache_bytes(self.dims(), 1);
-            let (window, peak) = WindowDiffusionPlan::admit_exact(
+            let (window, peak, ()) = admission.exact_window(
                 spec,
                 support,
                 Some(1),
                 admission.ols_budget(),
-                |_, _| Ok(block_bytes),
+                |_, _| Ok(((), block_bytes)),
             )?;
             return Ok((
                 ScanSource::Scratch(window),
@@ -884,29 +929,31 @@ impl SpatialTilePlan {
             }
         }
         let rect = scan.padded(support.exact_pad(), self.grid.dimensions());
-        if rect.pixels() <= MAX_MATERIALIZED_ENLARGER_PIXELS
+        // The first pass already considered materialization. On retry, bound the print
+        // source by its block pulls instead of retrying a large materialized negative.
+        if !admission.retrying_detail_leaf()
+            && rect.pixels() <= MAX_MATERIALIZED_ENLARGER_PIXELS
             && let Some(candidate) = self.admit_materialized(scan, rect, engine, admission)?
             && admission.fits(candidate.1.render_peak(finish_bytes))
         {
             return Ok(candidate);
         }
-        let mut pull = None;
-        let (window, peak) = WindowDiffusionPlan::admit_exact(
+        if admission.retrying_detail_leaf()
+            && !admission.fits(finish_bytes.saturating_add(cache_bytes))
+        {
+            return Err(DiffusionError::WindowTooLarge);
+        }
+        let (window, peak, pull) = admission.exact_window(
             spec,
             support,
             Some(blocks),
             admission.ols_budget(),
-            |dims, available| {
-                let (source, bytes) =
-                    self.print_pull(dims, engine, blocks, admission, available)?;
-                pull = Some(source);
-                Ok(bytes)
-            },
+            |dims, available| self.print_pull(dims, engine, blocks, admission, available),
         )?;
         Ok((
             ScanSource::Windowed {
                 window,
-                pull: pull.expect("admitted block source"),
+                pull,
                 coarse: None,
             },
             ScanScratch {
@@ -959,6 +1006,30 @@ impl SpatialTilePlan {
         )))
     }
 
+    pub(super) fn detail_leaf_job(
+        self,
+        interior: CropRect,
+        engine: &Engine,
+        max_render_bytes: u64,
+        may_share_negative: bool,
+    ) -> Result<TileJob, DiffusionError> {
+        let ordinary = TileAdmission::Bounded {
+            max_render_bytes,
+            may_share_negative,
+        };
+        let result = self.tile_job(interior, engine, false, ordinary);
+        match result {
+            Err(DiffusionError::WindowTooLarge) => self.tile_job(
+                interior,
+                engine,
+                false,
+                TileAdmission::DetailLeafRetry { max_render_bytes },
+            ),
+            _ => result,
+        }
+        .map(|(job, _)| job)
+    }
+
     pub(super) fn tile_job(
         self,
         interior: CropRect,
@@ -971,6 +1042,9 @@ impl SpatialTilePlan {
             .then(|| self.negative(interior, engine, admission, admission.ols_budget()))
             .transpose()?;
         let finish = engine.spatial_export_finish_bytes(scan_rect, self.dims());
+        if admission.retrying_detail_leaf() && !admission.fits(finish) {
+            return Err(DiffusionError::WindowTooLarge);
+        }
         let (source, scratch) = self.admit_scan(scan_rect, engine, separate, admission, finish)?;
         let render_peak_bytes = scratch.render_peak(finish);
         if !admission.fits(render_peak_bytes) {
@@ -1789,6 +1863,170 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn detail_leaf_enlarger_readmits_block_sources_without_bypassing_dir() {
+        let optical = DiffusionFilterSettings {
+            enabled: true,
+            family: DiffusionFilterFamily::CineBloom,
+            strength: 0.75,
+            halo_warmth: 0.35,
+            ..Default::default()
+        };
+        let rect = CropRect {
+            x: 3000,
+            y: 2100,
+            width: 258,
+            height: 258,
+        };
+        let make = |dims: [u32; 2], dir: Option<f64>, camera: bool| {
+            let engine = Engine::new(Settings {
+                spatial: SpatialSettings {
+                    camera_diffusion: DiffusionFilterSettings {
+                        enabled: camera,
+                        family: DiffusionFilterFamily::BlackProMist,
+                        halo_warmth: -0.65,
+                        ..optical
+                    },
+                    enlarger_diffusion: optical,
+                    dir_diffusion_enabled: dir.is_some(),
+                    dir_diffusion_scale: dir.unwrap_or(1.0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+            let spatial = SpatialTilePlan::new_preview(
+                SampleGrid {
+                    native_dims: dims,
+                    origin: SpatialOrigin::default(),
+                    stride: 1,
+                },
+                35_000.0 / f64::from(dims[0]),
+                &engine,
+                false,
+            );
+            (engine, spatial)
+        };
+        let limit = TILE_SCRATCH_BUDGET_BYTES;
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(6)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            for (dims, dir, camera, blocks) in [
+                ([6000, 4000], None, false, 1),
+                ([5200, 3400], Some(0.25), false, 3),
+                ([6000, 4000], None, true, 1),
+            ] {
+                let (engine, spatial) = make(dims, dir, camera);
+                assert!(matches!(
+                    spatial.tile_job(
+                        rect,
+                        &engine,
+                        false,
+                        TileAdmission::Bounded {
+                            max_render_bytes: limit,
+                            may_share_negative: false,
+                        }
+                    ),
+                    Err(DiffusionError::WindowTooLarge)
+                ));
+                let job = spatial
+                    .detail_leaf_job(rect, &engine, limit, false)
+                    .unwrap_or_else(|err| {
+                        panic!("{dims:?}, DIR {dir:?}, camera {camera}: {err:?}")
+                    });
+                let ScanSource::Windowed { window, pull, .. } = job.source else {
+                    panic!("expected windowed enlarger for DIR {dir:?}, camera {camera}");
+                };
+                assert!(window.uses_ols());
+                assert_eq!(pull.blocks, blocks);
+                if camera {
+                    let parent = pull.camera.unwrap();
+                    assert!(parent.uses_ols() && !parent.uses_exact_f64_ols());
+                    let edge = spatial
+                        .negative_with_pull(CropRect::full(175, 119), pull)
+                        .camera
+                        .unwrap();
+                    assert!(edge.uses_ols() && !edge.uses_exact_f64_ols());
+                    assert!(
+                        edge.windowed_scratch_bytes(0, false)
+                            <= parent.windowed_scratch_bytes(0, false)
+                    );
+                } else {
+                    assert!(pull.camera.is_none());
+                }
+            }
+            let (engine, spatial) = make([9504, 6336], Some(1.0), false);
+            assert_eq!(spatial.enlarger_exact_pad(), 3167);
+            assert!(matches!(
+                spatial.detail_leaf_job(rect, &engine, limit, false),
+                Err(DiffusionError::WindowTooLarge)
+            ));
+
+            let (engine, spatial) = make([128, 96], None, false);
+            let job = spatial
+                .detail_leaf_job(CropRect::full(64, 48), &engine, limit, false)
+                .unwrap();
+            assert!(matches!(job.source, ScanSource::Materialized(..)));
+        });
+    }
+
+    #[test]
+    fn detail_leaf_does_not_relax_a_finish_only_refusal() {
+        let engine = Engine::new(Settings {
+            spatial: SpatialSettings {
+                camera_diffusion: DiffusionFilterSettings {
+                    enabled: true,
+                    strength: 0.75,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            scanner: crate::engine::ScannerSettings {
+                unsharp_enabled: true,
+                unsharp_sigma: 1.8,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        let dims = [900, 700];
+        let spatial = SpatialTilePlan::new_preview(
+            SampleGrid {
+                native_dims: dims,
+                origin: SpatialOrigin::default(),
+                stride: 1,
+            },
+            1000.0,
+            &engine,
+            false,
+        );
+        let rect = CropRect::full(dims[0], dims[1]);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let finish = engine.spatial_export_finish_bytes(rect, dims);
+            let (_, scratch) = spatial
+                .admit_scan(rect, &engine, false, TileAdmission::Export, 0)
+                .unwrap();
+            assert!(scratch.render_peak(0) < finish);
+            let job = spatial
+                .detail_leaf_job(rect, &engine, finish, false)
+                .unwrap();
+            let ScanSource::Negative(negative) = job.source else {
+                panic!("expected camera")
+            };
+            assert!(!negative.camera.unwrap().uses_ols());
+            assert!(matches!(
+                spatial.detail_leaf_job(rect, &engine, finish - 1, false),
+                Err(DiffusionError::WindowTooLarge)
+            ));
+        });
     }
 
     #[test]
